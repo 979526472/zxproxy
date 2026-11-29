@@ -1,0 +1,545 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ZXProxy · SR7410 路由代理面板</title>
+<style>
+  :root {
+    --bg:#0f172a; --card:#1e293b; --card2:#162032; --border:#334155;
+    --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --accent-fg:#0f172a;
+    --ok:#22c55e; --ok-bg:#22c55e22; --err:#ef4444; --err-bg:#ef444422;
+    --warn:#f59e0b; --warn-bg:#f59e0b22; --dim-bg:#64748b22;
+    --active-bg:#0ea5e918; --input-bg:#0f172a; --shadow:0 4px 18px rgba(0,0,0,.25);
+  }
+  [data-theme="light"] {
+    --bg:#f1f5f9; --card:#ffffff; --card2:#f8fafc; --border:#e2e8f0;
+    --text:#0f172a; --muted:#64748b; --accent:#0284c7; --accent-fg:#ffffff;
+    --ok:#16a34a; --ok-bg:#dcfce7; --err:#dc2626; --err-bg:#fee2e2;
+    --warn:#d97706; --warn-bg:#fef3c7; --dim-bg:#e2e8f0;
+    --active-bg:#e0f2fe; --input-bg:#f8fafc; --shadow:0 2px 10px rgba(15,23,42,.06);
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); transition:background .2s,color .2s; }
+  .wrap { max-width:1040px; margin:0 auto; padding:20px 16px 56px; }
+  header { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-bottom:20px; }
+  h1 { margin:0; font-size:20px; font-weight:700; letter-spacing:-.2px; }
+  .hdr-right { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+  .badge { font-size:12px; padding:5px 10px; border-radius:999px; background:var(--active-bg); color:var(--accent); border:1px solid var(--border); font-weight:500; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(155px,1fr)); gap:12px; margin-bottom:20px; }
+  .stat { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px; box-shadow:var(--shadow); }
+  .stat .k { font-size:12px; color:var(--muted); margin-bottom:6px; }
+  .stat .v { font-size:20px; font-weight:700; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; margin-bottom:16px; box-shadow:var(--shadow); }
+  .card-hd { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; margin-bottom:12px; gap:10px; }
+  .card-hd h2 { margin:0; font-size:15px; font-weight:700; }
+  .btn-row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  button { background:var(--accent); color:var(--accent-fg); border:none; border-radius:8px; padding:7px 13px; font-size:13px; font-weight:600; cursor:pointer; transition:opacity .15s; }
+  button:hover { opacity:.9; }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  button.sec { background:var(--card2); color:var(--text); border:1px solid var(--border); }
+  button.danger { background:var(--err-bg); color:var(--err); border:1px solid transparent; }
+  button.sm { padding:4px 9px; font-size:12px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:9px 8px; border-bottom:1px solid var(--border); }
+  th { color:var(--muted); font-weight:600; font-size:12px; }
+  tr.active td { background:var(--active-bg); }
+  .pill { display:inline-block; padding:2px 8px; border-radius:6px; font-size:12px; font-weight:500; }
+  .pill.ok { background:var(--ok-bg); color:var(--ok); }
+  .pill.err { background:var(--err-bg); color:var(--err); }
+  .pill.warn { background:var(--warn-bg); color:var(--warn); }
+  .pill.dim { background:var(--dim-bg); color:var(--muted); }
+  textarea, input[type="text"], select {
+    background:var(--input-bg); color:var(--text); border:1px solid var(--border);
+    border-radius:8px; padding:7px 10px; font-size:13px; outline:none;
+  }
+  textarea { width:100%; min-height:110px; font-family:ui-monospace,SFMono-Regular,monospace; font-size:12px; resize:vertical; }
+  .mono { font-family:ui-monospace,SFMono-Regular,monospace; font-size:12px; }
+  .muted { color:var(--muted); }
+  .group-item { border:1px solid var(--border); border-radius:10px; padding:12px; margin-bottom:10px; background:var(--card2); }
+  .group-top { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; }
+  .group-left { display:flex; align-items:center; gap:8px; flex-wrap:wrap; flex:1; min-width:220px; }
+  .group-editor { margin-top:10px; padding-top:10px; border-top:1px dashed var(--border); }
+  .modal-bg { position:fixed; inset:0; background:rgba(0,0,0,.55); display:none; align-items:center; justify-content:center; padding:16px; z-index:100; }
+  .modal-bg.open { display:flex; }
+  .modal { width:100%; max-width:640px; background:var(--card); border:1px solid var(--border); border-radius:14px; padding:18px; box-shadow:0 20px 50px rgba(0,0,0,.4); }
+  .warn-box { margin-top:10px; padding:12px; border-radius:10px; background:var(--warn-bg); color:var(--warn); font-size:13px; border:1px solid var(--warn); }
+  .toast { position:fixed; right:18px; bottom:18px; background:var(--card); color:var(--text); border:1px solid var(--accent); padding:10px 16px; border-radius:10px; box-shadow:var(--shadow); font-size:13px; display:none; z-index:200; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>ZXProxy · 中兴 BE7200 Pro+ (SR7410)</h1>
+      <div class="muted" style="font-size:12px;margin-top:4px;">纯 Rust 双核 NEON · 代理入口 <span class="mono">192.168.0.1:2334</span> (HTTP / SOCKS5)</div>
+    </div>
+    <div class="hdr-right">
+      <button id="tproxy-btn" class="sec sm" onclick="toggleTproxy()">全局透明代理：已关闭</button>
+      <div id="sys-badge" class="badge">加载中...</div>
+      <button class="sec sm" id="theme-btn" onclick="toggleTheme()">☀️ 亮色</button>
+    </div>
+  </header>
+
+  <div class="grid">
+    <div class="stat"><div class="k">活跃 / 总连接</div><div class="v" id="s-conns">-</div></div>
+    <div class="stat"><div class="k">代理上传</div><div class="v" id="s-up">-</div></div>
+    <div class="stat"><div class="k">代理下载</div><div class="v" id="s-down">-</div></div>
+    <div class="stat"><div class="k">内存占用 (RSS)</div><div class="v" id="s-rss">-</div></div>
+    <div class="stat"><div class="k">运行时间</div><div class="v" id="s-up-time">-</div></div>
+  </div>
+
+  <div class="card">
+    <div class="card-hd">
+      <h2>VLESS 节点列表</h2>
+      <div class="btn-row">
+        <button class="sec" id="btn-sort" onclick="cycleNodeSort()">排序：延迟优先 ↑</button>
+        <button class="sec" onclick="openImport()">+ 导入 VLESS 节点</button>
+        <button id="btn-test" onclick="testAll()">全部测速 (204)</button>
+      </div>
+    </div>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead><tr><th>节点名称</th><th>服务器</th><th>协议</th><th style="cursor:pointer;user-select:none;" onclick="cycleNodeSort()" title="点击切换延迟排序">延迟 <span id="lat-sort-icon">↑</span></th><th>操作</th></tr></thead>
+        <tbody id="nodes-tb"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-hd">
+      <h2>域名分组路由（共 <span id="groups-cnt">0</span> 组 / <span id="domains-cnt">0</span> 条后缀）</h2>
+      <div class="btn-row">
+        <button class="sec" onclick="addGroup()">+ 自定义分组</button>
+        <button onclick="saveGroups()">保存全部生效</button>
+      </div>
+    </div>
+    <div class="muted" style="font-size:12px;margin-bottom:10px;">
+      未匹配任意分组的域名自动走路由器默认直连流量（透明代理下 0% CPU 走原厂 FFE 硬件高速转发）；按需一键添加预设分组或自定义分组，每个分组均可独立指定 VLESS 出口：
+    </div>
+    <div class="btn-row" style="margin-bottom:12px;">
+      <button class="sec sm" onclick="addPreset('ai')">+ AI 服务</button>
+      <button class="sec sm" onclick="addPreset('google')">+ Google &amp; YouTube</button>
+      <button class="sec sm" onclick="addPreset('dev')">+ GitHub &amp; 开发</button>
+      <button class="sec sm" onclick="addPreset('common')">+ 常用海外</button>
+    </div>
+    <div id="groups-list"></div>
+  </div>
+
+  <div class="card">
+    <div class="card-hd"><h2>最近连接（最新 30 条）</h2></div>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead><tr><th>方式</th><th>来源</th><th>目标</th><th>命中分组</th><th>实际出口</th><th>状态</th></tr></thead>
+        <tbody id="conns-tb"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<!-- Import Modal -->
+<div class="modal-bg" id="import-modal">
+  <div class="modal">
+    <div class="card-hd" style="margin-bottom:8px;">
+      <h2>导入 VLESS 节点（单个或批量）</h2>
+      <button class="sec sm" onclick="closeImport()">关闭</button>
+    </div>
+    <div class="muted" style="font-size:12px;margin-bottom:10px;">
+      直接粘贴即可：支持 sing-box 节点 JSON 数组（如 <span class="mono">import.json</span>）、单个 VLESS JSON 对象、完整 sing-box JSON，或逐行 <span class="mono">vless://</span> 链接。
+    </div>
+    <textarea id="import-ta" style="min-height:190px;" placeholder='例如粘贴 [{"type":"vless","tag":"我的节点",...}] 或单个 {"type":"vless",...}'></textarea>
+    <div id="import-dup-box" class="warn-box" style="display:none;"></div>
+    <div id="import-err" class="muted" style="color:var(--err);font-size:12px;margin-top:8px;"></div>
+    <div class="btn-row" style="justify-content:flex-end;margin-top:12px;" id="import-actions">
+      <button class="sec" onclick="closeImport()">取消</button>
+      <button onclick="checkImport()">解析并导入</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+let stateNodes = [];
+let stateGroups = [];
+let expandedGroups = new Set();
+let groupsDirty = false;
+let tproxyEnabled = false;
+let nodeSort = localStorage.getItem('zxproxy_node_sort') || 'lat_asc'; // 'lat_asc' | 'lat_desc' | 'default'
+
+function updateSortUI() {
+  const btn = document.getElementById('btn-sort');
+  const ico = document.getElementById('lat-sort-icon');
+  if (nodeSort === 'lat_asc') {
+    btn.textContent = '排序：延迟升序 ↑';
+    ico.textContent = '↑';
+  } else if (nodeSort === 'lat_desc') {
+    btn.textContent = '排序：延迟降序 ↓';
+    ico.textContent = '↓';
+  } else {
+    btn.textContent = '排序：默认顺序';
+    ico.textContent = '⇅';
+  }
+}
+
+function cycleNodeSort() {
+  nodeSort = nodeSort === 'lat_asc' ? 'lat_desc' : (nodeSort === 'lat_desc' ? 'default' : 'lat_asc');
+  localStorage.setItem('zxproxy_node_sort', nodeSort);
+  updateSortUI();
+  renderNodes();
+}
+
+function getSortedNodes() {
+  if (nodeSort === 'default') return stateNodes;
+  const rank = n => {
+    if (n.latency_ms !== null && n.latency_ms !== undefined && n.latency_ms >= 0) return [0, n.latency_ms];
+    if (n.latency_ms === null || n.latency_ms === undefined) return [1, 0];
+    return [2, 0]; // failed (-1) always at bottom
+  };
+  return [...stateNodes].sort((a, b) => {
+    const [ra, va] = rank(a), [rb, vb] = rank(b);
+    if (ra !== rb) return ra - rb;
+    if (ra === 0) return nodeSort === 'lat_asc' ? (va - vb) : (vb - va);
+    return 0;
+  });
+}
+
+function renderNodes() {
+  const tb = document.getElementById('nodes-tb');
+  tb.innerHTML = getSortedNodes().map(n => {
+    let lat = '<span class="pill dim">未测速</span>';
+    if (n.latency_ms !== null && n.latency_ms !== undefined) {
+      lat = n.latency_ms >= 0
+        ? `<span class="pill ok">${n.latency_ms} ms</span>`
+        : `<span class="pill err">超时/失败</span>`;
+    }
+    const actBtn = !n.supported
+      ? '<span class="muted">暂未启用</span>'
+      : (n.active ? '<span class="pill ok">默认出口</span>' : `<button class="sec sm" data-tag="${esc(n.tag)}" onclick="selectNode(this.dataset.tag)">设为默认</button>`);
+    const delBtn = `<button class="danger sm" style="margin-left:6px;" data-tag="${esc(n.tag)}" onclick="deleteNode(this.dataset.tag)">删除</button>`;
+    return `<tr class="${n.active?'active':''}">
+      <td><strong>${esc(n.tag)}</strong></td>
+      <td class="mono muted">${esc(n.server)}:${n.port}</td>
+      <td class="mono">${esc(n.transport)}</td>
+      <td>${lat}</td>
+      <td style="white-space:nowrap;">${actBtn}${delBtn}</td>
+    </tr>`;
+  }).join('');
+}
+
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmtBytes = b => {
+  if (b < 1024) return b + ' B';
+  if (b < 1048576) return (b/1024).toFixed(1) + ' KB';
+  if (b < 1073741824) return (b/1048576).toFixed(2) + ' MB';
+  return (b/1073741824).toFixed(2) + ' GB';
+};
+const fmtTime = s => {
+  const h = Math.floor(s/3600), m = Math.floor((s%3600)/60), sec = s%60;
+  return (h?h+'h ':'') + (m?m+'m ':'') + sec + 's';
+};
+
+function toast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.style.display = 'block';
+  clearTimeout(t._tm);
+  t._tm = setTimeout(() => t.style.display = 'none', 2600);
+}
+
+// Theme toggle (dark / light)
+function applyTheme(theme) {
+  document.documentElement.setAttribute('data-theme', theme);
+  document.getElementById('theme-btn').textContent = theme === 'light' ? '🌙 暗色' : '☀️ 亮色';
+  localStorage.setItem('zxproxy_theme', theme);
+}
+function toggleTheme() {
+  const cur = document.documentElement.getAttribute('data-theme') || 'dark';
+  applyTheme(cur === 'light' ? 'dark' : 'light');
+}
+(function initTheme() {
+  const saved = localStorage.getItem('zxproxy_theme');
+  if (saved) applyTheme(saved);
+  else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) applyTheme('light');
+  else applyTheme('dark');
+})();
+
+function outboundOptionsHtml(selected) {
+  let opts = `<option value="__default__" ${selected==='__default__'?'selected':''}>跟随默认节点</option>`;
+  opts += `<option value="__direct__" ${selected==='__direct__'?'selected':''}>直连 DIRECT</option>`;
+  for (const n of stateNodes) {
+    if (!n.supported) continue;
+    opts += `<option value="${esc(n.tag)}" ${selected===n.tag?'selected':''}>${esc(n.tag)}</option>`;
+  }
+  return opts;
+}
+
+function renderGroups() {
+  document.getElementById('groups-cnt').textContent = stateGroups.length;
+  const totalDom = stateGroups.reduce((a, g) => a + (g.domains ? g.domains.length : 0), 0);
+  document.getElementById('domains-cnt').textContent = totalDom;
+
+  const box = document.getElementById('groups-list');
+  if (!stateGroups.length) {
+    box.innerHTML = '<div class="muted" style="font-size:13px;">当前暂无代理域名分组，所有流量均走路由器默认直连；点击上方按钮可一键添加预设分组或自定义分组。</div>';
+    return;
+  }
+  box.innerHTML = stateGroups.map((g, i) => {
+    const open = expandedGroups.has(i);
+    const pillCls = g.outbound === '__direct__' ? 'ok' : (g.outbound === '__default__' ? 'dim' : 'warn');
+    return `<div class="group-item">
+      <div class="group-top">
+        <div class="group-left">
+          <input type="text" value="${esc(g.name)}" style="width:170px;font-weight:600;" onchange="onGroupName(${i}, this.value)">
+          <select onchange="onGroupOutbound(${i}, this.value)">${outboundOptionsHtml(g.outbound)}</select>
+          <span class="pill ${pillCls}">${g.domains.length} 条规则</span>
+        </div>
+        <div class="btn-row">
+          <button class="sec sm" onclick="toggleGroupEdit(${i})">${open?'收起域名':'编辑域名'}</button>
+          <button class="sec sm" onclick="moveGroup(${i}, -1)" ${i===0?'disabled':''}>↑</button>
+          <button class="sec sm" onclick="moveGroup(${i}, 1)" ${i===stateGroups.length-1?'disabled':''}>↓</button>
+          <button class="danger sm" onclick="removeGroup(${i})">删除</button>
+        </div>
+      </div>
+      ${open ? `<div class="group-editor">
+        <textarea onchange="onGroupDomains(${i}, this.value)" oninput="onGroupDomains(${i}, this.value)" placeholder="每行一个域名后缀，例如 openai.com">${esc(g.domains.join('\n'))}</textarea>
+      </div>` : ''}
+    </div>`;
+  }).join('');
+}
+
+function onGroupName(i, val) { stateGroups[i].name = val; groupsDirty = true; }
+function onGroupOutbound(i, val) { stateGroups[i].outbound = val; groupsDirty = true; saveGroups(true); }
+function onGroupDomains(i, val) {
+  stateGroups[i].domains = val.split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
+  groupsDirty = true;
+}
+function toggleGroupEdit(i) {
+  if (expandedGroups.has(i)) expandedGroups.delete(i); else expandedGroups.add(i);
+  renderGroups();
+}
+function moveGroup(i, delta) {
+  const j = i + delta;
+  if (j < 0 || j >= stateGroups.length) return;
+  const tmp = stateGroups[i]; stateGroups[i] = stateGroups[j]; stateGroups[j] = tmp;
+  expandedGroups.clear();
+  groupsDirty = true;
+  renderGroups();
+}
+const PRESET_GROUPS = {
+  ai: {
+    name: 'AI 服务',
+    outbound: '__default__',
+    domains: ['openai.com','chatgpt.com','oaistatic.com','oaiusercontent.com','anthropic.com','claude.ai','ai','gemini.google.com']
+  },
+  google: {
+    name: 'Google & YouTube',
+    outbound: '__default__',
+    domains: ['google.com','googleapis.com','gstatic.com','googleusercontent.com','googlevideo.com','youtube.com','youtu.be','ytimg.com','ggpht.com','google']
+  },
+  dev: {
+    name: 'GitHub & 开发',
+    outbound: '__default__',
+    domains: ['github.com','githubusercontent.com','githubassets.com','dev','io','app']
+  },
+  common: {
+    name: '常用海外',
+    outbound: '__default__',
+    domains: ['x.com','twitter.com','twimg.com','t.co','telegram.org','t.me','facebook.com','fbcdn.net','instagram.com','cdninstagram.com','netflix.com','nflxvideo.net','wikipedia.org','wikimedia.org','reddit.com','redd.it','discord.com','discordapp.com','cloudflare.com','ifconfig.me','ipinfo.io','httpbin.org','example.com','org']
+  }
+};
+
+function addPreset(key) {
+  const p = PRESET_GROUPS[key];
+  if (!p) return;
+  if (stateGroups.some(g => g.name === p.name)) {
+    toast(`分组「${p.name}」已存在`);
+    return;
+  }
+  stateGroups.push({ name: p.name, outbound: p.outbound, domains: [...p.domains] });
+  groupsDirty = true;
+  saveGroups(true);
+}
+
+function addGroup() {
+  stateGroups.push({ name: '新域名组', outbound: '__default__', domains: [] });
+  expandedGroups.add(stateGroups.length - 1);
+  groupsDirty = true;
+  renderGroups();
+}
+function removeGroup(i) {
+  if (!confirm(`确定删除域名组「${stateGroups[i].name}」吗？`)) return;
+  stateGroups.splice(i, 1);
+  expandedGroups.clear();
+  groupsDirty = true;
+  saveGroups(true);
+}
+async function saveGroups(silent) {
+  const r = await fetch('/api/groups', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ groups: stateGroups })
+  });
+  if (r.ok) {
+    groupsDirty = false;
+    toast(silent ? '出口已切换并生效' : '域名分组规则已热更新生效！');
+    refresh();
+  } else {
+    toast('保存失败');
+  }
+}
+
+function updateTproxyUI() {
+  const b = document.getElementById('tproxy-btn');
+  if (tproxyEnabled) {
+    b.textContent = '全局透明代理：已开启';
+    b.className = 'sm';
+    b.style.background = 'var(--ok)';
+    b.style.color = '#fff';
+  } else {
+    b.textContent = '全局透明代理：已关闭';
+    b.className = 'sec sm';
+    b.style.background = '';
+    b.style.color = '';
+  }
+}
+
+async function toggleTproxy() {
+  const next = !tproxyEnabled;
+  if (next) {
+    const tip = stateGroups.length === 0
+      ? '提示：当前域名分组为空，开启后需添加分组才会走代理。\n\n确认开启全屋透明代理吗？（仅匹配域名分组走 VLESS，其余流量 100% 走原厂 FFE 硬件转发）'
+      : '确认开启全屋透明代理吗？\n\n仅命中域名分组的流量进入 VLESS 代理，未命中域名 100% 走路由器原厂 FFE 硬件高速转发；随时可一键关闭。';
+    if (!confirm(tip)) return;
+  }
+  const r = await fetch('/api/tproxy', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ enabled: next })
+  });
+  const d = await r.json();
+  if (d.ok) {
+    tproxyEnabled = !!d.tproxy_enabled;
+    updateTproxyUI();
+    toast(tproxyEnabled ? '全局透明代理已开启（仅匹配分组走代理）' : '全局透明代理已关闭（已恢复原厂转发）');
+  } else {
+    toast(d.error || '切换失败');
+  }
+}
+
+async function refresh() {
+  try {
+    const r = await fetch('/api/status');
+    const d = await r.json();
+    stateNodes = d.nodes || [];
+    tproxyEnabled = !!d.tproxy_enabled;
+    updateTproxyUI();
+    if (!groupsDirty) {
+      stateGroups = d.groups || [];
+      renderGroups();
+    }
+
+    document.getElementById('sys-badge').textContent = `CPU: ${d.cpu_affinity} · 节点: ${stateNodes.length}`;
+    document.getElementById('s-conns').textContent = `${d.active_conns} / ${d.total_conns}`;
+    document.getElementById('s-up').textContent = fmtBytes(d.bytes_up);
+    document.getElementById('s-down').textContent = fmtBytes(d.bytes_down);
+    document.getElementById('s-rss').textContent = (d.rss_kb/1024).toFixed(2) + ' MB';
+    document.getElementById('s-up-time').textContent = fmtTime(d.uptime_secs);
+
+    updateSortUI();
+    renderNodes();
+
+    const ctb = document.getElementById('conns-tb');
+    ctb.innerHTML = (d.recent_conns || []).map(c => `<tr>
+      <td class="mono">${esc(c.mode)}</td>
+      <td class="mono muted">${esc(c.peer)}</td>
+      <td class="mono">${esc(c.target)}</td>
+      <td><span class="pill dim">${esc(c.group)}</span></td>
+      <td><span class="pill ${c.node==='DIRECT'?'ok':'warn'}">${esc(c.node)}</span></td>
+      <td><span class="pill ${c.status==='ok'?'ok':'err'}">${esc(c.status)}</span></td>
+    </tr>`).join('') || '<tr><td colspan="6" class="muted">暂无连接记录</td></tr>';
+  } catch (e) {}
+}
+
+async function selectNode(tag) {
+  await fetch('/api/node', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({tag}) });
+  toast(`默认出口已切换为 ${tag}`);
+  refresh();
+}
+async function deleteNode(tag) {
+  if (!confirm(`确定删除节点「${tag}」吗？`)) return;
+  await fetch('/api/node/delete', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({tag}) });
+  toast(`已删除节点 ${tag}`);
+  refresh();
+}
+async function testAll() {
+  const b = document.getElementById('btn-test');
+  b.disabled = true; b.textContent = '测速中...';
+  try { await fetch('/api/test', { method:'POST' }); } finally {
+    b.disabled = false; b.textContent = '全部测速 (204)';
+    refresh();
+  }
+}
+
+// Import modal flow
+function openImport() {
+  document.getElementById('import-ta').value = '';
+  document.getElementById('import-err').textContent = '';
+  document.getElementById('import-dup-box').style.display = 'none';
+  document.getElementById('import-modal').classList.add('open');
+}
+function closeImport() {
+  document.getElementById('import-modal').classList.remove('open');
+}
+async function checkImport() {
+  const raw = document.getElementById('import-ta').value;
+  document.getElementById('import-err').textContent = '';
+  document.getElementById('import-dup-box').style.display = 'none';
+  const r = await fetch('/api/nodes/import', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ raw, mode: 'check' })
+  });
+  const d = await r.json();
+  if (!d.ok) {
+    document.getElementById('import-err').textContent = d.error || '解析失败';
+    return;
+  }
+  const s = d.summary;
+  if (s.duplicate_tags && s.duplicate_tags.length > 0) {
+    const box = document.getElementById('import-dup-box');
+    box.innerHTML = `
+      <div><strong>检测到 ${s.duplicate_tags.length} 个同名节点</strong>（共解析 ${s.total} 个，新增 ${s.new_tags.length} 个）：</div>
+      <div class="mono" style="margin:6px 0;">${s.duplicate_tags.map(esc).join('、')}</div>
+      <div class="btn-row" style="margin-top:8px;">
+        <button onclick="applyImport('overwrite')">覆盖同名节点</button>
+        <button class="sec" onclick="applyImport('skip')">跳过同名节点（仅导入新增）</button>
+      </div>`;
+    box.style.display = 'block';
+  } else {
+    await applyImport('overwrite');
+  }
+}
+async function applyImport(mode) {
+  const raw = document.getElementById('import-ta').value;
+  const r = await fetch('/api/nodes/import', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ raw, mode })
+  });
+  const d = await r.json();
+  if (!d.ok) {
+    document.getElementById('import-err').textContent = d.error || '导入失败';
+    return;
+  }
+  const s = d.summary;
+  closeImport();
+  toast(`导入完成：新增 ${s.added}，覆盖 ${s.overwritten}，跳过 ${s.skipped}`);
+  refresh();
+}
+
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>
