@@ -7,7 +7,7 @@
 ## 前置条件
 
 使用本项目前，需先为路由器开启 SSH 持久化权限，请先完成：
-- **[ZTE-WenTian-SR7410-V1.0.0.8B1-ssh](https://github.com/geekdex/ZTE-WenTian-SR7410-V1.0.0.8B1-ssh)**（离线部署 Dropbear SSH 与开机自启）
+- **[ZTE-WenTian-SR7410-telnet-ssh](https://github.com/geekdex/ZTE-WenTian-SR7410-telnet-ssh)**（离线部署 Dropbear SSH 与开机自启）
 
 ## 核心能力
 
