@@ -37,23 +37,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let config_path = parse_arg(&args, "--config", "sing-box-config.json");
+    let state_arg = parse_arg(&args, "--state", "");
+    let state_path = if state_arg.is_empty() {
+        None
+    } else {
+        Some(state_arg)
+    };
+
     let loaded = config::load_singbox_config(&config_path)?;
-    let supported_cnt = loaded.vless_nodes.iter().filter(|n| n.supported).count();
-    eprintln!(
-        "[cfg] loaded {} VLESS nodes ({} ready), {} domain groups from {}",
-        loaded.vless_nodes.len(),
-        supported_cnt,
-        loaded.domain_groups.len(),
-        config_path
-    );
-    if let Some(first) = loaded.vless_nodes.first() {
-        eprintln!(
-            "[cfg] default active node: [{}] {}:{} (sni={}, ws={})",
-            first.tag, first.server, first.server_port, first.sni, first.ws_enabled
-        );
-    }
+    let (nodes, groups, saved_active) = if let Some(ref sp) = state_path {
+        if let Some(st) = config::load_saved_state(sp) {
+            eprintln!(
+                "[state] restored {} nodes, {} domain groups from {}",
+                st.nodes.len(),
+                st.groups.len(),
+                sp
+            );
+            (st.nodes, st.groups, Some(st.active_node_tag))
+        } else {
+            (loaded.vless_nodes, loaded.domain_groups, None)
+        }
+    } else {
+        (loaded.vless_nodes, loaded.domain_groups, None)
+    };
 
     let lan_if = parse_arg(&args, "--lan-if", "br0");
+    // Always ensure transparent proxy starts clean (OFF) on boot/restart
+    sys::disable_tproxy(&lan_if);
+
     let dns_listen: SocketAddr = parse_arg(&args, "--dns-listen", "0.0.0.0:15353").parse()?;
     let dns_upstream: SocketAddr =
         parse_arg(&args, "--dns-upstream", &loaded.dns_upstream).parse()?;
@@ -62,14 +73,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let web_listen: SocketAddr = parse_arg(&args, "--web-listen", "0.0.0.0:9090").parse()?;
 
     let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096));
-    let rules = Arc::new(DomainRules::new(loaded.domain_groups));
+    let rules = Arc::new(DomainRules::new(groups));
     let state = Arc::new(AppState::new(
-        loaded.vless_nodes,
+        nodes,
+        saved_active,
         Arc::clone(&pool),
         Arc::clone(&rules),
         lan_if.clone(),
         dns_listen.port(),
         tcp_listen.port(),
+        state_path,
     ));
 
     // Pin Tokio worker threads to 2 (exact match for Dual Cortex-A53)

@@ -5,13 +5,14 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VlessNode {
     pub tag: String,
     pub server: String,
     pub server_port: u16,
     pub uuid: [u8; 16],
     pub uuid_str: String,
+    #[serde(default)]
     pub flow: String,
     pub tls_enabled: bool,
     pub sni: String,
@@ -20,9 +21,32 @@ pub struct VlessNode {
     pub ws_host: String,
     pub early_data_len: usize,
     pub is_reality: bool,
+    #[serde(default)]
     pub reality_public_key: [u8; 32],
+    #[serde(default)]
     pub reality_short_id: [u8; 8],
     pub supported: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedState {
+    pub active_node_tag: String,
+    pub nodes: Vec<VlessNode>,
+    pub groups: Vec<DomainGroup>,
+}
+
+pub fn load_saved_state<P: AsRef<Path>>(path: P) -> Option<SavedState> {
+    let raw = fs::read_to_string(path.as_ref()).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn save_state_atomic<P: AsRef<Path>>(path: P, state: &SavedState) -> Result<(), String> {
+    let p = path.as_ref();
+    let tmp = p.with_extension("json.tmp");
+    let data = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
+    fs::write(&tmp, data).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, p).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

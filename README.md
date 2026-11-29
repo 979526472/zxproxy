@@ -45,45 +45,30 @@ ssh sr7410 '(/DPITMP/zxproxy --config /DPITMP/sing-box-config.json > /DPITMP/zxp
 ```bash
 ssh sr7410 'mkdir -p /Plugin/zxproxy && cat > /Plugin/zxproxy/zxproxy && chmod +x /Plugin/zxproxy/zxproxy' < target/aarch64-unknown-linux-musl/release/zxproxy
 ssh sr7410 'cat > /Plugin/zxproxy/sing-box-config.json' < sing-box-config.json
+ssh sr7410 'cat > /Plugin/zxproxy/zxproxy.sh && chmod +x /Plugin/zxproxy/zxproxy.sh' < scripts/zxproxy.sh
+ssh sr7410 '/Plugin/zxproxy/zxproxy.sh start'
 ```
 
-在路由器上创建启停脚本 `/Plugin/zxproxy/zxproxy.sh` 并 `chmod +x`：
-
-```sh
-#!/bin/sh
-DIR="/Plugin/zxproxy"
-case "$1" in
-  start)
-    killall zxproxy 2>/dev/null
-    sleep 1
-    ($DIR/zxproxy --config "$DIR/sing-box-config.json" > /DPITMP/zxproxy.log 2>&1 < /dev/null &)
-    ;;
-  stop)
-    killall zxproxy 2>/dev/null
-    iptables -t nat -D PREROUTING -i br0 -j ZXPROXY 2>/dev/null
-    iptables -t nat -F ZXPROXY 2>/dev/null
-    iptables -t nat -X ZXPROXY 2>/dev/null
-    iptables -D FORWARD -i br0 -p udp -d 198.19.240.0/20 --dport 443 -j REJECT 2>/dev/null
-    ;;
-  restart) "$0" stop; sleep 1; "$0" start ;;
-  *) echo "Usage: $0 {start|stop|restart}" ;;
-esac
-```
+`scripts/zxproxy.sh` 内置自愈守护：
+- **零磁盘日志**：标准输出定向 `/dev/null`，仅在 Web 面板内存保留最近 30 条连接；
+- **防崩溃自愈**：若 `zxproxy` 意外退出，0.1 秒内自动清理 `ZXPROXY` 防火墙链恢复原厂直连，2 秒后自动拉起；
+- **开机安全默认**：每次启动/重启默认关闭全局透明代理，需手动去面板开启；面板中的节点与域名分组自动持久化到 `/Plugin/zxproxy/state.json`。
 
 ### 3. 开机自启
 
-在 [ZTE-WenTian-SR7410-V1.0.0.8B1-ssh](https://github.com/geekdex/ZTE-WenTian-SR7410-V1.0.0.8B1-ssh) 已注入的 `/Plugin/dlspeed_rt/dlspeed_monitor.sh` 末尾追加一行（后台异步拉起，默认仅开 `:2334` 和 `:9090`，不自动接管全局流量）：
+在 `/Plugin/dlspeed_rt/dlspeed_monitor.sh` 的 `while true` 之前插入一行：
 
 ```sh
-[ -x /Plugin/zxproxy/zxproxy.sh ] && /Plugin/zxproxy/zxproxy.sh start &
+[ -x /Plugin/zxproxy/zxproxy.sh ] && /Plugin/zxproxy/zxproxy.sh start & # zxproxy-autostart
 ```
 
-### 4. 卸载与回滚
+### 4. 一键卸载（彻底清除）
 
-```sh
-/Plugin/zxproxy/zxproxy.sh stop
-rm -rf /Plugin/zxproxy
+```bash
+/Plugin/zxproxy/zxproxy.sh uninstall
 ```
+
+该命令会自动停止守护进程、清理 `iptables` 规则、移除 `dlspeed_monitor.sh` 中的自启 Hook 并删除 `/Plugin/zxproxy` 目录。
 
 ## 开源协议
 

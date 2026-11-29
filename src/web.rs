@@ -236,6 +236,7 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
         ("POST", "/api/node") => match serde_json::from_slice::<TagReq>(body) {
             Ok(req) => match state.select_node_by_tag(&req.tag) {
                 Ok(()) => {
+                    state.persist_state();
                     write_response(&mut stream, "200 OK", "application/json", br#"{"ok":true}"#)
                         .await
                 }
@@ -254,6 +255,7 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
         ("POST", "/api/node/delete") => match serde_json::from_slice::<TagReq>(body) {
             Ok(req) => match state.delete_node_by_tag(&req.tag) {
                 Ok(()) => {
+                    state.persist_state();
                     write_response(&mut stream, "200 OK", "application/json", br#"{"ok":true}"#)
                         .await
                 }
@@ -278,6 +280,9 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                         _ => "check",
                     };
                     let summary = state.import_nodes(parsed, mode);
+                    if mode == "overwrite" || mode == "skip" {
+                        state.persist_state();
+                    }
                     let j = serde_json::json!({
                         "ok": true,
                         "mode": mode,
@@ -340,6 +345,7 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
         ("POST", "/api/groups") => match serde_json::from_slice::<UpdateGroupsReq>(body) {
             Ok(req) => {
                 state.rules.set_groups(req.groups);
+                state.persist_state();
                 write_response(&mut stream, "200 OK", "application/json", br#"{"ok":true}"#).await
             }
             Err(e) => {

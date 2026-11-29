@@ -1,4 +1,4 @@
-use crate::config::VlessNode;
+use crate::config::{save_state_atomic, SavedState, VlessNode};
 use crate::fakeip::{DomainRules, FakeIpPool};
 use crate::sys::get_original_dst_v4;
 use crate::vless::{TargetAddr, VlessStream};
@@ -44,6 +44,7 @@ pub struct AppState {
     pub lan_if: String,
     pub dns_port: u16,
     pub tcp_port: u16,
+    pub state_path: Option<String>,
     pub nodes: RwLock<Vec<VlessNode>>,
     pub active_node_tag: RwLock<String>,
     pub latencies_ms: RwLock<HashMap<String, i64>>,
@@ -60,24 +61,26 @@ pub struct AppState {
 impl AppState {
     pub fn new(
         nodes: Vec<VlessNode>,
+        default_tag: Option<String>,
         pool: Arc<FakeIpPool>,
         rules: Arc<DomainRules>,
         lan_if: String,
         dns_port: u16,
         tcp_port: u16,
+        state_path: Option<String>,
     ) -> Self {
-        let default_tag = nodes
-            .iter()
-            .find(|n| n.supported)
-            .map(|n| n.tag.clone())
+        let active_tag = default_tag
+            .filter(|t| nodes.iter().any(|n| n.tag == *t && n.supported))
+            .or_else(|| nodes.iter().find(|n| n.supported).map(|n| n.tag.clone()))
             .unwrap_or_default();
         Self {
             started_at: Instant::now(),
             lan_if,
             dns_port,
             tcp_port,
+            state_path,
             nodes: RwLock::new(nodes),
-            active_node_tag: RwLock::new(default_tag),
+            active_node_tag: RwLock::new(active_tag),
             latencies_ms: RwLock::new(HashMap::new()),
             pool,
             rules,
@@ -87,6 +90,19 @@ impl AppState {
             bytes_up: AtomicU64::new(0),
             bytes_down: AtomicU64::new(0),
             recent_conns: RwLock::new(VecDeque::with_capacity(32)),
+        }
+    }
+
+    pub fn persist_state(&self) {
+        if let Some(ref path) = self.state_path {
+            let saved = SavedState {
+                active_node_tag: self.active_node_tag.read().unwrap().clone(),
+                nodes: self.nodes.read().unwrap().clone(),
+                groups: self.rules.get_groups(),
+            };
+            if let Err(e) = save_state_atomic(path, &saved) {
+                eprintln!("[state] save {} failed: {}", path, e);
+            }
         }
     }
 
