@@ -87,12 +87,30 @@ fn run_iptables(args: &[&str]) -> bool {
 
 /// Query kernel iptables to check if the `ZXPROXY` chain is currently active.
 pub fn is_tproxy_enabled() -> bool {
-    run_iptables(&["-t", "nat", "-C", "PREROUTING", "-i", "br0", "-j", "ZXPROXY"])
+    run_iptables(&[
+        "-t",
+        "nat",
+        "-C",
+        "PREROUTING",
+        "-i",
+        "br0",
+        "-j",
+        "ZXPROXY",
+    ])
 }
 
 /// Cleanly remove all ZXPROXY transparent proxy iptables rules (idempotent, safe to call anytime).
 pub fn disable_tproxy(lan_if: &str) {
-    while run_iptables(&["-t", "nat", "-D", "PREROUTING", "-i", lan_if, "-j", "ZXPROXY"]) {}
+    while run_iptables(&[
+        "-t",
+        "nat",
+        "-D",
+        "PREROUTING",
+        "-i",
+        lan_if,
+        "-j",
+        "ZXPROXY",
+    ]) {}
     let _ = run_iptables(&["-t", "nat", "-F", "ZXPROXY"]);
     let _ = run_iptables(&["-t", "nat", "-X", "ZXPROXY"]);
     while run_iptables(&[
@@ -115,7 +133,7 @@ pub fn disable_tproxy(lan_if: &str) {
 /// - Only intercepts `lan_if` UDP/53 -> Fake-IP DNS (`dns_port`)
 /// - Only redirects `lan_if` TCP to `198.19.240.0/20` (Fake-IP pool) -> `tcp_port`
 /// - Rejects UDP/443 (QUIC) to `198.19.240.0/20` so browsers fall back to TCP/443
-/// Unmatched domains receive real IPs from DNS and flow 100% through stock FFE hardware offload.
+///   Unmatched domains receive real IPs from DNS and flow 100% through stock FFE hardware offload.
 pub fn enable_tproxy(lan_if: &str, dns_port: u16, tcp_port: u16) -> Result<(), String> {
     disable_tproxy(lan_if);
 
@@ -126,13 +144,41 @@ pub fn enable_tproxy(lan_if: &str, dns_port: u16, tcp_port: u16) -> Result<(), S
         return Err("创建 iptables 链 ZXPROXY 失败（需要 root 权限）".to_string());
     }
     let ok = run_iptables(&[
-        "-t", "nat", "-A", "ZXPROXY", "-p", "udp", "--dport", "53", "-j", "REDIRECT",
-        "--to-ports", &dns_p,
+        "-t",
+        "nat",
+        "-A",
+        "ZXPROXY",
+        "-p",
+        "udp",
+        "--dport",
+        "53",
+        "-j",
+        "REDIRECT",
+        "--to-ports",
+        &dns_p,
     ]) && run_iptables(&[
-        "-t", "nat", "-A", "ZXPROXY", "-p", "tcp", "-d", "198.19.240.0/20", "-j", "REDIRECT",
-        "--to-ports", &tcp_p,
+        "-t",
+        "nat",
+        "-A",
+        "ZXPROXY",
+        "-p",
+        "tcp",
+        "-d",
+        "198.19.240.0/20",
+        "-j",
+        "REDIRECT",
+        "--to-ports",
+        &tcp_p,
     ]) && run_iptables(&[
-        "-t", "nat", "-I", "PREROUTING", "1", "-i", lan_if, "-j", "ZXPROXY",
+        "-t",
+        "nat",
+        "-I",
+        "PREROUTING",
+        "1",
+        "-i",
+        lan_if,
+        "-j",
+        "ZXPROXY",
     ]);
 
     if !ok {
@@ -142,8 +188,19 @@ pub fn enable_tproxy(lan_if: &str, dns_port: u16, tcp_port: u16) -> Result<(), S
 
     // Best-effort QUIC fallback for Fake-IP range only
     let _ = run_iptables(&[
-        "-I", "FORWARD", "1", "-i", lan_if, "-p", "udp", "-d", "198.19.240.0/20", "--dport",
-        "443", "-j", "REJECT",
+        "-I",
+        "FORWARD",
+        "1",
+        "-i",
+        lan_if,
+        "-p",
+        "udp",
+        "-d",
+        "198.19.240.0/20",
+        "--dport",
+        "443",
+        "-j",
+        "REJECT",
     ]);
     Ok(())
 }

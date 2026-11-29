@@ -1,7 +1,44 @@
 use crate::config::DomainGroup;
-use std::collections::HashMap;
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap};
 use std::net::Ipv4Addr;
 use std::sync::RwLock;
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DuplicateDomain {
+    pub domain: String,
+    pub groups: Vec<String>,
+}
+
+/// Detect any domain suffix that appears in 2 or more domain groups.
+pub fn find_duplicate_domains(groups: &[DomainGroup]) -> Vec<DuplicateDomain> {
+    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for g in groups {
+        let gname = if g.name.trim().is_empty() {
+            "未命名分组".to_string()
+        } else {
+            g.name.trim().to_string()
+        };
+        for raw in &g.domains {
+            let d = raw
+                .trim()
+                .trim_start_matches('.')
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if d.is_empty() {
+                continue;
+            }
+            let entry = map.entry(d).or_default();
+            if !entry.contains(&gname) {
+                entry.push(gname.clone());
+            }
+        }
+    }
+    map.into_iter()
+        .filter(|(_, gs)| gs.len() >= 2)
+        .map(|(domain, groups)| DuplicateDomain { domain, groups })
+        .collect()
+}
 
 /// Thread-safe Fake-IP pool mapping a dedicated IPv4 CIDR (e.g., 198.19.240.0/20)
 /// bidirectionally to domain names with round-robin wraparound.

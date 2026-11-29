@@ -89,7 +89,7 @@ pub fn build_fake_a_response(req: &[u8], q: &DnsQuestion, ip: Ipv4Addr) -> Vec<u
     resp.extend_from_slice(&1u16.to_be_bytes()); // ANCOUNT=1
     resp.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT=0
     resp.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT=0
-    // Copy original question section
+                                                 // Copy original question section
     resp.extend_from_slice(&req[12..q.end_offset]);
     // Answer: pointer to name at offset 12 (0xC00C)
     resp.extend_from_slice(&[0xC0, 0x0C]);
@@ -123,7 +123,10 @@ pub async fn run_dns_server(
     rules: Arc<DomainRules>,
 ) -> std::io::Result<()> {
     let sock = Arc::new(UdpSocket::bind(listen_addr).await?);
-    eprintln!("[dns] listening on {} (upstream: {})", listen_addr, upstream_addr);
+    eprintln!(
+        "[dns] listening on {} (upstream: {})",
+        listen_addr, upstream_addr
+    );
 
     let mut buf = vec![0u8; 4096];
     loop {
@@ -140,7 +143,12 @@ pub async fn run_dns_server(
                         let fake_ip = pool_clone.get_or_alloc(&q.name);
                         let resp = build_fake_a_response(&req, &q, fake_ip);
                         let _ = sock_clone.send_to(&resp, peer).await;
-                        eprintln!("[dns] PROXY  {} -> {} (from {})", q.name, fake_ip, peer.ip());
+                        eprintln!(
+                            "[dns] PROXY  {} -> {} (from {})",
+                            q.name,
+                            fake_ip,
+                            peer.ip()
+                        );
                         return;
                     } else if q.qtype == QTYPE_AAAA {
                         let resp = build_nodata_response(&req, &q);
@@ -173,9 +181,8 @@ mod tests {
     fn test_parse_and_build_dns() {
         // Minimal DNS query for "example.com" A IN
         let query: Vec<u8> = vec![
-            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0,
-            0x00, 0x01, 0x00, 0x01,
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 7, b'e', b'x',
+            b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0, 0x00, 0x01, 0x00, 0x01,
         ];
         let q = parse_question(&query).expect("valid query");
         assert_eq!(q.name, "example.com");

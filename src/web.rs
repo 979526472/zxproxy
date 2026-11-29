@@ -1,7 +1,8 @@
-use crate::config::{parse_vless_import, DomainGroup};
-use crate::proxy::{AppState, ConnRecord};
+use crate::config::{parse_nodes_import, DomainGroup, OutboundGroup};
+use crate::fakeip::{find_duplicate_domains, DuplicateDomain};
+use crate::outbound::test_node_latency;
+use crate::proxy::{run_urltest_for_group, AppState, ConnRecord};
 use crate::sys::{disable_tproxy, enable_tproxy, is_lan_ipv4, is_tproxy_enabled};
-use crate::vless::test_node_latency;
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::net::SocketAddr;
@@ -11,12 +12,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 const UI_HTML: &str = include_str!("ui.html");
+const SESSION_COOKIE_NAME: &str = "zxproxy_sid";
 
 #[derive(Serialize)]
 struct NodeView {
     tag: String,
     server: String,
     port: u16,
+    protocol: String,
     transport: String,
     supported: bool,
     active: bool,
@@ -34,12 +37,30 @@ struct StatusResponse {
     fakeip_count: usize,
     rss_kb: u64,
     cpu_affinity: String,
+    sys_cpu_percent: Option<f64>,
+    sys_mem_total_kb: u64,
+    sys_mem_used_kb: u64,
+    sys_mem_percent: f64,
+    is_default_password: bool,
     tproxy_enabled: bool,
     active_node_tag: String,
     nodes: Vec<NodeView>,
+    outbound_groups: Vec<OutboundGroup>,
     groups: Vec<DomainGroup>,
+    duplicate_domains: Vec<DuplicateDomain>,
     total_domains: usize,
     recent_conns: Vec<ConnRecord>,
+}
+
+#[derive(Deserialize)]
+struct LoginReq {
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct ChangePasswordReq {
+    old_password: String,
+    new_password: String,
 }
 
 #[derive(Deserialize)]
@@ -61,6 +82,22 @@ fn default_check_mode() -> String {
 #[derive(Deserialize)]
 struct UpdateGroupsReq {
     groups: Vec<DomainGroup>,
+}
+
+#[derive(Deserialize)]
+struct UpdateOutboundGroupsReq {
+    outbound_groups: Vec<OutboundGroup>,
+}
+
+#[derive(Deserialize)]
+struct TestOutboundGroupReq {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct CheckDomainReq {
+    domain: String,
 }
 
 #[derive(Deserialize)]
@@ -87,9 +124,100 @@ fn read_proc_status() -> (u64, String) {
     (rss, cpus)
 }
 
+/// On-demand system CPU usage percentage from `/proc/stat` (only read when Web UI is open).
+fn read_system_cpu_percent(state: &AppState) -> Option<f64> {
+    let raw = std::fs::read_to_string("/proc/stat").ok()?;
+    let line = raw.lines().next()?;
+    if !line.starts_with("cpu ") {
+        return None;
+    }
+    let vals: Vec<u64> = line
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|v| v.parse::<u64>().ok())
+        .collect();
+    if vals.len() < 4 {
+        return None;
+    }
+    let idle = vals[3].saturating_add(vals.get(4).copied().unwrap_or(0));
+    let total: u64 = vals.iter().copied().sum();
+
+    let mut prev = state.prev_cpu_stat.lock().unwrap();
+    let res = if let Some((prev_total, prev_idle)) = *prev {
+        let dt = total.saturating_sub(prev_total);
+        let di = idle.saturating_sub(prev_idle);
+        if dt > 0 {
+            let pct = ((dt.saturating_sub(di)) as f64 / dt as f64) * 100.0;
+            Some((pct * 10.0).round() / 10.0)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    *prev = Some((total, idle));
+    res
+}
+
+/// On-demand system memory usage from `/proc/meminfo` (only read when Web UI is open).
+fn read_system_mem() -> (u64, u64, f64) {
+    let Ok(raw) = std::fs::read_to_string("/proc/meminfo") else {
+        return (0, 0, 0.0);
+    };
+    let mut total = 0u64;
+    let mut avail = None;
+    let mut free = 0u64;
+    let mut buffers = 0u64;
+    let mut cached = 0u64;
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let key = parts.next().unwrap_or("");
+        let val = parts
+            .next()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        match key {
+            "MemTotal:" => total = val,
+            "MemAvailable:" => avail = Some(val),
+            "MemFree:" => free = val,
+            "Buffers:" => buffers = val,
+            "Cached:" => cached = val,
+            _ => {}
+        }
+    }
+    let available = avail.unwrap_or_else(|| free.saturating_add(buffers).saturating_add(cached));
+    let used = total.saturating_sub(available);
+    let pct = if total > 0 {
+        ((used as f64 / total as f64) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
+    (total, used, pct)
+}
+
+fn extract_session_cookie(req_head: &str) -> Option<String> {
+    for line in req_head.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("cookie") {
+                for pair in v.split(';') {
+                    if let Some((ck, cv)) = pair.trim().split_once('=') {
+                        if ck.trim() == SESSION_COOKIE_NAME {
+                            return Some(cv.trim().to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 pub async fn run_web_server(listen_addr: SocketAddr, state: Arc<AppState>) -> io::Result<()> {
     let listener = TcpListener::bind(listen_addr).await?;
-    eprintln!("[web] dashboard listening on http://{} (LAN IPv4 only)", listen_addr);
+    eprintln!(
+        "[web] dashboard listening on http://{} (LAN IPv4 only)",
+        listen_addr
+    );
 
     loop {
         let (stream, peer) = listener.accept().await?;
@@ -111,11 +239,26 @@ async fn write_response(
     content_type: &str,
     body: &[u8],
 ) -> io::Result<()> {
+    write_response_with_cookie(stream, status, content_type, body, None).await
+}
+
+async fn write_response_with_cookie(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    set_cookie: Option<&str>,
+) -> io::Result<()> {
+    let cookie_line = match set_cookie {
+        Some(c) => format!("Set-Cookie: {}\r\n", c),
+        None => String::new(),
+    };
     let hdr = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}Connection: close\r\nCache-Control: no-store\r\n\r\n",
         status,
         content_type,
-        body.len()
+        body.len(),
+        cookie_line
     );
     stream.write_all(hdr.as_bytes()).await?;
     stream.write_all(body).await?;
@@ -164,16 +307,144 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
     let req_head = String::from_utf8_lossy(&buf[..end]);
     let mut first = req_head.lines().next().unwrap_or("").split_whitespace();
     let method = first.next().unwrap_or("");
-    let path = first.next().unwrap_or("/");
+    let raw_path = first.next().unwrap_or("/");
+    let path = raw_path.split('?').next().unwrap_or(raw_path);
     let body = &buf[end..buf.len().min(end + content_len)];
+    let sid = extract_session_cookie(&req_head);
+    let authed = sid
+        .as_deref()
+        .map(|t| state.validate_session(t))
+        .unwrap_or(false);
 
+    // Public endpoints (UI shell + login/auth status)
     match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => {
-            write_response(&mut stream, "200 OK", "text/html; charset=utf-8", UI_HTML.as_bytes())
-                .await
+            return write_response(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                UI_HTML.as_bytes(),
+            )
+            .await;
         }
+        ("GET", "/api/auth/status") => {
+            let j = serde_json::json!({
+                "authenticated": authed,
+                "is_default_password": state.is_default_password()
+            })
+            .to_string();
+            return write_response(&mut stream, "200 OK", "application/json", j.as_bytes()).await;
+        }
+        ("POST", "/api/auth/login") => {
+            return match serde_json::from_slice::<LoginReq>(body) {
+                Ok(req) => {
+                    if state.verify_admin_password(&req.password) {
+                        let token = state.create_session();
+                        let cookie = format!(
+                            "{}={}; Path=/; HttpOnly; SameSite=Lax",
+                            SESSION_COOKIE_NAME, token
+                        );
+                        let j = serde_json::json!({
+                            "ok": true,
+                            "is_default_password": state.is_default_password()
+                        })
+                        .to_string();
+                        write_response_with_cookie(
+                            &mut stream,
+                            "200 OK",
+                            "application/json",
+                            j.as_bytes(),
+                            Some(&cookie),
+                        )
+                        .await
+                    } else {
+                        let j = serde_json::json!({"ok": false, "error": "密码错误"}).to_string();
+                        write_response(
+                            &mut stream,
+                            "401 Unauthorized",
+                            "application/json",
+                            j.as_bytes(),
+                        )
+                        .await
+                    }
+                }
+                Err(e) => {
+                    let j = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+                    write_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        j.as_bytes(),
+                    )
+                    .await
+                }
+            };
+        }
+        ("POST", "/api/auth/logout") => {
+            if let Some(ref t) = sid {
+                state.revoke_session(t);
+            }
+            let cookie = format!(
+                "{}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0",
+                SESSION_COOKIE_NAME
+            );
+            return write_response_with_cookie(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                br#"{"ok":true}"#,
+                Some(&cookie),
+            )
+            .await;
+        }
+        _ => {}
+    }
+
+    // All remaining /api/* endpoints require valid login session
+    if !authed {
+        return write_response(
+            &mut stream,
+            "401 Unauthorized",
+            "application/json",
+            br#"{"ok":false,"error":"unauthorized"}"#,
+        )
+        .await;
+    }
+
+    match (method, path) {
+        ("POST", "/api/auth/password") => match serde_json::from_slice::<ChangePasswordReq>(body) {
+            Ok(req) => match state.change_admin_password(&req.old_password, &req.new_password) {
+                Ok(()) => {
+                    state.persist_state();
+                    write_response(&mut stream, "200 OK", "application/json", br#"{"ok":true}"#)
+                        .await
+                }
+                Err(msg) => {
+                    let j = serde_json::json!({"ok": false, "error": msg}).to_string();
+                    write_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        j.as_bytes(),
+                    )
+                    .await
+                }
+            },
+            Err(e) => {
+                let j = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+                write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    j.as_bytes(),
+                )
+                .await
+            }
+        },
         ("GET", "/api/status") => {
             let (rss_kb, cpu_affinity) = read_proc_status();
+            let sys_cpu_percent = read_system_cpu_percent(&state);
+            let (sys_mem_total_kb, sys_mem_used_kb, sys_mem_percent) = read_system_mem();
             let active_tag = state.active_node_tag.read().unwrap().clone();
             let lats = state.latencies_ms.read().unwrap().clone();
             let nodes: Vec<NodeView> = state
@@ -185,25 +456,16 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                     tag: n.tag.clone(),
                     server: n.server.clone(),
                     port: n.server_port,
-                    transport: if n.is_reality {
-                        if !n.flow.is_empty() {
-                            "VLESS+REALITY+Vision".to_string()
-                        } else {
-                            "VLESS+REALITY".to_string()
-                        }
-                    } else if n.ws_enabled {
-                        "VLESS+TLS+WS".to_string()
-                    } else if n.tls_enabled {
-                        "VLESS+TLS".to_string()
-                    } else {
-                        "VLESS+TCP".to_string()
-                    },
+                    protocol: n.protocol.clone(),
+                    transport: n.transport_label(),
                     supported: n.supported,
                     active: n.tag == active_tag,
                     latency_ms: lats.get(&n.tag).copied(),
                 })
                 .collect();
+            let outbound_groups = state.get_outbound_groups();
             let groups = state.rules.get_groups();
+            let duplicate_domains = find_duplicate_domains(&groups);
             let total_domains = state.rules.total_domains();
             let recent: Vec<ConnRecord> = state
                 .recent_conns
@@ -223,10 +485,17 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                 fakeip_count: state.pool.count(),
                 rss_kb,
                 cpu_affinity,
+                sys_cpu_percent,
+                sys_mem_total_kb,
+                sys_mem_used_kb,
+                sys_mem_percent,
+                is_default_password: state.is_default_password(),
                 tproxy_enabled: is_tproxy_enabled(),
                 active_node_tag: active_tag,
                 nodes,
+                outbound_groups,
                 groups,
+                duplicate_domains,
                 total_domains,
                 recent_conns: recent,
             };
@@ -242,14 +511,24 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                 }
                 Err(msg) => {
                     let j = serde_json::json!({"ok": false, "error": msg}).to_string();
-                    write_response(&mut stream, "400 Bad Request", "application/json", j.as_bytes())
-                        .await
+                    write_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        j.as_bytes(),
+                    )
+                    .await
                 }
             },
             Err(e) => {
                 let j = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
-                write_response(&mut stream, "400 Bad Request", "application/json", j.as_bytes())
-                    .await
+                write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    j.as_bytes(),
+                )
+                .await
             }
         },
         ("POST", "/api/node/delete") => match serde_json::from_slice::<TagReq>(body) {
@@ -261,18 +540,28 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                 }
                 Err(msg) => {
                     let j = serde_json::json!({"ok": false, "error": msg}).to_string();
-                    write_response(&mut stream, "400 Bad Request", "application/json", j.as_bytes())
-                        .await
+                    write_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        j.as_bytes(),
+                    )
+                    .await
                 }
             },
             Err(e) => {
                 let j = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
-                write_response(&mut stream, "400 Bad Request", "application/json", j.as_bytes())
-                    .await
+                write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    j.as_bytes(),
+                )
+                .await
             }
         },
         ("POST", "/api/nodes/import") => match serde_json::from_slice::<ImportNodesReq>(body) {
-            Ok(req) => match parse_vless_import(&req.raw) {
+            Ok(req) => match parse_nodes_import(&req.raw) {
                 Ok(parsed) => {
                     let mode = match req.mode.as_str() {
                         "overwrite" => "overwrite",
@@ -293,14 +582,24 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                 }
                 Err(msg) => {
                     let j = serde_json::json!({"ok": false, "error": msg}).to_string();
-                    write_response(&mut stream, "400 Bad Request", "application/json", j.as_bytes())
-                        .await
+                    write_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        j.as_bytes(),
+                    )
+                    .await
                 }
             },
             Err(e) => {
                 let j = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
-                write_response(&mut stream, "400 Bad Request", "application/json", j.as_bytes())
-                    .await
+                write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    j.as_bytes(),
+                )
+                .await
             }
         },
         ("POST", "/api/test") => {
@@ -337,21 +636,108 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
             let j = serde_json::json!({"ok": true, "latencies_ms": results}).to_string();
             write_response(&mut stream, "200 OK", "application/json", j.as_bytes()).await
         }
+        ("GET", "/api/outbound-groups") => {
+            let outbound_groups = state.get_outbound_groups();
+            let j = serde_json::json!({"outbound_groups": outbound_groups}).to_string();
+            write_response(&mut stream, "200 OK", "application/json", j.as_bytes()).await
+        }
+        ("POST", "/api/outbound-groups") => {
+            match serde_json::from_slice::<UpdateOutboundGroupsReq>(body) {
+                Ok(req) => {
+                    state.set_outbound_groups(req.outbound_groups);
+                    state.persist_state();
+                    let saved = state.get_outbound_groups();
+                    let j = serde_json::json!({"ok": true, "outbound_groups": saved}).to_string();
+                    write_response(&mut stream, "200 OK", "application/json", j.as_bytes()).await
+                }
+                Err(e) => {
+                    let j = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+                    write_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        j.as_bytes(),
+                    )
+                    .await
+                }
+            }
+        }
+        ("POST", "/api/outbound-groups/test") => {
+            let req = serde_json::from_slice::<TestOutboundGroupReq>(body).unwrap_or(
+                TestOutboundGroupReq {
+                    name: String::new(),
+                },
+            );
+            let names: Vec<String> = if req.name.trim().is_empty() {
+                state
+                    .get_outbound_groups()
+                    .into_iter()
+                    .map(|g| g.name)
+                    .collect()
+            } else {
+                vec![req.name.trim().to_string()]
+            };
+            let mut results = Vec::new();
+            for name in names {
+                if let Some(res) = run_urltest_for_group(&state, &name).await {
+                    results.push(res);
+                }
+            }
+            let j = serde_json::json!({"ok": true, "results": results}).to_string();
+            write_response(&mut stream, "200 OK", "application/json", j.as_bytes()).await
+        }
         ("GET", "/api/groups") => {
             let groups = state.rules.get_groups();
-            let j = serde_json::json!({"groups": groups}).to_string();
+            let duplicates = find_duplicate_domains(&groups);
+            let j = serde_json::json!({"groups": groups, "duplicates": duplicates}).to_string();
             write_response(&mut stream, "200 OK", "application/json", j.as_bytes()).await
         }
         ("POST", "/api/groups") => match serde_json::from_slice::<UpdateGroupsReq>(body) {
             Ok(req) => {
                 state.rules.set_groups(req.groups);
                 state.persist_state();
-                write_response(&mut stream, "200 OK", "application/json", br#"{"ok":true}"#).await
+                let saved = state.rules.get_groups();
+                let duplicates = find_duplicate_domains(&saved);
+                let j = serde_json::json!({"ok": true, "duplicates": duplicates}).to_string();
+                write_response(&mut stream, "200 OK", "application/json", j.as_bytes()).await
             }
             Err(e) => {
                 let j = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
-                write_response(&mut stream, "400 Bad Request", "application/json", j.as_bytes())
+                write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    j.as_bytes(),
+                )
+                .await
+            }
+        },
+        ("POST", "/api/check-domain") => match serde_json::from_slice::<CheckDomainReq>(body) {
+            Ok(req) => match state.check_domain(&req.domain) {
+                Ok(res) => {
+                    let j = serde_json::json!({"ok": true, "result": res}).to_string();
+                    write_response(&mut stream, "200 OK", "application/json", j.as_bytes()).await
+                }
+                Err(msg) => {
+                    let j = serde_json::json!({"ok": false, "error": msg}).to_string();
+                    write_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        j.as_bytes(),
+                    )
                     .await
+                }
+            },
+            Err(e) => {
+                let j = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+                write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    j.as_bytes(),
+                )
+                .await
             }
         },
         ("POST", "/api/tproxy") => match serde_json::from_slice::<TproxyReq>(body) {
@@ -360,23 +746,36 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                     match enable_tproxy(&state.lan_if, state.dns_port, state.tcp_port) {
                         Ok(()) => {
                             let j = serde_json::json!({"ok": true, "tproxy_enabled": is_tproxy_enabled()}).to_string();
-                            write_response(&mut stream, "200 OK", "application/json", j.as_bytes()).await
+                            write_response(&mut stream, "200 OK", "application/json", j.as_bytes())
+                                .await
                         }
                         Err(msg) => {
                             let j = serde_json::json!({"ok": false, "error": msg, "tproxy_enabled": is_tproxy_enabled()}).to_string();
-                            write_response(&mut stream, "500 Internal Server Error", "application/json", j.as_bytes()).await
+                            write_response(
+                                &mut stream,
+                                "500 Internal Server Error",
+                                "application/json",
+                                j.as_bytes(),
+                            )
+                            .await
                         }
                     }
                 } else {
                     disable_tproxy(&state.lan_if);
-                    let j = serde_json::json!({"ok": true, "tproxy_enabled": is_tproxy_enabled()}).to_string();
+                    let j = serde_json::json!({"ok": true, "tproxy_enabled": is_tproxy_enabled()})
+                        .to_string();
                     write_response(&mut stream, "200 OK", "application/json", j.as_bytes()).await
                 }
             }
             Err(e) => {
                 let j = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
-                write_response(&mut stream, "400 Bad Request", "application/json", j.as_bytes())
-                    .await
+                write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    j.as_bytes(),
+                )
+                .await
             }
         },
         _ => write_response(&mut stream, "404 Not Found", "text/plain", b"not found").await,

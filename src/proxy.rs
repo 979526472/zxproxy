@@ -1,16 +1,30 @@
-use crate::config::{save_state_atomic, SavedState, VlessNode};
+use crate::config::{
+    hash_password, normalize_outbound_group, parse_daily_hm, save_state_atomic, verify_password,
+    OutboundGroup, ProxyNode, SavedState, MIN_URLTEST_INTERVAL_SECS,
+};
 use crate::fakeip::{DomainRules, FakeIpPool};
+use crate::outbound::{test_node_latency, ProxyStream};
 use crate::sys::get_original_dst_v4;
-use crate::vless::{TargetAddr, VlessStream};
+use crate::vless::TargetAddr;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+
+pub const OUTBOUND_GROUP_PREFIX: &str = "group:";
+const CST_OFFSET_SECS: u64 = 8 * 3600;
+
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ConnRecord {
@@ -34,9 +48,31 @@ pub struct ImportSummary {
     pub unsupported_tags: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct DomainCheckResult {
+    pub domain: String,
+    /// "direct_group" | "proxy" | "unmatched_direct"
+    pub action: String,
+    pub matched_group: Option<String>,
+    pub configured_outbound: String,
+    pub resolved_node: Option<String>,
+    pub dns_behavior: String,
+    pub traffic_path: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GroupTestResult {
+    pub group_name: String,
+    pub selected: Option<String>,
+    pub best_latency_ms: Option<i64>,
+    pub tested: usize,
+    pub last_tested_unix: u64,
+}
+
 pub enum RouteDecision {
     Direct(String),
-    Vless(VlessNode, String),
+    Proxy(Box<ProxyNode>, String),
 }
 
 pub struct AppState {
@@ -45,8 +81,12 @@ pub struct AppState {
     pub dns_port: u16,
     pub tcp_port: u16,
     pub state_path: Option<String>,
-    pub nodes: RwLock<Vec<VlessNode>>,
+    pub nodes: RwLock<Vec<ProxyNode>>,
+    pub outbound_groups: RwLock<Vec<OutboundGroup>>,
     pub active_node_tag: RwLock<String>,
+    pub admin_password_hash: RwLock<String>,
+    pub auth_sessions: RwLock<VecDeque<String>>,
+    pub prev_cpu_stat: Mutex<Option<(u64, u64)>>,
     pub latencies_ms: RwLock<HashMap<String, i64>>,
     pub pool: Arc<FakeIpPool>,
     pub rules: Arc<DomainRules>,
@@ -59,9 +99,12 @@ pub struct AppState {
 }
 
 impl AppState {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        nodes: Vec<VlessNode>,
+        nodes: Vec<ProxyNode>,
+        outbound_groups: Vec<OutboundGroup>,
         default_tag: Option<String>,
+        admin_password_hash: String,
         pool: Arc<FakeIpPool>,
         rules: Arc<DomainRules>,
         lan_if: String,
@@ -73,6 +116,10 @@ impl AppState {
             .filter(|t| nodes.iter().any(|n| n.tag == *t && n.supported))
             .or_else(|| nodes.iter().find(|n| n.supported).map(|n| n.tag.clone()))
             .unwrap_or_default();
+        let norm_groups = outbound_groups
+            .into_iter()
+            .map(normalize_outbound_group)
+            .collect();
         Self {
             started_at: Instant::now(),
             lan_if,
@@ -80,7 +127,11 @@ impl AppState {
             tcp_port,
             state_path,
             nodes: RwLock::new(nodes),
+            outbound_groups: RwLock::new(norm_groups),
             active_node_tag: RwLock::new(active_tag),
+            admin_password_hash: RwLock::new(admin_password_hash),
+            auth_sessions: RwLock::new(VecDeque::with_capacity(16)),
+            prev_cpu_stat: Mutex::new(None),
             latencies_ms: RwLock::new(HashMap::new()),
             pool,
             rules,
@@ -93,12 +144,69 @@ impl AppState {
         }
     }
 
+    pub fn verify_admin_password(&self, pw: &str) -> bool {
+        let stored = self.admin_password_hash.read().unwrap();
+        verify_password(pw, &stored)
+    }
+
+    pub fn is_default_password(&self) -> bool {
+        self.admin_password_hash.read().unwrap().trim().is_empty()
+    }
+
+    pub fn change_admin_password(&self, old_pw: &str, new_pw: &str) -> Result<(), String> {
+        if !self.verify_admin_password(old_pw) {
+            return Err("当前密码不正确".to_string());
+        }
+        let trimmed = new_pw.trim();
+        if trimmed.len() < 4 {
+            return Err("新密码长度至少为 4 位".to_string());
+        }
+        let hashed = hash_password(trimmed);
+        *self.admin_password_hash.write().unwrap() = hashed;
+        Ok(())
+    }
+
+    pub fn create_session(&self) -> String {
+        let mut raw = [0u8; 16];
+        let _ = getrandom::getrandom(&mut raw);
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut token = String::with_capacity(32);
+        for b in raw {
+            token.push(HEX[(b >> 4) as usize] as char);
+            token.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        let mut sessions = self.auth_sessions.write().unwrap();
+        if sessions.len() >= 16 {
+            sessions.pop_front();
+        }
+        sessions.push_back(token.clone());
+        token
+    }
+
+    pub fn validate_session(&self, token: &str) -> bool {
+        if token.is_empty() {
+            return false;
+        }
+        self.auth_sessions
+            .read()
+            .unwrap()
+            .iter()
+            .any(|s| s == token)
+    }
+
+    pub fn revoke_session(&self, token: &str) {
+        let mut sessions = self.auth_sessions.write().unwrap();
+        sessions.retain(|s| s != token);
+    }
+
     pub fn persist_state(&self) {
         if let Some(ref path) = self.state_path {
             let saved = SavedState {
                 active_node_tag: self.active_node_tag.read().unwrap().clone(),
                 nodes: self.nodes.read().unwrap().clone(),
                 groups: self.rules.get_groups(),
+                outbound_groups: self.outbound_groups.read().unwrap().clone(),
+                admin_password_hash: self.admin_password_hash.read().unwrap().clone(),
             };
             if let Err(e) = save_state_atomic(path, &saved) {
                 eprintln!("[state] save {} failed: {}", path, e);
@@ -106,7 +214,7 @@ impl AppState {
         }
     }
 
-    pub fn current_default_node(&self) -> Option<VlessNode> {
+    pub fn current_default_node(&self) -> Option<ProxyNode> {
         let tag = self.active_node_tag.read().unwrap().clone();
         let nodes = self.nodes.read().unwrap();
         nodes
@@ -116,9 +224,56 @@ impl AppState {
             .cloned()
     }
 
-    pub fn find_supported_node(&self, tag: &str) -> Option<VlessNode> {
+    pub fn find_supported_node(&self, tag: &str) -> Option<ProxyNode> {
         let nodes = self.nodes.read().unwrap();
         nodes.iter().find(|n| n.tag == tag && n.supported).cloned()
+    }
+
+    pub fn get_outbound_groups(&self) -> Vec<OutboundGroup> {
+        self.outbound_groups.read().unwrap().clone()
+    }
+
+    pub fn set_outbound_groups(&self, incoming: Vec<OutboundGroup>) {
+        let existing = self.outbound_groups.read().unwrap().clone();
+        let mut next = Vec::with_capacity(incoming.len());
+        for raw in incoming {
+            let mut g = normalize_outbound_group(raw);
+            // Preserve runtime selection/timestamp if group already existed and selection is still valid
+            if let Some(old) = existing.iter().find(|x| x.name == g.name) {
+                if g.selected.is_none() {
+                    if let Some(ref old_sel) = old.selected {
+                        if g.members.contains(old_sel) {
+                            g.selected = Some(old_sel.clone());
+                        }
+                    }
+                }
+                if g.last_tested_unix == 0 {
+                    g.last_tested_unix = old.last_tested_unix;
+                }
+            }
+            if !next.iter().any(|x: &OutboundGroup| x.name == g.name) {
+                next.push(g);
+            }
+        }
+        *self.outbound_groups.write().unwrap() = next;
+    }
+
+    pub fn resolve_outbound_group_node(&self, group_name: &str) -> Option<ProxyNode> {
+        let group = {
+            let groups = self.outbound_groups.read().unwrap();
+            groups.iter().find(|g| g.name == group_name).cloned()
+        }?;
+        if let Some(ref sel) = group.selected {
+            if let Some(node) = self.find_supported_node(sel) {
+                return Some(node);
+            }
+        }
+        for member in &group.members {
+            if let Some(node) = self.find_supported_node(member) {
+                return Some(node);
+            }
+        }
+        None
     }
 
     pub fn select_node_by_tag(&self, tag: &str) -> Result<(), String> {
@@ -128,33 +283,44 @@ impl AppState {
             .find(|n| n.tag == tag)
             .ok_or_else(|| format!("未找到节点: {}", tag))?;
         if !node.supported {
-            return Err("该节点为 REALITY，当前版本仅支持 VLESS+TLS/WS 节点".to_string());
+            return Err("该节点配置不完整，暂不支持启用".to_string());
         }
         *self.active_node_tag.write().unwrap() = node.tag.clone();
         Ok(())
     }
 
     pub fn delete_node_by_tag(&self, tag: &str) -> Result<(), String> {
-        let mut nodes = self.nodes.write().unwrap();
-        let before = nodes.len();
-        nodes.retain(|n| n.tag != tag);
-        if nodes.len() == before {
-            return Err(format!("未找到节点: {}", tag));
+        {
+            let mut nodes = self.nodes.write().unwrap();
+            let before = nodes.len();
+            nodes.retain(|n| n.tag != tag);
+            if nodes.len() == before {
+                return Err(format!("未找到节点: {}", tag));
+            }
+            let mut active = self.active_node_tag.write().unwrap();
+            if *active == tag {
+                *active = nodes
+                    .iter()
+                    .find(|n| n.supported)
+                    .map(|n| n.tag.clone())
+                    .unwrap_or_default();
+            }
         }
-        let mut active = self.active_node_tag.write().unwrap();
-        if *active == tag {
-            *active = nodes
-                .iter()
-                .find(|n| n.supported)
-                .map(|n| n.tag.clone())
-                .unwrap_or_default();
+        {
+            let mut og = self.outbound_groups.write().unwrap();
+            for g in og.iter_mut() {
+                g.members.retain(|m| m != tag);
+                if g.selected.as_deref() == Some(tag) {
+                    g.selected = None;
+                }
+            }
         }
         self.latencies_ms.write().unwrap().remove(tag);
         Ok(())
     }
 
-    /// Check or apply batch VLESS node import (`mode`: "check" | "overwrite" | "skip").
-    pub fn import_nodes(&self, incoming: Vec<VlessNode>, mode: &str) -> ImportSummary {
+    /// Check or apply batch node import (`mode`: "check" | "overwrite" | "skip").
+    pub fn import_nodes(&self, incoming: Vec<ProxyNode>, mode: &str) -> ImportSummary {
         let mut nodes = self.nodes.write().unwrap();
         let mut new_tags = Vec::new();
         let mut duplicate_tags = Vec::new();
@@ -163,8 +329,7 @@ impl AppState {
         let mut overwritten = 0usize;
         let mut skipped = 0usize;
 
-        // Deduplicate incoming list by tag (last wins within the same batch)
-        let mut deduped: Vec<VlessNode> = Vec::new();
+        let mut deduped: Vec<ProxyNode> = Vec::new();
         for n in incoming {
             if let Some(pos) = deduped.iter().position(|x| x.tag == n.tag) {
                 deduped[pos] = n;
@@ -223,15 +388,19 @@ impl AppState {
                     if outbound == "__direct__" {
                         return Ok(RouteDecision::Direct(group_name));
                     }
-                    if outbound != "__default__" {
+                    if let Some(og_name) = outbound.strip_prefix(OUTBOUND_GROUP_PREFIX) {
+                        if let Some(node) = self.resolve_outbound_group_node(og_name) {
+                            return Ok(RouteDecision::Proxy(Box::new(node), group_name));
+                        }
+                    } else if outbound != "__default__" {
                         if let Some(node) = self.find_supported_node(&outbound) {
-                            return Ok(RouteDecision::Vless(node, group_name));
+                            return Ok(RouteDecision::Proxy(Box::new(node), group_name));
                         }
                     }
                     let node = self
                         .current_default_node()
-                        .ok_or_else(|| "没有可用的 VLESS 节点".to_string())?;
-                    return Ok(RouteDecision::Vless(node, group_name));
+                        .ok_or_else(|| "没有可用的代理节点".to_string())?;
+                    return Ok(RouteDecision::Proxy(Box::new(node), group_name));
                 }
                 Ok(RouteDecision::Direct("默认直连".to_string()))
             }
@@ -241,6 +410,75 @@ impl AppState {
                 }
                 Ok(RouteDecision::Direct("默认直连".to_string()))
             }
+        }
+    }
+
+    /// Diagnostic domain check: explains exact DNS + traffic path for any input domain/URL.
+    pub fn check_domain(&self, raw_input: &str) -> Result<DomainCheckResult, String> {
+        let domain = normalize_check_domain(raw_input)
+            .ok_or_else(|| "请输入有效的域名（例如 openai.com 或 www.baidu.com）".to_string())?;
+
+        match self.rules.match_group(&domain) {
+            Some((group_name, outbound)) if outbound == "__direct__" => Ok(DomainCheckResult {
+                domain,
+                action: "direct_group".to_string(),
+                matched_group: Some(group_name.clone()),
+                configured_outbound: "直连 DIRECT".to_string(),
+                resolved_node: None,
+                dns_behavior: "正常 DNS 解析（返回真实 IP）".to_string(),
+                traffic_path: "走路由器原厂 FFE 硬件高速通道（0% CPU 直连）".to_string(),
+                summary: format!(
+                    "命中直连分组「{}」：DNS 返回正常真实 IP，流量走路由器硬件高速通道。",
+                    group_name
+                ),
+            }),
+            Some((group_name, outbound)) => {
+                let (configured_outbound, resolved_node) =
+                    if let Some(og_name) = outbound.strip_prefix(OUTBOUND_GROUP_PREFIX) {
+                        let node_tag = self
+                            .resolve_outbound_group_node(og_name)
+                            .or_else(|| self.current_default_node())
+                            .map(|n| n.tag);
+                        (format!("出口分组「{}」", og_name), node_tag)
+                    } else if outbound == "__default__" {
+                        let node_tag = self.current_default_node().map(|n| n.tag);
+                        ("跟随默认节点".to_string(), node_tag)
+                    } else {
+                        let node_tag = self
+                            .find_supported_node(&outbound)
+                            .or_else(|| self.current_default_node())
+                            .map(|n| n.tag);
+                        (format!("指定节点「{}」", outbound), node_tag)
+                    };
+                let exit_desc = match &resolved_node {
+                    Some(tag) => format!("{}（实际出口：{}）", configured_outbound, tag),
+                    None => format!("{}（当前无可用节点）", configured_outbound),
+                };
+                Ok(DomainCheckResult {
+                    domain,
+                    action: "proxy".to_string(),
+                    matched_group: Some(group_name.clone()),
+                    configured_outbound,
+                    resolved_node,
+                    dns_behavior: "返回 Fake-IP (198.19.240.x)".to_string(),
+                    traffic_path: format!("走代理出口：{}", exit_desc),
+                    summary: format!(
+                        "命中代理分组「{}」：DNS 一律返回 Fake-IP，流量走指定代理出口 {}。",
+                        group_name, exit_desc
+                    ),
+                })
+            }
+            None => Ok(DomainCheckResult {
+                domain,
+                action: "unmatched_direct".to_string(),
+                matched_group: None,
+                configured_outbound: "未匹配（系统默认直连）".to_string(),
+                resolved_node: None,
+                dns_behavior: "正常 DNS 解析（返回真实 IP）".to_string(),
+                traffic_path: "走原本系统高速硬件通道（原厂 FFE 转发）".to_string(),
+                summary: "未匹配任何域名分组：DNS 返回正常真实 IP，流量走原本系统高速硬件通道。"
+                    .to_string(),
+            }),
         }
     }
 
@@ -266,6 +504,169 @@ impl AppState {
             node,
             status,
         });
+    }
+}
+
+pub fn normalize_check_domain(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+    {
+        s = rest;
+    }
+    if let Some((host, _)) = s.split_once('/') {
+        s = host;
+    }
+    if let Some((host, _)) = s.split_once('?') {
+        s = host;
+    }
+    if let Some((host, _)) = s.split_once(':') {
+        s = host;
+    }
+    let cleaned = s.trim_matches('.').to_ascii_lowercase();
+    if cleaned.is_empty() || cleaned.contains(char::is_whitespace) {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+/// Run urltest (204 latency) for a single OutboundGroup, selecting the lowest-latency healthy member.
+pub async fn run_urltest_for_group(
+    state: &Arc<AppState>,
+    group_name: &str,
+) -> Option<GroupTestResult> {
+    let members = {
+        let groups = state.outbound_groups.read().unwrap();
+        groups
+            .iter()
+            .find(|g| g.name == group_name)
+            .map(|g| g.members.clone())
+    }?;
+
+    let target_nodes: Vec<ProxyNode> = {
+        let nodes = state.nodes.read().unwrap();
+        members
+            .iter()
+            .filter_map(|tag| nodes.iter().find(|n| n.tag == *tag && n.supported).cloned())
+            .collect()
+    };
+
+    let mut handles = Vec::with_capacity(target_nodes.len());
+    for node in target_nodes {
+        handles.push(tokio::spawn(async move {
+            let tag = node.tag.clone();
+            let res = test_node_latency(&node).await;
+            (tag, res)
+        }));
+    }
+
+    let mut best: Option<(String, u64)> = None;
+    let mut updates = Vec::new();
+    let mut tested = 0usize;
+
+    for h in handles {
+        if let Ok((tag, res)) = h.await {
+            tested += 1;
+            match res {
+                Ok(ms) => {
+                    updates.push((tag.clone(), ms as i64));
+                    if best.as_ref().map(|(_, b)| ms < *b).unwrap_or(true) {
+                        best = Some((tag, ms));
+                    }
+                }
+                Err(_) => {
+                    updates.push((tag, -1));
+                }
+            }
+        }
+    }
+
+    {
+        let mut lat_map = state.latencies_ms.write().unwrap();
+        for (tag, ms) in updates {
+            lat_map.insert(tag, ms);
+        }
+    }
+
+    let now = now_unix_secs();
+    let (selected, best_ms) = match best {
+        Some((tag, ms)) => (Some(tag), Some(ms as i64)),
+        None => (None, None),
+    };
+
+    let final_selected = {
+        let mut groups = state.outbound_groups.write().unwrap();
+        let g = groups.iter_mut().find(|g| g.name == group_name)?;
+        if let Some(ref best_tag) = selected {
+            g.selected = Some(best_tag.clone());
+        } else if g.selected.is_none() {
+            g.selected = g.members.first().cloned();
+        }
+        g.last_tested_unix = now;
+        g.selected.clone()
+    };
+
+    state.persist_state();
+    eprintln!(
+        "[urltest] group [{}] tested {} nodes -> selected {:?} ({:?} ms)",
+        group_name, tested, final_selected, best_ms
+    );
+
+    Some(GroupTestResult {
+        group_name: group_name.to_string(),
+        selected: final_selected,
+        best_latency_ms: best_ms,
+        tested,
+        last_tested_unix: now,
+    })
+}
+
+pub fn is_group_due_for_urltest(g: &OutboundGroup, now_unix: u64) -> bool {
+    if g.members.is_empty() {
+        return false;
+    }
+    if g.schedule_mode == "daily" {
+        let (target_h, target_m) = parse_daily_hm(&g.daily_time).unwrap_or((4, 0));
+        let target_min = target_h * 60 + target_m;
+        let now_cst = now_unix.saturating_add(CST_OFFSET_SECS);
+        let today_day = now_cst / 86_400;
+        let cur_min = ((now_cst % 86_400) / 60) as u32;
+        let last_day = if g.last_tested_unix == 0 {
+            0
+        } else {
+            g.last_tested_unix.saturating_add(CST_OFFSET_SECS) / 86_400
+        };
+        today_day > last_day && cur_min >= target_min
+    } else {
+        let interval = g.interval_secs.max(MIN_URLTEST_INTERVAL_SECS);
+        g.last_tested_unix == 0 || now_unix.saturating_sub(g.last_tested_unix) >= interval
+    }
+}
+
+/// Background scheduler that triggers urltest for OutboundGroups on interval or daily schedule.
+pub async fn run_urltest_scheduler(state: Arc<AppState>) {
+    let mut ticker = tokio::time::interval(Duration::from_secs(20));
+    // Skip immediate tick at t=0 so startup finishes cleanly first
+    ticker.tick().await;
+    loop {
+        ticker.tick().await;
+        let now = now_unix_secs();
+        let due_names: Vec<String> = {
+            let groups = state.outbound_groups.read().unwrap();
+            groups
+                .iter()
+                .filter(|g| is_group_due_for_urltest(g, now))
+                .map(|g| g.name.clone())
+                .collect()
+        };
+        for name in due_names {
+            let _ = run_urltest_for_group(&state, &name).await;
+        }
     }
 }
 
@@ -345,7 +746,7 @@ async fn relay_target(
                 );
             }
         },
-        Ok(RouteDecision::Vless(node, group)) => match VlessStream::connect(&node, &target).await {
+        Ok(RouteDecision::Proxy(node, group)) => match ProxyStream::connect(&node, &target).await {
             Ok(mut outbound) => {
                 state.push_conn(
                     mode,
@@ -393,7 +794,10 @@ async fn relay_target(
 }
 
 /// Transparent TCP proxy listener using iptables REDIRECT + SO_ORIGINAL_DST.
-pub async fn run_transparent_proxy(listen_addr: SocketAddr, state: Arc<AppState>) -> io::Result<()> {
+pub async fn run_transparent_proxy(
+    listen_addr: SocketAddr,
+    state: Arc<AppState>,
+) -> io::Result<()> {
     let listener = TcpListener::bind(listen_addr).await?;
     eprintln!("[tproxy] transparent REDIRECT listener on {}", listen_addr);
 
@@ -455,7 +859,6 @@ async fn handle_mixed_client(
     stream.read_exact(&mut first).await?;
 
     if first[0] == 0x05 {
-        // SOCKS5
         let mut nmethods = [0u8; 1];
         stream.read_exact(&mut nmethods).await?;
         let mut methods = vec![0u8; nmethods[0] as usize];
@@ -508,7 +911,6 @@ async fn handle_mixed_client(
             .await?;
         relay_target(stream, peer, target, "socks5", state).await;
     } else {
-        // HTTP CONNECT or plain HTTP proxy
         let mut buf = vec![first[0]];
         let mut tmp = [0u8; 1024];
         loop {
@@ -534,8 +936,7 @@ async fn handle_mixed_client(
                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 .await?;
             relay_target(stream, peer, target, "http", state).await;
-        } else if uri.starts_with("http://") {
-            let rest = &uri[7..];
+        } else if let Some(rest) = uri.strip_prefix("http://") {
             let (authority, path) = match rest.find('/') {
                 Some(i) => (&rest[..i], &rest[i..]),
                 None => (rest, "/"),
@@ -570,8 +971,8 @@ async fn handle_mixed_client(
                         state.failed_conns.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                Ok(RouteDecision::Vless(node, group)) => {
-                    if let Ok(mut out) = VlessStream::connect(&node, &target).await {
+                Ok(RouteDecision::Proxy(node, group)) => {
+                    if let Ok(mut out) = ProxyStream::connect(&node, &target).await {
                         let _ = out.write_all(rebuilt.as_bytes()).await;
                         state.push_conn(
                             "http",
@@ -613,5 +1014,125 @@ fn host_to_target(host: &str, port: u16) -> TargetAddr {
         TargetAddr::Ip(ip, port)
     } else {
         TargetAddr::Domain(host.to_string(), port)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DomainGroup;
+    use crate::fakeip::find_duplicate_domains;
+
+    fn dummy_node(tag: &str) -> ProxyNode {
+        ProxyNode {
+            protocol: "http".into(),
+            tag: tag.into(),
+            server: "1.2.3.4".into(),
+            server_port: 443,
+            uuid: [0u8; 16],
+            uuid_str: String::new(),
+            flow: String::new(),
+            username: String::new(),
+            password: String::new(),
+            tls_enabled: true,
+            tls_insecure: false,
+            sni: "1.2.3.4".into(),
+            ws_enabled: false,
+            ws_path: String::new(),
+            ws_host: String::new(),
+            early_data_len: 0,
+            is_reality: false,
+            reality_public_key: [0u8; 32],
+            reality_short_id: [0u8; 8],
+            supported: true,
+        }
+    }
+
+    #[test]
+    fn test_domain_check_three_cases_and_outbound_group() {
+        let nodes = vec![dummy_node("HK-1"), dummy_node("JP-1")];
+        let og = vec![OutboundGroup {
+            name: "高速优选".into(),
+            members: vec!["HK-1".into(), "JP-1".into()],
+            schedule_mode: "interval".into(),
+            interval_secs: 3600,
+            daily_time: "04:00".into(),
+            selected: Some("JP-1".into()),
+            last_tested_unix: 100,
+        }];
+        let rules = Arc::new(DomainRules::new(vec![
+            DomainGroup {
+                name: "直连白名单".into(),
+                outbound: "__direct__".into(),
+                domains: vec!["baidu.com".into()],
+            },
+            DomainGroup {
+                name: "AI 服务".into(),
+                outbound: "group:高速优选".into(),
+                domains: vec!["openai.com".into()],
+            },
+        ]));
+        let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096));
+        let st = AppState::new(
+            nodes,
+            og,
+            Some("HK-1".into()),
+            String::new(),
+            pool,
+            rules,
+            "br0".into(),
+            15353,
+            12345,
+            None,
+        );
+
+        let r1 = st.check_domain("https://www.baidu.com/s?wd=1").unwrap();
+        assert_eq!(r1.action, "direct_group");
+        assert_eq!(r1.matched_group.as_deref(), Some("直连白名单"));
+
+        let r2 = st.check_domain("api.openai.com").unwrap();
+        assert_eq!(r2.action, "proxy");
+        assert_eq!(r2.matched_group.as_deref(), Some("AI 服务"));
+        assert_eq!(r2.resolved_node.as_deref(), Some("JP-1"));
+
+        let r3 = st.check_domain("qq.com").unwrap();
+        assert_eq!(r3.action, "unmatched_direct");
+        assert_eq!(r3.matched_group, None);
+    }
+
+    #[test]
+    fn test_duplicate_domains_and_urltest_schedule() {
+        let dups = find_duplicate_domains(&[
+            DomainGroup {
+                name: "组A".into(),
+                outbound: "__default__".into(),
+                domains: vec!["openai.com".into(), "google.com".into()],
+            },
+            DomainGroup {
+                name: "组B".into(),
+                outbound: "__default__".into(),
+                domains: vec![".OpenAI.com.".into(), "github.com".into()],
+            },
+        ]);
+        assert_eq!(dups.len(), 1);
+        assert_eq!(dups[0].domain, "openai.com");
+        assert_eq!(dups[0].groups, vec!["组A", "组B"]);
+
+        // Daily schedule test: 2026-01-01 04:05 CST = 2025-12-31 20:05 UTC
+        let base_day_utc_midnight = 20_454u64 * 86_400; // arbitrary day
+        let cst_04_05 = base_day_utc_midnight + 4 * 3600 + 5 * 60 - CST_OFFSET_SECS;
+        let g = OutboundGroup {
+            name: "g".into(),
+            members: vec!["n1".into()],
+            schedule_mode: "daily".into(),
+            interval_secs: 3600,
+            daily_time: "04:00".into(),
+            selected: None,
+            last_tested_unix: 0,
+        };
+        assert!(is_group_due_for_urltest(&g, cst_04_05));
+        let mut g_done = g.clone();
+        g_done.last_tested_unix = cst_04_05;
+        assert!(!is_group_due_for_urltest(&g_done, cst_04_05 + 60));
     }
 }

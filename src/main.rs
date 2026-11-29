@@ -1,6 +1,8 @@
 mod config;
 mod dns;
 mod fakeip;
+mod hy2;
+mod outbound;
 mod proxy;
 mod reality;
 mod sys;
@@ -44,22 +46,61 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(state_arg)
     };
 
-    let loaded = config::load_singbox_config(&config_path)?;
-    let (nodes, groups, saved_active) = if let Some(ref sp) = state_path {
-        if let Some(st) = config::load_saved_state(sp) {
-            eprintln!(
-                "[state] restored {} nodes, {} domain groups from {}",
-                st.nodes.len(),
-                st.groups.len(),
+    // CLI helper: reset Web UI admin password back to default ("admin")
+    if args.iter().any(|a| a == "--reset-password") {
+        let Some(ref sp) = state_path else {
+            eprintln!("[auth] --state <path> is required with --reset-password");
+            std::process::exit(1);
+        };
+        if let Some(mut st) = config::load_saved_state(sp) {
+            st.admin_password_hash.clear();
+            config::save_state_atomic(sp, &st)?;
+            println!("[auth] admin password reset to default (admin) in {}", sp);
+        } else {
+            println!(
+                "[auth] no saved state at {}, password is already default (admin)",
                 sp
             );
-            (st.nodes, st.groups, Some(st.active_node_tag))
-        } else {
-            (loaded.vless_nodes, loaded.domain_groups, None)
         }
-    } else {
-        (loaded.vless_nodes, loaded.domain_groups, None)
-    };
+        return Ok(());
+    }
+
+    let loaded = config::load_singbox_config(&config_path)?;
+    let (nodes, groups, outbound_groups, saved_active, saved_pw_hash) =
+        if let Some(ref sp) = state_path {
+            if let Some(st) = config::load_saved_state(sp) {
+                eprintln!(
+                    "[state] restored {} nodes, {} outbound groups, {} domain groups from {}",
+                    st.nodes.len(),
+                    st.outbound_groups.len(),
+                    st.groups.len(),
+                    sp
+                );
+                (
+                    st.nodes,
+                    st.groups,
+                    st.outbound_groups,
+                    Some(st.active_node_tag),
+                    st.admin_password_hash,
+                )
+            } else {
+                (
+                    loaded.nodes,
+                    loaded.domain_groups,
+                    Vec::new(),
+                    None,
+                    String::new(),
+                )
+            }
+        } else {
+            (
+                loaded.nodes,
+                loaded.domain_groups,
+                Vec::new(),
+                None,
+                String::new(),
+            )
+        };
 
     let lan_if = parse_arg(&args, "--lan-if", "br0");
     // Always ensure transparent proxy starts clean (OFF) on boot/restart
@@ -76,7 +117,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rules = Arc::new(DomainRules::new(groups));
     let state = Arc::new(AppState::new(
         nodes,
+        outbound_groups,
         saved_active,
+        saved_pw_hash,
         Arc::clone(&pool),
         Arc::clone(&rules),
         lan_if.clone(),
@@ -112,6 +155,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
 
+        let st_urltest = Arc::clone(&state);
+        let urltest_task = tokio::spawn(async move {
+            proxy::run_urltest_scheduler(st_urltest).await;
+        });
+
         let st_web = Arc::clone(&state);
         let web_task = tokio::spawn(async move {
             if let Err(e) = web::run_web_server(web_listen, st_web).await {
@@ -140,6 +188,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         dns_task.abort();
         tproxy_task.abort();
         mixed_task.abort();
+        urltest_task.abort();
         web_task.abort();
     });
 

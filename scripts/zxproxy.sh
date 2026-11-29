@@ -91,6 +91,13 @@ case "$1" in
             echo "tproxy: disabled"
         fi
         ;;
+    reset-password)
+        "$BIN" --reset-password --state "$STATE" || exit 1
+        if is_wd_running; then
+            "$0" restart
+        fi
+        echo "admin password has been reset to default: admin"
+        ;;
     uninstall)
         "$0" stop
         if [ -f "$HOOK_FILE" ]; then
@@ -100,7 +107,7 @@ case "$1" in
         echo "zxproxy completely uninstalled (stock router state restored)"
         ;;
     *)
-        echo "Usage: $0 {start|stop|restart|status|uninstall}"
+        echo "Usage: $0 {start|stop|restart|status|reset-password|uninstall}"
         exit 1
         ;;
 esac

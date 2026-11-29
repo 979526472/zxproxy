@@ -1,7 +1,9 @@
 //! Minimal, zero-bloat TLS 1.3 + XTLS REALITY client using `ring` (NEON) + `x25519-dalek`.
 //! Prioritizes `TLS_CHACHA20_POLY1305_SHA256` for optimal Cortex-A53 NEON throughput.
 
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM, AES_256_GCM, CHACHA20_POLY1305};
+use ring::aead::{
+    Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM, AES_256_GCM, CHACHA20_POLY1305,
+};
 use ring::digest::{Context as DigestContext, SHA256, SHA384};
 use ring::hkdf::{Algorithm as HkdfAlg, Prk, Salt, HKDF_SHA256, HKDF_SHA384};
 use ring::hmac::{self, Key as HmacKey, HMAC_SHA256, HMAC_SHA384, HMAC_SHA512};
@@ -224,8 +226,12 @@ fn build_client_hello(
     nonce_b.copy_from_slice(&client_random[20..32]);
     // AAD is the full ClientHello handshake message with legacy_session_id zeroed
     aead_key
-        .seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce_b), Aad::from(&ch[..]), &mut pt)
-        .map_err(|_| io::Error::new(io::ErrorKind::Other, "reality seal failed"))?;
+        .seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce_b),
+            Aad::from(&ch[..]),
+            &mut pt,
+        )
+        .map_err(|_| io::Error::other("reality seal failed"))?;
 
     // Write 32-byte encrypted SessionID into ClientHello
     let sid_pos = 4 + sid_offset_in_body;
@@ -237,18 +243,27 @@ fn build_client_hello(
 fn parse_server_hello(msg: &[u8]) -> io::Result<(u16, [u8; 32])> {
     // msg starts with 0x02, uint24 len
     if msg.len() < 4 + 2 + 32 + 1 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "short ServerHello"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "short ServerHello",
+        ));
     }
     let mut p = 4 + 2 + 32;
     let sid_len = msg[p] as usize;
     p += 1 + sid_len;
     if p + 3 > msg.len() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated ServerHello"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated ServerHello",
+        ));
     }
     let cipher = u16::from_be_bytes([msg[p], msg[p + 1]]);
     p += 3; // cipher(2) + compression(1)
     if p + 2 > msg.len() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "no ServerHello exts"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "no ServerHello exts",
+        ));
     }
     let exts_len = u16::from_be_bytes([msg[p], msg[p + 1]]) as usize;
     p += 2;
@@ -273,7 +288,10 @@ fn parse_server_hello(msg: &[u8]) -> io::Result<(u16, [u8; 32])> {
         p += elen;
     }
     let spub = server_pub.ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "ServerHello missing X25519 key_share")
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ServerHello missing X25519 key_share",
+        )
     })?;
     Ok((cipher, spub))
 }
@@ -307,7 +325,10 @@ fn verify_reality_cert(cert_msg: &[u8], auth_key: &[u8; 32]) -> bool {
         Some(pos) => pos + ED25519_SPKI_PREFIX.len(),
         None => {
             #[cfg(test)]
-            eprintln!("[reality-dbg] no Ed25519 SPKI in cert (der_len={})", der_len);
+            eprintln!(
+                "[reality-dbg] no Ed25519 SPKI in cert (der_len={})",
+                der_len
+            );
             return false;
         }
     };
@@ -319,17 +340,25 @@ fn verify_reality_cert(cert_msg: &[u8], auth_key: &[u8; 32]) -> bool {
     let key = HmacKey::new(HMAC_SHA512, auth_key);
     let ok = hmac::verify(&key, ed_pubkey, sig).is_ok();
     #[cfg(test)]
-    eprintln!("[reality-dbg] Ed25519 cert found! der_len={} hmac_ok={}", der_len, ok);
+    eprintln!(
+        "[reality-dbg] Ed25519 cert found! der_len={} hmac_ok={}",
+        der_len, ok
+    );
     ok
 }
 
-async fn read_tls_record<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<(u8, [u8; 5], Vec<u8>)> {
+async fn read_tls_record<S: AsyncRead + Unpin>(
+    stream: &mut S,
+) -> io::Result<(u8, [u8; 5], Vec<u8>)> {
     let mut hdr = [0u8; 5];
     stream.read_exact(&mut hdr).await?;
     let rtype = hdr[0];
     let len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
     if len > 18432 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "TLS record too large"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "TLS record too large",
+        ));
     }
     let mut payload = vec![0u8; len];
     stream.read_exact(&mut payload).await?;
@@ -354,7 +383,10 @@ fn decrypt_tls13_record(
         end -= 1;
     }
     if end == 0 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "empty TLS 1.3 inner plaintext"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "empty TLS 1.3 inner plaintext",
+        ));
     }
     let inner_type = plain[end - 1];
     let data = plain[..end - 1].to_vec();
@@ -370,7 +402,13 @@ fn encrypt_tls13_record(
 ) -> io::Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(5 + data.len() + 1 + 16);
     let cipher_len = (data.len() + 1 + 16) as u16;
-    let hdr = [0x17, 0x03, 0x03, (cipher_len >> 8) as u8, (cipher_len & 0xff) as u8];
+    let hdr = [
+        0x17,
+        0x03,
+        0x03,
+        (cipher_len >> 8) as u8,
+        (cipher_len & 0xff) as u8,
+    ];
     buf.extend_from_slice(&hdr);
     let mut body = Vec::with_capacity(data.len() + 1 + 16);
     body.extend_from_slice(data);
@@ -378,7 +416,7 @@ fn encrypt_tls13_record(
     let nonce = make_nonce(iv, *seq);
     *seq += 1;
     key.seal_in_place_append_tag(nonce, Aad::from(&hdr[..]), &mut body)
-        .map_err(|_| io::Error::new(io::ErrorKind::Other, "TLS 1.3 encrypt failed"))?;
+        .map_err(|_| io::Error::other("TLS 1.3 encrypt failed"))?;
     buf.extend_from_slice(&body);
     Ok(buf)
 }
@@ -413,9 +451,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RealityStream<S> {
         let mut client_random = [0u8; 32];
         let mut eph_bytes = [0u8; 32];
         getrandom::getrandom(&mut client_random)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("rng: {}", e)))?;
+            .map_err(|e| io::Error::other(format!("rng: {}", e)))?;
         getrandom::getrandom(&mut eph_bytes)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("rng: {}", e)))?;
+            .map_err(|e| io::Error::other(format!("rng: {}", e)))?;
 
         let eph_secret = StaticSecret::from(eph_bytes);
         let eph_pub = PublicKey::from(&eph_secret);

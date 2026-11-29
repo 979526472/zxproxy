@@ -1,20 +1,72 @@
-use crate::config::VlessNode;
+use crate::config::ProxyNode;
 use crate::reality::RealityStream;
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
 use base64::Engine;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::ring::cipher_suite;
-use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, RootCertStore};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{
+    ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme,
+};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
+
+#[derive(Debug)]
+struct NoCertVerify;
+
+impl ServerCertVerifier for NoCertVerify {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![
+            SignatureScheme::RSA_PKCS1_SHA256,
+            SignatureScheme::RSA_PKCS1_SHA384,
+            SignatureScheme::RSA_PKCS1_SHA512,
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            SignatureScheme::ECDSA_NISTP521_SHA512,
+            SignatureScheme::RSA_PSS_SHA256,
+            SignatureScheme::RSA_PSS_SHA384,
+            SignatureScheme::RSA_PSS_SHA512,
+            SignatureScheme::ED25519,
+        ]
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum TargetAddr {
@@ -31,33 +83,57 @@ impl TargetAddr {
     }
 }
 
-/// Build a shared rustls ClientConfig with ChaCha20-Poly1305 prioritized FIRST
-/// for optimal NEON performance on Dual Cortex-A53 (no ARMv8 AES instructions).
-fn shared_tls_config() -> Arc<ClientConfig> {
-    static CFG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
-    Arc::clone(CFG.get_or_init(|| {
-        let mut provider = rustls::crypto::ring::default_provider();
-        provider.cipher_suites = vec![
-            cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
-            cipher_suite::TLS13_AES_128_GCM_SHA256,
-            cipher_suite::TLS13_AES_256_GCM_SHA384,
-            cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
-            cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
-            cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-            cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-        ];
+fn build_tls_config(insecure: bool, alpn: Vec<Vec<u8>>) -> ClientConfig {
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.cipher_suites = vec![
+        cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+        cipher_suite::TLS13_AES_128_GCM_SHA256,
+        cipher_suite::TLS13_AES_256_GCM_SHA384,
+        cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+    ];
 
+    let mut cfg = if insecure {
+        ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .expect("valid TLS protocol versions")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoCertVerify))
+            .with_no_client_auth()
+    } else {
         let mut root_store = RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-        let mut cfg = ClientConfig::builder_with_provider(Arc::new(provider))
+        ClientConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
             .expect("valid TLS protocol versions")
             .with_root_certificates(root_store)
-            .with_no_client_auth();
-        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-        Arc::new(cfg)
-    }))
+            .with_no_client_auth()
+    };
+    cfg.alpn_protocols = alpn;
+    cfg
+}
+
+/// Build a shared rustls ClientConfig with ChaCha20-Poly1305 prioritized FIRST
+/// for optimal NEON performance on Dual Cortex-A53 (no ARMv8 AES instructions).
+pub fn shared_tls_config(insecure: bool) -> Arc<ClientConfig> {
+    if insecure {
+        static CFG_INSECURE: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+        Arc::clone(
+            CFG_INSECURE
+                .get_or_init(|| Arc::new(build_tls_config(true, vec![b"http/1.1".to_vec()]))),
+        )
+    } else {
+        static CFG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+        Arc::clone(
+            CFG.get_or_init(|| Arc::new(build_tls_config(false, vec![b"http/1.1".to_vec()]))),
+        )
+    }
+}
+
+pub fn shared_tls_config_with_alpn(insecure: bool, alpn: Vec<Vec<u8>>) -> ClientConfig {
+    build_tls_config(insecure, alpn)
 }
 
 /// Encode a VLESS v0 TCP request header (with optional protobuf `Flow` addon for Vision).
@@ -122,7 +198,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
     ) -> io::Result<Self> {
         let mut key_bytes = [0u8; 16];
         getrandom::getrandom(&mut key_bytes)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("rng: {}", e)))?;
+            .map_err(|e| io::Error::other(format!("rng: {}", e)))?;
         let ws_key = B64_STD.encode(key_bytes);
 
         let mut req = format!(
@@ -513,12 +589,14 @@ impl AsyncWrite for TransportStream {
 }
 
 /// Dial TCP preferring IPv4 (avoids IPv6 stalls on IPv4-only WANs).
-async fn dial_tcp_prefer_v4(host: &str, port: u16) -> io::Result<TcpStream> {
+pub async fn dial_tcp_prefer_v4(host: &str, port: u16) -> io::Result<TcpStream> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         let addr = SocketAddr::new(ip, port);
         return tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(addr))
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("connect {} timeout", addr)))?;
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, format!("connect {} timeout", addr))
+            })?;
     }
     let addrs: Vec<SocketAddr> = tokio::time::timeout(
         Duration::from_secs(4),
@@ -535,7 +613,12 @@ async fn dial_tcp_prefer_v4(host: &str, port: u16) -> io::Result<TcpStream> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no ip for {}", host)))?;
     tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(chosen))
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("connect {} timeout", chosen)))?
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("connect {} timeout", chosen),
+            )
+        })?
 }
 
 /// VLESS v0 stream wrapper supporting standard VLESS + optional `xtls-rprx-vision` padding.
@@ -563,7 +646,7 @@ pub struct VlessStream {
 }
 
 impl VlessStream {
-    pub async fn connect(node: &VlessNode, target: &TargetAddr) -> io::Result<Self> {
+    pub async fn connect(node: &ProxyNode, target: &TargetAddr) -> io::Result<Self> {
         let tcp = dial_tcp_prefer_v4(&node.server, node.server_port).await?;
         let _ = tcp.set_nodelay(true);
 
@@ -573,14 +656,23 @@ impl VlessStream {
         let mut transport = if node.is_reality {
             let reality = tokio::time::timeout(
                 Duration::from_secs(6),
-                RealityStream::connect(tcp, &node.sni, &node.reality_public_key, &node.reality_short_id),
+                RealityStream::connect(
+                    tcp,
+                    &node.sni,
+                    &node.reality_public_key,
+                    &node.reality_short_id,
+                ),
             )
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "REALITY handshake timeout"))??;
 
             if node.ws_enabled {
                 let use_ed = node.early_data_len >= vless_hdr.len();
-                let ed = if use_ed { Some(vless_hdr.as_slice()) } else { None };
+                let ed = if use_ed {
+                    Some(vless_hdr.as_slice())
+                } else {
+                    None
+                };
                 let mut ws = WsStream::handshake(reality, &node.ws_host, &node.ws_path, ed).await?;
                 if !use_ed {
                     ws.write_all(&vless_hdr).await?;
@@ -594,14 +686,18 @@ impl VlessStream {
         } else if node.tls_enabled {
             let sni = ServerName::try_from(node.sni.clone())
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid SNI"))?;
-            let connector = TlsConnector::from(shared_tls_config());
+            let connector = TlsConnector::from(shared_tls_config(node.tls_insecure));
             let tls = tokio::time::timeout(Duration::from_secs(6), connector.connect(sni, tcp))
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timeout"))??;
 
             if node.ws_enabled {
                 let use_ed = node.early_data_len >= vless_hdr.len();
-                let ed = if use_ed { Some(vless_hdr.as_slice()) } else { None };
+                let ed = if use_ed {
+                    Some(vless_hdr.as_slice())
+                } else {
+                    None
+                };
                 let mut ws = WsStream::handshake(tls, &node.ws_host, &node.ws_path, ed).await?;
                 if !use_ed {
                     ws.write_all(&vless_hdr).await?;
@@ -614,7 +710,11 @@ impl VlessStream {
             }
         } else if node.ws_enabled {
             let use_ed = node.early_data_len >= vless_hdr.len();
-            let ed = if use_ed { Some(vless_hdr.as_slice()) } else { None };
+            let ed = if use_ed {
+                Some(vless_hdr.as_slice())
+            } else {
+                None
+            };
             let mut ws = WsStream::handshake(tcp, &node.ws_host, &node.ws_path, ed).await?;
             if !use_ed {
                 ws.write_all(&vless_hdr).await?;
@@ -672,7 +772,10 @@ impl VlessStream {
                 );
                 self.vision_in_pos += take;
                 self.vision_content_rem -= take;
-                if self.vision_content_rem == 0 && self.vision_pad_rem == 0 && self.vision_end_after_frame {
+                if self.vision_content_rem == 0
+                    && self.vision_pad_rem == 0
+                    && self.vision_end_after_frame
+                {
                     self.vision_read_active = false;
                 }
                 continue;
@@ -690,7 +793,7 @@ impl VlessStream {
                 if avail < 16 {
                     return;
                 }
-                if &self.vision_in_raw[self.vision_in_pos..self.vision_in_pos + 16] == &self.uuid {
+                if self.vision_in_raw[self.vision_in_pos..self.vision_in_pos + 16] == self.uuid {
                     self.vision_in_pos += 16;
                     self.vision_read_first = false;
                     continue;
@@ -894,39 +997,6 @@ impl AsyncWrite for VlessStream {
     }
 }
 
-/// End-to-end latency test through a VLESS node to `cp.cloudflare.com/generate_204`.
-pub async fn test_node_latency(node: &VlessNode) -> Result<u64, String> {
-    if !node.supported {
-        return Err("unsupported".to_string());
-    }
-    let start = Instant::now();
-    let target = TargetAddr::Domain("cp.cloudflare.com".to_string(), 80);
-    let mut stream =
-        tokio::time::timeout(Duration::from_secs(6), VlessStream::connect(node, &target))
-            .await
-            .map_err(|_| "connect timeout".to_string())?
-            .map_err(|e| e.to_string())?;
-
-    let req = b"GET /generate_204 HTTP/1.1\r\nHost: cp.cloudflare.com\r\nConnection: close\r\n\r\n";
-    stream.write_all(req).await.map_err(|e| e.to_string())?;
-    stream.flush().await.map_err(|e| e.to_string())?;
-
-    let mut resp = [0u8; 256];
-    let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut resp))
-        .await
-        .map_err(|_| "read timeout".to_string())?
-        .map_err(|e| e.to_string())?;
-    let text = std::str::from_utf8(&resp[..n]).unwrap_or("");
-    if text.contains("204") || text.contains("200") {
-        Ok(start.elapsed().as_millis() as u64)
-    } else {
-        Err(format!(
-            "unexpected resp: {}",
-            text.lines().next().unwrap_or("<empty>")
-        ))
-    }
-}
-
 #[allow(dead_code)]
 fn _check_ip_types(_: Ipv4Addr, _: Ipv6Addr) {}
 
@@ -956,15 +1026,5 @@ mod tests {
         assert_eq!(hdr_v[18], 0x0a);
         assert_eq!(hdr_v[19], 16);
         assert_eq!(&hdr_v[20..36], b"xtls-rprx-vision");
-    }
-
-    #[tokio::test]
-    #[ignore]
-    async fn test_live_reality_nodes() {
-        let cfg = crate::config::load_singbox_config("../sing-box-config.json").unwrap();
-        for n in cfg.vless_nodes.iter().filter(|n| n.is_reality) {
-            let res = test_node_latency(n).await;
-            println!("REALITY [{}] => {:?}", n.tag, res);
-        }
     }
 }
