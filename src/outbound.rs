@@ -416,4 +416,45 @@ mod tests {
         assert!(tested_protos.contains("socks"), "socks failed");
         assert!(tested_protos.contains("hysteria2"), "hysteria2 failed");
     }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_live_https_over_reality_vision() {
+        let raw = std::fs::read_to_string("../import.json").expect("read ../import.json");
+        let nodes = parse_nodes_import(&raw).expect("parse ../import.json");
+        let us_self = nodes
+            .iter()
+            .find(|n| n.tag == "us_self")
+            .expect("us_self node");
+        let host = "daily-cloudcode-pa.googleapis.com";
+        let target = TargetAddr::Domain(host.to_string(), 443);
+        let stream = ProxyStream::connect(us_self, &target)
+            .await
+            .expect("connect us_self");
+        let sni = ServerName::try_from(host.to_string()).unwrap();
+        let connector = TlsConnector::from(shared_tls_config(false));
+        let mut tls = connector
+            .connect(sni, stream)
+            .await
+            .expect("inner TLS 1.3 handshake over REALITY+Vision");
+        let req = format!(
+            "GET / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            host
+        );
+        tls.write_all(req.as_bytes()).await.expect("write https");
+        tls.flush().await.expect("flush https");
+        let mut resp = vec![0u8; 512];
+        let n = tls.read(&mut resp).await.expect("read https resp");
+        let text = String::from_utf8_lossy(&resp[..n]);
+        println!(
+            "HTTPS over us_self ({} bytes): {}",
+            n,
+            text.lines().next().unwrap_or("")
+        );
+        assert!(
+            n > 0 && text.starts_with("HTTP/1.1 "),
+            "expected HTTP response, got: {}",
+            text
+        );
+    }
 }

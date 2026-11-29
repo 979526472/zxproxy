@@ -532,6 +532,14 @@ pub enum TransportStream {
     Plain(TcpStream),
 }
 
+impl TransportStream {
+    pub fn enable_read_direct(&mut self) {
+        if let TransportStream::Reality(r) = self {
+            r.enable_read_direct();
+        }
+    }
+}
+
 impl AsyncRead for TransportStream {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -637,6 +645,7 @@ pub struct VlessStream {
     vision_content_rem: usize,
     vision_pad_rem: usize,
     vision_end_after_frame: bool,
+    vision_direct_after_frame: bool,
     vision_out_plain: Vec<u8>,
     vision_out_pos: usize,
     // Vision write padding state
@@ -741,6 +750,7 @@ impl VlessStream {
             vision_content_rem: 0,
             vision_pad_rem: 0,
             vision_end_after_frame: false,
+            vision_direct_after_frame: false,
             vision_out_plain: Vec::new(),
             vision_out_pos: 0,
             vision_write_pending: is_vision,
@@ -777,6 +787,10 @@ impl VlessStream {
                     && self.vision_end_after_frame
                 {
                     self.vision_read_active = false;
+                    if self.vision_direct_after_frame {
+                        self.vision_direct_after_frame = false;
+                        self.inner.enable_read_direct();
+                    }
                 }
                 continue;
             }
@@ -786,6 +800,10 @@ impl VlessStream {
                 self.vision_pad_rem -= skip;
                 if self.vision_pad_rem == 0 && self.vision_end_after_frame {
                     self.vision_read_active = false;
+                    if self.vision_direct_after_frame {
+                        self.vision_direct_after_frame = false;
+                        self.inner.enable_read_direct();
+                    }
                 }
                 continue;
             }
@@ -821,8 +839,13 @@ impl VlessStream {
             self.vision_content_rem = clen;
             self.vision_pad_rem = plen;
             self.vision_end_after_frame = cmd != 0x00;
+            self.vision_direct_after_frame = cmd == 0x02;
             if clen == 0 && plen == 0 && self.vision_end_after_frame {
                 self.vision_read_active = false;
+                if self.vision_direct_after_frame {
+                    self.vision_direct_after_frame = false;
+                    self.inner.enable_read_direct();
+                }
             }
         }
     }

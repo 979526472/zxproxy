@@ -435,6 +435,7 @@ pub struct RealityStream<S> {
     raw_in_pos: usize,
     plain_in: Vec<u8>,
     plain_in_pos: usize,
+    read_direct: bool,
     eof: bool,
     // Write buffer
     raw_out: Vec<u8>,
@@ -633,14 +634,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RealityStream<S> {
             raw_in_pos: 0,
             plain_in: Vec::with_capacity(16384),
             plain_in_pos: 0,
+            read_direct: false,
             eof: false,
             raw_out: Vec::with_capacity(16384),
             raw_out_pos: 0,
         })
     }
 
+    /// Switch the read half to raw passthrough (XTLS Vision `CommandPaddingDirect` 0x02).
+    /// Any remaining unread bytes in `raw_in` are forwarded directly as raw inner TLS data.
+    pub fn enable_read_direct(&mut self) {
+        if self.read_direct {
+            return;
+        }
+        self.read_direct = true;
+        if self.raw_in_pos < self.raw_in.len() {
+            self.plain_in
+                .extend_from_slice(&self.raw_in[self.raw_in_pos..]);
+            self.raw_in.clear();
+            self.raw_in_pos = 0;
+        }
+    }
+
     fn process_in_records(&mut self) -> io::Result<()> {
-        loop {
+        while self.plain_in_pos >= self.plain_in.len() {
             let avail = self.raw_in.len() - self.raw_in_pos;
             if avail < 5 {
                 break;
@@ -680,6 +697,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RealityStream<S> {
             )?;
             if inner_type == 0x17 {
                 self.plain_in.extend_from_slice(&plain);
+                // Yield one decrypted record at a time so Vision can switch to read_direct
+                // before the next (already raw) TCP record in `raw_in` is touched.
+                break;
             } else if inner_type == 0x15 {
                 // close_notify or alert
                 self.eof = true;
@@ -719,6 +739,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for RealityStream<S> {
             }
             if this.eof {
                 return Poll::Ready(Ok(()));
+            }
+            if this.read_direct {
+                return Pin::new(&mut this.inner).poll_read(cx, buf);
             }
             this.process_in_records()?;
             if this.plain_in_pos < this.plain_in.len() {
