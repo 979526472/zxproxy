@@ -10,11 +10,69 @@ use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{copy_bidirectional, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
+
+/// Zero-lock, zero-allocation stream wrapper that increments atomic byte counters
+/// as chunks flow through (no background timer, ~1 ns per read/write buffer).
+struct CountingStream<'a, S> {
+    inner: S,
+    up: &'a AtomicU64,
+    down: &'a AtomicU64,
+}
+
+impl<'a, S> CountingStream<'a, S> {
+    fn new(inner: S, up: &'a AtomicU64, down: &'a AtomicU64) -> Self {
+        Self { inner, up, down }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for CountingStream<'_, S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &res {
+            let n = buf.filled().len().saturating_sub(before);
+            if n > 0 {
+                self.up.fetch_add(n as u64, Ordering::Relaxed);
+            }
+        }
+        res
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<'_, S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &res {
+            if *n > 0 {
+                self.down.fetch_add(*n as u64, Ordering::Relaxed);
+            }
+        }
+        res
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
 
 pub const OUTBOUND_GROUP_PREFIX: &str = "group:";
 const CST_OFFSET_SECS: u64 = 8 * 3600;
@@ -227,6 +285,66 @@ impl AppState {
     pub fn find_supported_node(&self, tag: &str) -> Option<ProxyNode> {
         let nodes = self.nodes.read().unwrap();
         nodes.iter().find(|n| n.tag == tag && n.supported).cloned()
+    }
+
+    pub fn find_node_by_tag(&self, tag: &str) -> Option<ProxyNode> {
+        let nodes = self.nodes.read().unwrap();
+        nodes.iter().find(|n| n.tag == tag).cloned()
+    }
+
+    /// Replace an existing node by `original_tag`, cascading tag renames across all references.
+    pub fn update_node_by_tag(&self, original_tag: &str, updated: ProxyNode) -> Result<(), String> {
+        let new_tag = updated.tag.clone();
+        {
+            let mut nodes = self.nodes.write().unwrap();
+            let pos = nodes
+                .iter()
+                .position(|n| n.tag == original_tag)
+                .ok_or_else(|| format!("未找到节点: {}", original_tag))?;
+            if new_tag != original_tag && nodes.iter().any(|n| n.tag == new_tag) {
+                return Err(format!("节点名称「{}」已存在，请换一个名称", new_tag));
+            }
+            nodes[pos] = updated;
+        }
+        if new_tag != original_tag {
+            {
+                let mut active = self.active_node_tag.write().unwrap();
+                if *active == original_tag {
+                    *active = new_tag.clone();
+                }
+            }
+            {
+                let mut ogs = self.outbound_groups.write().unwrap();
+                for g in ogs.iter_mut() {
+                    for m in g.members.iter_mut() {
+                        if *m == original_tag {
+                            *m = new_tag.clone();
+                        }
+                    }
+                    if g.selected.as_deref() == Some(original_tag) {
+                        g.selected = Some(new_tag.clone());
+                    }
+                }
+            }
+            {
+                let mut dgs = self.rules.get_groups();
+                let mut changed = false;
+                for dg in dgs.iter_mut() {
+                    if dg.outbound == original_tag {
+                        dg.outbound = new_tag.clone();
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.rules.set_groups(dgs);
+                }
+            }
+            let mut lats = self.latencies_ms.write().unwrap();
+            if let Some(v) = lats.remove(original_tag) {
+                lats.insert(new_tag, v);
+            }
+        }
+        Ok(())
     }
 
     pub fn get_outbound_groups(&self) -> Vec<OutboundGroup> {
@@ -729,10 +847,9 @@ async fn relay_target(
                     "DIRECT".to_string(),
                     "ok".to_string(),
                 );
-                if let Ok((up, down)) = copy_bidirectional(&mut inbound, &mut outbound).await {
-                    state.bytes_up.fetch_add(up, Ordering::Relaxed);
-                    state.bytes_down.fetch_add(down, Ordering::Relaxed);
-                }
+                let mut counted =
+                    CountingStream::new(&mut inbound, &state.bytes_up, &state.bytes_down);
+                let _ = copy_bidirectional(&mut counted, &mut outbound).await;
             }
             Err(e) => {
                 state.failed_conns.fetch_add(1, Ordering::Relaxed);
@@ -756,10 +873,9 @@ async fn relay_target(
                     node.tag.clone(),
                     "ok".to_string(),
                 );
-                if let Ok((up, down)) = copy_bidirectional(&mut inbound, &mut outbound).await {
-                    state.bytes_up.fetch_add(up, Ordering::Relaxed);
-                    state.bytes_down.fetch_add(down, Ordering::Relaxed);
-                }
+                let mut counted =
+                    CountingStream::new(&mut inbound, &state.bytes_up, &state.bytes_down);
+                let _ = copy_bidirectional(&mut counted, &mut outbound).await;
             }
             Err(e) => {
                 state.failed_conns.fetch_add(1, Ordering::Relaxed);
@@ -963,10 +1079,9 @@ async fn handle_mixed_client(
                             "DIRECT".into(),
                             "ok".into(),
                         );
-                        if let Ok((up, down)) = copy_bidirectional(&mut stream, &mut out).await {
-                            state.bytes_up.fetch_add(up, Ordering::Relaxed);
-                            state.bytes_down.fetch_add(down, Ordering::Relaxed);
-                        }
+                        let mut counted =
+                            CountingStream::new(&mut stream, &state.bytes_up, &state.bytes_down);
+                        let _ = copy_bidirectional(&mut counted, &mut out).await;
                     } else {
                         state.failed_conns.fetch_add(1, Ordering::Relaxed);
                     }
@@ -982,10 +1097,9 @@ async fn handle_mixed_client(
                             node.tag,
                             "ok".into(),
                         );
-                        if let Ok((up, down)) = copy_bidirectional(&mut stream, &mut out).await {
-                            state.bytes_up.fetch_add(up, Ordering::Relaxed);
-                            state.bytes_down.fetch_add(down, Ordering::Relaxed);
-                        }
+                        let mut counted =
+                            CountingStream::new(&mut stream, &state.bytes_up, &state.bytes_down);
+                        let _ = copy_bidirectional(&mut counted, &mut out).await;
                     } else {
                         state.failed_conns.fetch_add(1, Ordering::Relaxed);
                     }

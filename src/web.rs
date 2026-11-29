@@ -69,6 +69,12 @@ struct TagReq {
 }
 
 #[derive(Deserialize)]
+struct UpdateNodeReq {
+    original_tag: String,
+    raw_json: String,
+}
+
+#[derive(Deserialize)]
 struct ImportNodesReq {
     raw: String,
     #[serde(default = "default_check_mode")]
@@ -508,6 +514,104 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                     state.persist_state();
                     write_response(&mut stream, "200 OK", "application/json", br#"{"ok":true}"#)
                         .await
+                }
+                Err(msg) => {
+                    let j = serde_json::json!({"ok": false, "error": msg}).to_string();
+                    write_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        j.as_bytes(),
+                    )
+                    .await
+                }
+            },
+            Err(e) => {
+                let j = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+                write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    j.as_bytes(),
+                )
+                .await
+            }
+        },
+        ("POST", "/api/node/detail") => match serde_json::from_slice::<TagReq>(body) {
+            Ok(req) => match state.find_node_by_tag(&req.tag) {
+                Some(node) => {
+                    let pretty = serde_json::to_string_pretty(&node.to_singbox_json())
+                        .unwrap_or_else(|_| "{}".to_string());
+                    let j = serde_json::json!({
+                        "ok": true,
+                        "tag": node.tag,
+                        "json": pretty
+                    })
+                    .to_string();
+                    write_response(&mut stream, "200 OK", "application/json", j.as_bytes()).await
+                }
+                None => {
+                    let j = serde_json::json!({"ok": false, "error": "未找到该节点"}).to_string();
+                    write_response(
+                        &mut stream,
+                        "404 Not Found",
+                        "application/json",
+                        j.as_bytes(),
+                    )
+                    .await
+                }
+            },
+            Err(e) => {
+                let j = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+                write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    j.as_bytes(),
+                )
+                .await
+            }
+        },
+        ("POST", "/api/node/update") => match serde_json::from_slice::<UpdateNodeReq>(body) {
+            Ok(req) => match parse_nodes_import(&req.raw_json) {
+                Ok(mut parsed) if parsed.len() == 1 => {
+                    let updated = parsed.remove(0);
+                    match state.update_node_by_tag(&req.original_tag, updated) {
+                        Ok(()) => {
+                            state.persist_state();
+                            write_response(
+                                &mut stream,
+                                "200 OK",
+                                "application/json",
+                                br#"{"ok":true}"#,
+                            )
+                            .await
+                        }
+                        Err(msg) => {
+                            let j = serde_json::json!({"ok": false, "error": msg}).to_string();
+                            write_response(
+                                &mut stream,
+                                "400 Bad Request",
+                                "application/json",
+                                j.as_bytes(),
+                            )
+                            .await
+                        }
+                    }
+                }
+                Ok(_) => {
+                    let j = serde_json::json!({
+                        "ok": false,
+                        "error": "节点详情编辑仅支持单个节点 JSON 对象"
+                    })
+                    .to_string();
+                    write_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        j.as_bytes(),
+                    )
+                    .await
                 }
                 Err(msg) => {
                     let j = serde_json::json!({"ok": false, "error": msg}).to_string();

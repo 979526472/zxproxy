@@ -106,6 +106,108 @@ impl ProxyNode {
             }
         }
     }
+
+    /// Export this node as clean sing-box compatible JSON for viewing/editing in Web UI.
+    pub fn to_singbox_json(&self) -> serde_json::Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("type".into(), serde_json::json!(self.protocol));
+        obj.insert("tag".into(), serde_json::json!(self.tag));
+        obj.insert("server".into(), serde_json::json!(self.server));
+        obj.insert("server_port".into(), serde_json::json!(self.server_port));
+
+        match self.protocol.as_str() {
+            "vless" => {
+                obj.insert("uuid".into(), serde_json::json!(self.uuid_str));
+                if !self.flow.is_empty() {
+                    obj.insert("flow".into(), serde_json::json!(self.flow));
+                }
+                if self.tls_enabled || self.is_reality {
+                    let mut tls = serde_json::Map::new();
+                    tls.insert("enabled".into(), serde_json::json!(true));
+                    if !self.sni.is_empty() {
+                        tls.insert("server_name".into(), serde_json::json!(self.sni));
+                    }
+                    if self.tls_insecure {
+                        tls.insert("insecure".into(), serde_json::json!(true));
+                    }
+                    if self.is_reality {
+                        let pbk = URL_SAFE_NO_PAD.encode(self.reality_public_key);
+                        let sid = hex_encode(&self.reality_short_id)
+                            .trim_end_matches("00")
+                            .to_string();
+                        tls.insert(
+                            "reality".into(),
+                            serde_json::json!({
+                                "enabled": true,
+                                "public_key": pbk,
+                                "short_id": sid
+                            }),
+                        );
+                    }
+                    obj.insert("tls".into(), serde_json::Value::Object(tls));
+                }
+                if self.ws_enabled {
+                    let path = if self.early_data_len > 0 {
+                        format!("{}?ed={}", self.ws_path, self.early_data_len)
+                    } else {
+                        self.ws_path.clone()
+                    };
+                    obj.insert(
+                        "transport".into(),
+                        serde_json::json!({
+                            "type": "ws",
+                            "path": path,
+                            "headers": {
+                                "Host": self.ws_host
+                            }
+                        }),
+                    );
+                }
+            }
+            "http" => {
+                if !self.username.is_empty() {
+                    obj.insert("username".into(), serde_json::json!(self.username));
+                }
+                if !self.password.is_empty() {
+                    obj.insert("password".into(), serde_json::json!(self.password));
+                }
+                if self.tls_enabled {
+                    let mut tls = serde_json::Map::new();
+                    tls.insert("enabled".into(), serde_json::json!(true));
+                    if !self.sni.is_empty() {
+                        tls.insert("server_name".into(), serde_json::json!(self.sni));
+                    }
+                    if self.tls_insecure {
+                        tls.insert("insecure".into(), serde_json::json!(true));
+                    }
+                    obj.insert("tls".into(), serde_json::Value::Object(tls));
+                }
+            }
+            "socks" => {
+                if !self.username.is_empty() {
+                    obj.insert("username".into(), serde_json::json!(self.username));
+                }
+                if !self.password.is_empty() {
+                    obj.insert("password".into(), serde_json::json!(self.password));
+                }
+            }
+            "hysteria2" => {
+                obj.insert("password".into(), serde_json::json!(self.password));
+                let mut tls = serde_json::Map::new();
+                tls.insert("enabled".into(), serde_json::json!(true));
+                if !self.sni.is_empty() {
+                    tls.insert("server_name".into(), serde_json::json!(self.sni));
+                }
+                if self.tls_insecure {
+                    tls.insert("insecure".into(), serde_json::json!(true));
+                }
+                obj.insert("tls".into(), serde_json::Value::Object(tls));
+            }
+            _ => {}
+        }
+
+        serde_json::Value::Object(obj)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -973,5 +1075,24 @@ https://user:pass@proxy.example.com:443#TestHttps";
         assert!(h.starts_with("v1:"));
         assert!(verify_password("my_secret_123", &h));
         assert!(!verify_password("admin", &h));
+    }
+
+    #[test]
+    fn test_node_to_singbox_json_roundtrip() {
+        let raw = fs::read_to_string("../import.json").expect("read ../import.json");
+        let nodes = parse_nodes_import(&raw).expect("parse ../import.json");
+        for proto in ["vless", "http", "socks", "hysteria2"] {
+            let n = nodes
+                .iter()
+                .find(|x| x.protocol == proto)
+                .expect("proto present");
+            let json_str = serde_json::to_string_pretty(&n.to_singbox_json()).unwrap();
+            let reparsed = parse_nodes_import(&json_str).expect("reparse");
+            assert_eq!(reparsed.len(), 1);
+            assert_eq!(reparsed[0].tag, n.tag);
+            assert_eq!(reparsed[0].protocol, n.protocol);
+            assert_eq!(reparsed[0].server, n.server);
+            assert_eq!(reparsed[0].server_port, n.server_port);
+        }
     }
 }
