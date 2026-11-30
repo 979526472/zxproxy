@@ -4,7 +4,7 @@ use crate::config::{
 };
 use crate::fakeip::{DomainRules, FakeIpPool};
 use crate::outbound::{test_node_latency, ProxyStream};
-use crate::sys::get_original_dst_v4;
+use crate::sys::{get_original_dst_v4, is_lan_ipv4};
 use crate::vless::TargetAddr;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
@@ -909,6 +909,8 @@ async fn relay_target(
     state.active_conns.fetch_sub(1, Ordering::Relaxed);
 }
 
+const MAX_ACTIVE_CONNS: u64 = 1024;
+
 /// Transparent TCP proxy listener using iptables REDIRECT + SO_ORIGINAL_DST.
 pub async fn run_transparent_proxy(
     listen_addr: SocketAddr,
@@ -918,7 +920,22 @@ pub async fn run_transparent_proxy(
     eprintln!("[tproxy] transparent REDIRECT listener on {}", listen_addr);
 
     loop {
-        let (inbound, peer) = listener.accept().await?;
+        let (inbound, peer) = match listener.accept().await {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[tproxy] accept error: {}", e);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        if !is_lan_ipv4(peer.ip()) {
+            drop(inbound);
+            continue;
+        }
+        if state.active_conns.load(Ordering::Relaxed) >= MAX_ACTIVE_CONNS {
+            drop(inbound);
+            continue;
+        }
         let _ = inbound.set_nodelay(true);
         let orig_dst = match get_original_dst_v4(&inbound) {
             Ok(dst) => dst,
@@ -928,20 +945,18 @@ pub async fn run_transparent_proxy(
             }
         };
 
-        if orig_dst.port() == listen_addr.port() && orig_dst.ip().is_loopback() {
+        // Guard against direct connections or self-loops: transparent proxy only handles Fake-IPs.
+        if orig_dst.port() == listen_addr.port() || !state.pool.contains(*orig_dst.ip()) {
+            drop(inbound);
             continue;
         }
 
-        let target = if state.pool.contains(*orig_dst.ip()) {
-            match state.pool.lookup_domain(*orig_dst.ip()) {
-                Some(domain) => TargetAddr::Domain(domain, orig_dst.port()),
-                None => {
-                    eprintln!("[tproxy] unknown Fake-IP {} from {}", orig_dst, peer);
-                    continue;
-                }
+        let target = match state.pool.lookup_domain(*orig_dst.ip()) {
+            Some(domain) => TargetAddr::Domain(domain, orig_dst.port()),
+            None => {
+                eprintln!("[tproxy] unknown Fake-IP {} from {}", orig_dst, peer);
+                continue;
             }
-        } else {
-            TargetAddr::Ip(IpAddr::V4(*orig_dst.ip()), orig_dst.port())
         };
 
         let st = Arc::clone(&state);
@@ -957,7 +972,22 @@ pub async fn run_mixed_proxy(listen_addr: SocketAddr, state: Arc<AppState>) -> i
     eprintln!("[mixed] SOCKS5/HTTP proxy listener on {}", listen_addr);
 
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = match listener.accept().await {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[mixed] accept error: {}", e);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        if !is_lan_ipv4(peer.ip()) {
+            drop(stream);
+            continue;
+        }
+        if state.active_conns.load(Ordering::Relaxed) >= MAX_ACTIVE_CONNS {
+            drop(stream);
+            continue;
+        }
         let _ = stream.set_nodelay(true);
         let st = Arc::clone(&state);
         tokio::spawn(async move {

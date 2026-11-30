@@ -226,7 +226,14 @@ pub async fn run_web_server(listen_addr: SocketAddr, state: Arc<AppState>) -> io
     );
 
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = match listener.accept().await {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[web] accept error: {}", e);
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                continue;
+            }
+        };
         if !is_lan_ipv4(peer.ip()) {
             eprintln!("[web] blocked non-LAN/IPv6 access from {}", peer);
             drop(stream);

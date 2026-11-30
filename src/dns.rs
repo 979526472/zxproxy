@@ -1,4 +1,5 @@
 use crate::fakeip::{DomainRules, FakeIpPool};
+use crate::sys::is_lan_ipv4;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -130,7 +131,17 @@ pub async fn run_dns_server(
 
     let mut buf = vec![0u8; 4096];
     loop {
-        let (n, peer) = sock.recv_from(&mut buf).await?;
+        let (n, peer) = match sock.recv_from(&mut buf).await {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[dns] recv_from error: {}", e);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        if !is_lan_ipv4(peer.ip()) {
+            continue;
+        }
         let req = buf[..n].to_vec();
         let sock_clone = Arc::clone(&sock);
         let pool_clone = Arc::clone(&pool);
