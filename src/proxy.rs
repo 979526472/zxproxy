@@ -87,6 +87,7 @@ pub fn now_unix_secs() -> u64 {
 #[derive(Debug, Clone, Serialize)]
 pub struct ConnRecord {
     pub ts_secs: u64,
+    pub ts_unix: u64,
     pub mode: String,
     pub peer: String,
     pub target: String,
@@ -615,6 +616,7 @@ impl AppState {
         }
         q.push_back(ConnRecord {
             ts_secs: self.started_at.elapsed().as_secs(),
+            ts_unix: now_unix_secs(),
             mode: mode.to_string(),
             peer,
             target,
