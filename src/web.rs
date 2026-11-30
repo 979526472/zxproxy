@@ -503,7 +503,7 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                 sys_mem_used_kb,
                 sys_mem_percent,
                 is_default_password: state.is_default_password(),
-                tproxy_enabled: is_tproxy_enabled(),
+                tproxy_enabled: state.tproxy_enabled.load(Ordering::Relaxed),
                 active_node_tag: active_tag,
                 nodes,
                 outbound_groups,
@@ -856,12 +856,17 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                 if req.enabled {
                     match enable_tproxy(&state.lan_if, state.dns_port, state.tcp_port) {
                         Ok(()) => {
-                            let j = serde_json::json!({"ok": true, "tproxy_enabled": is_tproxy_enabled()}).to_string();
+                            let actual = is_tproxy_enabled();
+                            state.tproxy_enabled.store(actual, Ordering::Relaxed);
+                            let j = serde_json::json!({"ok": true, "tproxy_enabled": actual})
+                                .to_string();
                             write_response(&mut stream, "200 OK", "application/json", j.as_bytes())
                                 .await
                         }
                         Err(msg) => {
-                            let j = serde_json::json!({"ok": false, "error": msg, "tproxy_enabled": is_tproxy_enabled()}).to_string();
+                            let actual = is_tproxy_enabled();
+                            state.tproxy_enabled.store(actual, Ordering::Relaxed);
+                            let j = serde_json::json!({"ok": false, "error": msg, "tproxy_enabled": actual}).to_string();
                             write_response(
                                 &mut stream,
                                 "500 Internal Server Error",
@@ -873,8 +878,9 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                     }
                 } else {
                     disable_tproxy(&state.lan_if);
-                    let j = serde_json::json!({"ok": true, "tproxy_enabled": is_tproxy_enabled()})
-                        .to_string();
+                    let actual = is_tproxy_enabled();
+                    state.tproxy_enabled.store(actual, Ordering::Relaxed);
+                    let j = serde_json::json!({"ok": true, "tproxy_enabled": actual}).to_string();
                     write_response(&mut stream, "200 OK", "application/json", j.as_bytes()).await
                 }
             }

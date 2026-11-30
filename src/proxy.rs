@@ -11,7 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -154,6 +154,7 @@ pub struct AppState {
     pub failed_conns: AtomicU64,
     pub bytes_up: AtomicU64,
     pub bytes_down: AtomicU64,
+    pub tproxy_enabled: AtomicBool,
     pub recent_conns: RwLock<VecDeque<ConnRecord>>,
 }
 
@@ -199,6 +200,7 @@ impl AppState {
             failed_conns: AtomicU64::new(0),
             bytes_up: AtomicU64::new(0),
             bytes_down: AtomicU64::new(0),
+            tproxy_enabled: AtomicBool::new(false),
             recent_conns: RwLock::new(VecDeque::with_capacity(32)),
         }
     }
