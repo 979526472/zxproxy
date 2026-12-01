@@ -109,9 +109,9 @@ flowchart TD
 - **自动故障恢复**：`zxproxy` 异常退出后，守护进程会在 0.1 秒内清理 `ZXPROXY` 防火墙链并恢复原厂直连，2 秒后自动重新拉起。
 - **安全启动**：每次重启均保持透明代理关闭状态，避免程序异常或配置问题影响正常上网。
 
-## 三、安装与使用
+## 四、安装与使用
 
-### 3.1 交叉编译
+### 4.1 交叉编译
 
 ```bash
 rustup target add aarch64-unknown-linux-musl
@@ -124,7 +124,7 @@ cargo build --release --target aarch64-unknown-linux-musl
 
 产物位于 `target/aarch64-unknown-linux-musl/release/zxproxy`。
 
-### 3.2 持久化安装到 `/Plugin/zxproxy/`
+### 4.2 首次持久化安装到 `/Plugin/zxproxy/`
 
 ```bash
 ssh sr7410 'mkdir -p /Plugin/zxproxy && cat > /Plugin/zxproxy/zxproxy && chmod +x /Plugin/zxproxy/zxproxy' < target/aarch64-unknown-linux-musl/release/zxproxy
@@ -138,15 +138,40 @@ ssh sr7410 '/Plugin/zxproxy/zxproxy.sh start'
 - 局域网代理入口：`192.168.0.1:2334`（HTTP / SOCKS5 混合端口）；
 - 全局透明代理：默认关闭，在面板顶部按需一键开关，仅命中代理域名分组的流量进入代理。
 
-### 3.3 开机自启
+### 4.3 后续升级更新（保留已有配置）
 
-在 `/Plugin/dlspeed_rt/dlspeed_monitor.sh` 的 `while true` 之前插入一行：
+开发新功能或拉取更新后，先按 **4.1** 重新交叉编译，再执行以下命令替换二进制与脚本（无需重新配置开机自启，也不会覆盖 `/Plugin/zxproxy/state.json`，已配置的节点、订阅、分组与后台密码均会保留）：
+
+```bash
+# 1. 停止当前服务（自动清理 iptables 规则）
+ssh sr7410 '/Plugin/zxproxy/zxproxy.sh stop'
+
+# 2. 原子替换二进制文件（避免 Text file busy）
+ssh sr7410 'cat > /Plugin/zxproxy/zxproxy.new && chmod +x /Plugin/zxproxy/zxproxy.new && mv /Plugin/zxproxy/zxproxy.new /Plugin/zxproxy/zxproxy' < target/aarch64-unknown-linux-musl/release/zxproxy
+
+# 3. 如有改动守护脚本，同步更新（未改动也可安全覆盖）
+ssh sr7410 'cat > /Plugin/zxproxy/zxproxy.sh && chmod +x /Plugin/zxproxy/zxproxy.sh' < scripts/zxproxy.sh
+
+# 4. 重新启动并确认运行状态
+ssh sr7410 '/Plugin/zxproxy/zxproxy.sh start && /Plugin/zxproxy/zxproxy.sh status'
+```
+
+### 4.4 开机自启（仅首次安装执行）
+
+先检查是否已经添加过开机自启，避免重复写入：
+
+```bash
+ssh sr7410 'grep "zxproxy-autostart" /Plugin/dlspeed_rt/dlspeed_monitor.sh || echo "未配置开机自启"'
+```
+
+- 如果已有输出，说明已经配置过，**升级更新时无需再次执行**；
+- 如果提示 `未配置开机自启`，在 `/Plugin/dlspeed_rt/dlspeed_monitor.sh` 的 `while true` 之前插入一行即可：
 
 ```sh
 [ -x /Plugin/zxproxy/zxproxy.sh ] && /Plugin/zxproxy/zxproxy.sh start & # zxproxy-autostart
 ```
 
-### 3.4 常用运维命令
+### 4.5 常用运维命令
 
 ```bash
 # 查看运行状态
@@ -164,6 +189,6 @@ ssh sr7410 '/Plugin/zxproxy/zxproxy.sh start'
 /Plugin/zxproxy/zxproxy.sh uninstall
 ```
 
-## 四、开源协议
+## 五、开源协议
 
 本项目基于 **[MIT License](https://opensource.org/licenses/MIT)** 开源：免费使用、修改与分发，按“现状（AS IS）”提供，不附带任何明示或暗示的担保。
