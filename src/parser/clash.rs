@@ -192,6 +192,51 @@ impl ClashProxyFields {
                     source_sub: None,
                 })
             }
+            "trojan" => {
+                let ws_enabled = self.network == "ws";
+                let (ws_path, path_ed) = if ws_enabled {
+                    parse_ws_early_data(if self.ws_path.is_empty() {
+                        "/"
+                    } else {
+                        &self.ws_path
+                    })
+                } else {
+                    ("/".to_string(), 0)
+                };
+                let early_data_len = if path_ed > 0 {
+                    path_ed
+                } else {
+                    self.max_early_data
+                };
+                let ws_host = if self.ws_host.is_empty() {
+                    sni.clone()
+                } else {
+                    self.ws_host
+                };
+                Some(ProxyNode {
+                    protocol: "trojan".to_string(),
+                    tag,
+                    server: self.server,
+                    server_port: self.port,
+                    uuid: [0u8; 16],
+                    uuid_str: String::new(),
+                    flow: String::new(),
+                    username: String::new(),
+                    password: self.password,
+                    tls_enabled: true,
+                    tls_insecure: self.skip_cert_verify,
+                    sni,
+                    ws_enabled,
+                    ws_path,
+                    ws_host,
+                    early_data_len,
+                    is_reality: false,
+                    reality_public_key: [0u8; 32],
+                    reality_short_id: [0u8; 8],
+                    supported: true,
+                    source_sub: None,
+                })
+            }
             "hysteria2" | "hy2" => Some(ProxyNode {
                 protocol: "hysteria2".to_string(),
                 tag,

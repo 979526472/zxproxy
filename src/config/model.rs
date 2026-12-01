@@ -94,7 +94,7 @@ pub fn format_local_timestamp(unix_secs: u64) -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProxyNode {
-    /// "vless" | "http" | "socks" | "hysteria2"
+    /// "vless" | "http" | "socks" | "hysteria2" | "trojan"
     #[serde(default = "default_protocol")]
     pub protocol: String,
     pub tag: String,
@@ -148,6 +148,19 @@ impl ProxyNode {
             }
             "socks" => "SOCKS5".to_string(),
             "hysteria2" => "Hysteria2".to_string(),
+            "trojan" => {
+                if self.ws_enabled {
+                    if self.tls_enabled {
+                        "Trojan+TLS+WS".to_string()
+                    } else {
+                        "Trojan+WS".to_string()
+                    }
+                } else if self.tls_enabled {
+                    "Trojan+TLS".to_string()
+                } else {
+                    "Trojan".to_string()
+                }
+            }
             _ => {
                 if self.is_reality {
                     if !self.flow.is_empty() {
@@ -265,6 +278,35 @@ impl ProxyNode {
                     tls.insert("insecure".into(), serde_json::json!(true));
                 }
                 obj.insert("tls".into(), serde_json::Value::Object(tls));
+            }
+            "trojan" => {
+                obj.insert("password".into(), serde_json::json!(self.password));
+                let mut tls = serde_json::Map::new();
+                tls.insert("enabled".into(), serde_json::json!(true));
+                if !self.sni.is_empty() {
+                    tls.insert("server_name".into(), serde_json::json!(self.sni));
+                }
+                if self.tls_insecure {
+                    tls.insert("insecure".into(), serde_json::json!(true));
+                }
+                obj.insert("tls".into(), serde_json::Value::Object(tls));
+                if self.ws_enabled {
+                    let path = if self.early_data_len > 0 {
+                        format!("{}?ed={}", self.ws_path, self.early_data_len)
+                    } else {
+                        self.ws_path.clone()
+                    };
+                    let mut headers = serde_json::Map::new();
+                    headers.insert("Host".into(), serde_json::json!(self.ws_host));
+                    obj.insert(
+                        "transport".into(),
+                        serde_json::json!({
+                            "type": "ws",
+                            "path": path,
+                            "headers": headers
+                        }),
+                    );
+                }
             }
             _ => {}
         }
@@ -743,6 +785,44 @@ pub fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
             supported: true,
             source_sub: None,
         }),
+        "trojan" => {
+            let (ws_enabled, ws_path, ws_host, early_data_len) = match ob.transport.as_ref() {
+                Some(tr) if tr.kind == "ws" => {
+                    let (p, ed) = parse_ws_early_data(&tr.path);
+                    let host = tr
+                        .headers
+                        .get("Host")
+                        .or_else(|| tr.headers.get("host"))
+                        .cloned()
+                        .unwrap_or_else(|| sni.clone());
+                    (true, p, host, ed)
+                }
+                _ => (false, "/".to_string(), sni.clone(), 0),
+            };
+            Some(ProxyNode {
+                protocol: "trojan".to_string(),
+                tag,
+                server: ob.server,
+                server_port: ob.server_port,
+                uuid: [0u8; 16],
+                uuid_str: String::new(),
+                flow: String::new(),
+                username: String::new(),
+                password: ob.password,
+                tls_enabled: true,
+                tls_insecure,
+                sni,
+                ws_enabled,
+                ws_path,
+                ws_host,
+                early_data_len,
+                is_reality: false,
+                reality_public_key: [0u8; 32],
+                reality_short_id: [0u8; 8],
+                supported: true,
+                source_sub: None,
+            })
+        }
         "hysteria2" => Some(ProxyNode {
             protocol: "hysteria2".to_string(),
             tag,

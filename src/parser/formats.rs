@@ -60,7 +60,7 @@ impl NodeFormatParser for JsonFormatParser {
         };
         if nodes.is_empty() {
             return Err(
-                "未在 JSON 中找到有效节点（支持 vless / http / socks / hysteria2）".to_string(),
+                "未在 JSON 中找到有效节点（支持 vless / http / socks / hysteria2 / trojan）".to_string(),
             );
         }
         Ok(nodes)
@@ -228,7 +228,7 @@ pub fn parse_nodes_import(raw: &str) -> Result<Vec<ProxyNode>, String> {
     registry().parse_with_error(
         raw,
         "粘贴内容为空",
-        "无法识别的格式，请粘贴 JSON（单个对象或数组）、Clash YAML 或 vless:// / hy2:// / http:// / socks5:// 链接",
+        "无法识别的格式，请粘贴 JSON（单个对象或数组）、Clash YAML 或 vless:// / hy2:// / trojan:// / http:// / socks5:// 链接",
     )
 }
 
@@ -237,6 +237,6 @@ pub fn parse_subscription_content(raw: &str) -> Result<Vec<ProxyNode>, String> {
     registry().parse_with_error(
         raw,
         "订阅内容为空",
-        "未在订阅中解析到支持的节点（当前支持 VLESS / Hysteria2 / SOCKS5 / HTTP，兼容 Sing-box JSON、Clash YAML/JSON、Base64 与分享链接）",
+        "未在订阅中解析到支持的节点（当前支持 VLESS / Trojan / Hysteria2 / SOCKS5 / HTTP，兼容 Sing-box JSON、Clash YAML/JSON、Base64 与分享链接）",
     )
 }

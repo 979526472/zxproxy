@@ -1,4 +1,5 @@
 use super::hy2::Hy2Stream;
+use super::trojan::TrojanStream;
 use super::vless::{dial_tcp_prefer_v4, shared_tls_config, TargetAddr, VlessStream};
 use crate::config::ProxyNode;
 use base64::engine::general_purpose::STANDARD as B64_STD;
@@ -77,6 +78,7 @@ pub enum ProxyStream {
     HttpTls(Box<PrefixedStream<TlsStream<TcpStream>>>),
     Socks(TcpStream),
     Hysteria2(Hy2Stream),
+    Trojan(TrojanStream),
 }
 
 impl AsyncRead for ProxyStream {
@@ -91,6 +93,7 @@ impl AsyncRead for ProxyStream {
             ProxyStream::HttpTls(s) => Pin::new(&mut **s).poll_read(cx, buf),
             ProxyStream::Socks(s) => Pin::new(s).poll_read(cx, buf),
             ProxyStream::Hysteria2(s) => Pin::new(s).poll_read(cx, buf),
+            ProxyStream::Trojan(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -107,6 +110,7 @@ impl AsyncWrite for ProxyStream {
             ProxyStream::HttpTls(s) => Pin::new(&mut **s).poll_write(cx, buf),
             ProxyStream::Socks(s) => Pin::new(s).poll_write(cx, buf),
             ProxyStream::Hysteria2(s) => Pin::new(s).poll_write(cx, buf),
+            ProxyStream::Trojan(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -117,6 +121,7 @@ impl AsyncWrite for ProxyStream {
             ProxyStream::HttpTls(s) => Pin::new(&mut **s).poll_flush(cx),
             ProxyStream::Socks(s) => Pin::new(s).poll_flush(cx),
             ProxyStream::Hysteria2(s) => Pin::new(s).poll_flush(cx),
+            ProxyStream::Trojan(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -127,6 +132,7 @@ impl AsyncWrite for ProxyStream {
             ProxyStream::HttpTls(s) => Pin::new(&mut **s).poll_shutdown(cx),
             ProxyStream::Socks(s) => Pin::new(s).poll_shutdown(cx),
             ProxyStream::Hysteria2(s) => Pin::new(s).poll_shutdown(cx),
+            ProxyStream::Trojan(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -350,6 +356,9 @@ impl ProxyStream {
             "hysteria2" => Hy2Stream::connect(node, target)
                 .await
                 .map(ProxyStream::Hysteria2),
+            "trojan" => TrojanStream::connect(node, target)
+                .await
+                .map(ProxyStream::Trojan),
             _ => VlessStream::connect(node, target)
                 .await
                 .map(|s| ProxyStream::Vless(Box::new(s))),
