@@ -1,8 +1,8 @@
-use crate::config::{parse_nodes_import, DomainGroup, OutboundGroup, Subscription};
-use crate::fakeip::{find_duplicate_domains, DuplicateDomain};
-use crate::outbound::test_node_latency;
-use crate::proxy::{run_urltest_for_group, AppState, ConnRecord};
-use crate::sub::{fetch_subscription_text, parse_subscription_content};
+use crate::config::{DomainGroup, OutboundGroup, Subscription};
+use crate::parser::{fetch_subscription_text, parse_nodes_import, parse_subscription_content};
+use crate::protocol::{normalize_speedtest_target, test_node_latency_with_target};
+use crate::proxy::{run_urltest_for_group, AppState, ConnRecord, SpeedtestProgress};
+use crate::routing::{find_duplicate_domains, DuplicateDomain};
 use crate::sys::{disable_tproxy, enable_tproxy, is_lan_ipv4, is_tproxy_enabled};
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -45,6 +45,8 @@ struct StatusResponse {
     is_default_password: bool,
     tproxy_enabled: bool,
     mixed_port: u16,
+    speedtest_target: String,
+    speedtest_progress: SpeedtestProgress,
     active_node_tag: String,
     nodes: Vec<NodeView>,
     outbound_groups: Vec<OutboundGroup>,
@@ -69,6 +71,11 @@ struct ChangePasswordReq {
 #[derive(Deserialize)]
 struct TagReq {
     tag: String,
+}
+
+#[derive(Deserialize)]
+struct TagsReq {
+    tags: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -129,6 +136,11 @@ struct CheckDomainReq {
 #[derive(Deserialize)]
 struct TproxyReq {
     enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct SpeedtestTargetReq {
+    target: String,
 }
 
 fn read_proc_status() -> (u64, String) {
@@ -527,6 +539,8 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                 is_default_password: state.is_default_password(),
                 tproxy_enabled: state.tproxy_enabled.load(Ordering::Relaxed),
                 mixed_port: state.mixed_port,
+                speedtest_target: state.get_speedtest_target(),
+                speedtest_progress: state.speedtest_progress.read().unwrap().clone(),
                 active_node_tag: active_tag,
                 nodes,
                 outbound_groups,
@@ -672,6 +686,35 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                     state.persist_state();
                     write_response(&mut stream, "200 OK", "application/json", br#"{"ok":true}"#)
                         .await
+                }
+                Err(msg) => {
+                    let j = serde_json::json!({"ok": false, "error": msg}).to_string();
+                    write_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        j.as_bytes(),
+                    )
+                    .await
+                }
+            },
+            Err(e) => {
+                let j = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+                write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    j.as_bytes(),
+                )
+                .await
+            }
+        },
+        ("POST", "/api/nodes/delete") => match serde_json::from_slice::<TagsReq>(body) {
+            Ok(req) => match state.delete_nodes_by_tags(&req.tags) {
+                Ok(deleted) => {
+                    state.persist_state();
+                    let j = serde_json::json!({"ok": true, "deleted": deleted}).to_string();
+                    write_response(&mut stream, "200 OK", "application/json", j.as_bytes()).await
                 }
                 Err(msg) => {
                     let j = serde_json::json!({"ok": false, "error": msg}).to_string();
@@ -934,38 +977,110 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                 .await
             }
         },
-        ("POST", "/api/test") => {
-            let snapshot = state.nodes.read().unwrap().clone();
-            let mut handles = Vec::new();
-            for node in snapshot {
-                if !node.supported {
-                    continue;
+        ("POST", "/api/speedtest-target") => {
+            match serde_json::from_slice::<SpeedtestTargetReq>(body) {
+                Ok(req) => {
+                    let norm = normalize_speedtest_target(&req.target);
+                    state.set_speedtest_target(norm);
+                    state.persist_state();
+                    let j = serde_json::json!({"ok": true, "speedtest_target": norm}).to_string();
+                    write_response(&mut stream, "200 OK", "application/json", j.as_bytes()).await
                 }
-                handles.push(tokio::spawn(async move {
-                    let tag = node.tag.clone();
-                    let res = test_node_latency(&node).await;
-                    (tag, res)
-                }));
+                Err(e) => {
+                    let j = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+                    write_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        j.as_bytes(),
+                    )
+                    .await
+                }
             }
-            let mut results = serde_json::Map::new();
-            let mut updates = Vec::new();
-            for h in handles {
-                if let Ok((tag, res)) = h.await {
-                    let ms = match res {
-                        Ok(v) => v as i64,
-                        Err(_) => -1,
-                    };
-                    updates.push((tag.clone(), ms));
-                    results.insert(tag, serde_json::json!(ms));
-                }
+        }
+        ("POST", "/api/test") => {
+            if let Ok(req) = serde_json::from_slice::<SpeedtestTargetReq>(body) {
+                state.set_speedtest_target(&req.target);
+                state.persist_state();
+            }
+            let cur_prog = state.speedtest_progress.read().unwrap().clone();
+            if cur_prog.running {
+                let j = serde_json::json!({
+                    "ok": true,
+                    "already_running": true,
+                    "progress": cur_prog
+                })
+                .to_string();
+                return write_response(&mut stream, "200 OK", "application/json", j.as_bytes())
+                    .await;
+            }
+            let target_id = state.get_speedtest_target();
+            let nodes_to_test: Vec<_> = state
+                .nodes
+                .read()
+                .unwrap()
+                .iter()
+                .filter(|n| n.supported)
+                .cloned()
+                .collect();
+            let total = nodes_to_test.len();
+            if total == 0 {
+                let j = serde_json::json!({"ok": true, "started": false, "total": 0}).to_string();
+                return write_response(&mut stream, "200 OK", "application/json", j.as_bytes())
+                    .await;
             }
             {
-                let mut map = state.latencies_ms.write().unwrap();
-                for (tag, ms) in updates {
-                    map.insert(tag, ms);
-                }
+                let mut prog = state.speedtest_progress.write().unwrap();
+                *prog = SpeedtestProgress {
+                    running: true,
+                    total,
+                    completed: 0,
+                    succeeded: 0,
+                    failed: 0,
+                    current_tag: String::new(),
+                };
             }
-            let j = serde_json::json!({"ok": true, "latencies_ms": results}).to_string();
+            let st_bg = Arc::clone(&state);
+            tokio::spawn(async move {
+                let sem = Arc::new(tokio::sync::Semaphore::new(8));
+                let mut handles = Vec::with_capacity(nodes_to_test.len());
+                for node in nodes_to_test {
+                    let st_item = Arc::clone(&st_bg);
+                    let tid = target_id.clone();
+                    let sem_c = Arc::clone(&sem);
+                    handles.push(tokio::spawn(async move {
+                        let _permit = sem_c.acquire_owned().await;
+                        let tag = node.tag.clone();
+                        let res = test_node_latency_with_target(&node, &tid).await;
+                        let ms = match res {
+                            Ok(v) => v as i64,
+                            Err(_) => -1,
+                        };
+                        st_item
+                            .latencies_ms
+                            .write()
+                            .unwrap()
+                            .insert(tag.clone(), ms);
+                        {
+                            let mut prog = st_item.speedtest_progress.write().unwrap();
+                            prog.completed += 1;
+                            if ms >= 0 {
+                                prog.succeeded += 1;
+                            } else {
+                                prog.failed += 1;
+                            }
+                            prog.current_tag = tag;
+                        }
+                    }));
+                }
+                for h in handles {
+                    let _ = h.await;
+                }
+                let mut prog = st_bg.speedtest_progress.write().unwrap();
+                prog.running = false;
+                prog.current_tag.clear();
+            });
+            let j = serde_json::json!({"ok": true, "started": true, "total": total}).to_string();
             write_response(&mut stream, "200 OK", "application/json", j.as_bytes()).await
         }
         ("GET", "/api/outbound-groups") => {

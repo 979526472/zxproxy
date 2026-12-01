@@ -1,4 +1,4 @@
-use crate::fakeip::{DomainRules, FakeIpPool};
+use super::fakeip::{DomainRules, FakeIpPool};
 use crate::sys::is_lan_ipv4;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;

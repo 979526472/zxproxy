@@ -126,6 +126,7 @@ tr:last-child td{border-bottom:none;}
 .item-card{background:var(--card2);border:1px solid var(--border);border-radius:10px;padding:14px;display:flex;flex-direction:column;gap:10px;min-width:0;transition:border-color .15s ease,box-shadow .15s ease;}
 .item-card:hover{border-color:var(--border-strong);}
 .item-card.active-item{border-color:var(--accent);box-shadow:0 0 0 1px var(--focus-ring);}
+.item-card.selected-item{border-color:var(--accent);background:var(--pri-bg);}
 .item-top{display:flex;align-items:center;justify-content:space-between;gap:10px;min-width:0;}
 .item-head-main{min-width:0;flex:1;}
 .item-badges{display:flex;align-items:center;gap:6px;flex-shrink:0;white-space:nowrap;}
@@ -183,6 +184,27 @@ tr:last-child td{border-bottom:none;}
 .toast.ok{border-color:var(--ok-border);background:var(--card);color:var(--ok-text);}
 .toast.err{border-color:var(--err-border);background:var(--card);color:var(--err-text);}
 
+.toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px;}
+.toolbar-search{flex:1;min-width:180px;}
+.toolbar-select{width:auto;min-width:130px;}
+.node-chk{width:15px;height:15px;accent-color:var(--accent);cursor:pointer;flex-shrink:0;margin:0;}
+.batch-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 12px;border:1px solid var(--border);border-radius:8px;background:var(--card2);margin-bottom:12px;font-size:12px;}
+.batch-bar-left,.batch-bar-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
+.progress-card{display:none;flex-direction:column;gap:8px;padding:10px 12px;border:1px solid var(--info-border);border-radius:8px;background:var(--info-bg);margin-bottom:12px;font-size:12px;}
+.progress-card.show{display:flex;}
+.progress-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;}
+.progress-track{width:100%;height:7px;border-radius:999px;background:var(--border);overflow:hidden;}
+.progress-fill{height:100%;width:0%;border-radius:999px;background:var(--accent);transition:width .25s ease;}
+.th-sort{cursor:pointer;user-select:none;white-space:nowrap;}
+.th-sort:hover{color:var(--accent);}
+.seg-group{display:inline-flex;border:1px solid var(--border);border-radius:8px;overflow:hidden;background:var(--card2);flex-shrink:0;}
+.seg-btn{background:transparent;color:var(--muted);border-radius:0;padding:6px 10px;font-size:12px;font-weight:500;border:none;}
+.seg-btn:hover{color:var(--text);}
+.seg-btn.active{background:var(--accent);color:#fff;}
+.link-btn{background:transparent;color:var(--muted);padding:4px 0;font-size:12px;font-weight:500;}
+.link-btn:hover{color:var(--accent);}
+.forgot-box{margin-top:12px;padding:10px 12px;border-radius:8px;background:var(--info-bg);border:1px solid var(--info-border);color:var(--text);font-size:12px;line-height:1.6;}
+
 @media(max-width:640px){
   .topbar-inner{padding:8px 12px;gap:8px;}
   .container{padding:12px;}
@@ -205,11 +227,19 @@ tr:last-child td{border-bottom:none;}
       </div>
     </div>
     <div class="field" style="margin-bottom:14px;">
-      <label>管理密码（默认 admin）</label>
-      <input type="password" id="login-pw" placeholder="请输入密码" onkeydown="if(event.key==='Enter')doLogin()">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <label>管理密码</label>
+        <button type="button" class="link-btn" onclick="toggleForgotHint()">忘记密码？</button>
+      </div>
+      <input type="password" id="login-pw" placeholder="请输入密码（默认 admin）" autocomplete="current-password" onkeydown="if(event.key==='Enter')doLogin()">
     </div>
     <button class="pri" style="width:100%;" onclick="doLogin()">登录</button>
     <div id="login-err" class="err-text" style="font-size:12px;margin-top:10px;"></div>
+    <div id="forgot-box" class="forgot-box" style="display:none;">
+      <b>如何重置密码为默认值 <code>admin</code>：</b><br>
+      请通过 SSH 登录路由器后台，执行以下命令即可立即重置密码并重启面板：<br>
+      <code style="display:inline-block;margin-top:4px;word-break:break-all;">/Plugin/zxproxy/zxproxy.sh reset-password</code>
+    </div>
   </div>
 </div>
 
@@ -340,10 +370,58 @@ tr:last-child td{border-bottom:none;}
       <div class="card">
         <div class="card-head">
           <div class="card-title">🌐 出口节点管理 <span class="badge" id="node-count-badge">0</span></div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <select id="speedtest-target-sel" onchange="onSpeedtestTargetChange(this.value)" title="选择延迟测速目标站" style="width:auto;padding:6px 10px;font-size:12px;">
+              <option value="google">测速源: Google</option>
+              <option value="cloudflare">测速源: Cloudflare</option>
+            </select>
             <button class="sec" onclick="testAllNodes()" id="btn-test-all">⚡ 全部测速</button>
             <button class="pri" onclick="openJsonImportModal()">📄 JSON 导入</button>
             <button class="pri" onclick="openSubUrlImportModal()">🔗 订阅地址导入</button>
+          </div>
+        </div>
+        <div class="toolbar">
+          <input type="text" id="node-filter-kw" class="toolbar-search" placeholder="搜索节点名称 / Host / 协议..." oninput="renderNodes(STATE)">
+          <select id="node-filter-sub" class="toolbar-select" onchange="renderNodes(STATE)">
+            <option value="">全部来源</option>
+          </select>
+          <select id="node-sort-mode" class="toolbar-select" onchange="setNodeSortMode(this.value)" title="排序方式">
+            <option value="default">默认排序</option>
+            <option value="lat_asc">延迟: 低 → 高</option>
+            <option value="lat_desc">延迟: 高 → 低</option>
+          </select>
+          <div class="seg-group" role="group" aria-label="视图切换">
+            <button type="button" class="seg-btn active" id="node-view-card-btn" onclick="setNodeViewMode('card')">卡片</button>
+            <button type="button" class="seg-btn" id="node-view-list-btn" onclick="setNodeViewMode('list')">列表</button>
+          </div>
+        </div>
+        <div class="progress-card" id="node-speedtest-progress" aria-live="polite">
+          <div class="progress-head">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <strong id="st-prog-title">⚡ 正在测速...</strong>
+              <span class="badge pri" id="st-prog-pct">0%</span>
+              <span class="muted" id="st-prog-current"></span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span class="badge ok" id="st-prog-ok">成功 0</span>
+              <span class="badge err" id="st-prog-fail">超时 0</span>
+              <span class="muted" id="st-prog-count">0 / 0</span>
+            </div>
+          </div>
+          <div class="progress-track"><div class="progress-fill" id="st-prog-fill"></div></div>
+        </div>
+        <div class="batch-bar" id="node-batch-bar">
+          <div class="batch-bar-left">
+            <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;user-select:none;font-weight:500;">
+              <input type="checkbox" id="node-select-all-chk" class="node-chk" onchange="toggleSelectAllNodes(this.checked)">
+              <span>全选当前</span>
+            </label>
+            <span class="badge" id="node-selected-badge">已选 0</span>
+          </div>
+          <div class="batch-bar-right">
+            <button type="button" class="sm sec" id="btn-select-timeout" onclick="selectTimeoutNodes()">⏱ 选中超时 (0)</button>
+            <button type="button" class="sm sec" id="btn-clear-selection" onclick="clearNodeSelection()" style="display:none;">取消选择</button>
+            <button type="button" class="sm danger" id="btn-delete-selected" onclick="deleteSelectedNodes()" disabled>🗑 删除选中</button>
           </div>
         </div>
         <div class="muted" style="font-size:12px;margin-bottom:12px;">
@@ -912,6 +990,10 @@ async function checkAuthAndBoot() {
     showLogin();
   }
 }
+function toggleForgotHint() {
+  const box = document.getElementById('forgot-box');
+  if (box) box.style.display = box.style.display === 'none' ? 'block' : 'none';
+}
 async function doLogin() {
   const pw = document.getElementById('login-pw').value;
   document.getElementById('login-err').textContent = '';
@@ -1418,10 +1500,16 @@ async function saveSub() {
   } catch (e) { toast(e.message, 'err'); }
 }
 async function deleteSub(id) {
-  if (!confirm('确定删除该订阅？')) return;
+  const sub = (STATE.subscriptions || []).find(x => x.id === id);
+  const name = sub ? sub.name : id;
+  const nodeCnt = (STATE.nodes || []).filter(n => n.source_sub === id).length;
+  const msg = nodeCnt > 0
+    ? `确定删除订阅「${name}」？\n\n注意：该订阅关联的 ${nodeCnt} 个全局节点也会一并被删除（已配置到静态节点组合的节点快照不受影响）。`
+    : `确定删除订阅「${name}」？`;
+  if (!confirm(msg)) return;
   try {
     await api('/api/subscriptions/delete', {method:'POST', body: JSON.stringify({id})});
-    toast('订阅已删除');
+    toast(nodeCnt > 0 ? `订阅已删除（同步清理 ${nodeCnt} 个关联节点）` : '订阅已删除');
     refreshStatus();
   } catch (e) { toast(e.message, 'err'); }
 }
@@ -1441,22 +1529,333 @@ async function updateSubNow(id, btn) {
 }
 
 // --- 节点管理 ---
+let NODE_VIEW_MODE = (() => {
+  try { return localStorage.getItem('zxproxy_node_view') === 'list' ? 'list' : 'card'; }
+  catch { return 'card'; }
+})();
+function setNodeViewMode(mode) {
+  NODE_VIEW_MODE = mode === 'list' ? 'list' : 'card';
+  try { localStorage.setItem('zxproxy_node_view', NODE_VIEW_MODE); } catch {}
+  renderNodes(STATE);
+}
+async function onSpeedtestTargetChange(val) {
+  try {
+    await api('/api/speedtest-target', {method:'POST', body: JSON.stringify({target: val})});
+    STATE.speedtest_target = val;
+    toast('测速目标站已切换为 ' + (val === 'cloudflare' ? 'Cloudflare' : 'Google (gstatic)'));
+  } catch (e) { toast(e.message, 'err'); }
+}
+function syncNodeToolbar(s) {
+  const targetSel = document.getElementById('speedtest-target-sel');
+  if (targetSel && document.activeElement !== targetSel) {
+    targetSel.value = s.speedtest_target === 'cloudflare' ? 'cloudflare' : 'google';
+  }
+  const cBtn = document.getElementById('node-view-card-btn');
+  const lBtn = document.getElementById('node-view-list-btn');
+  if (cBtn) cBtn.classList.toggle('active', NODE_VIEW_MODE === 'card');
+  if (lBtn) lBtn.classList.toggle('active', NODE_VIEW_MODE === 'list');
+
+  const subSel = document.getElementById('node-filter-sub');
+  if (subSel && document.activeElement !== subSel) {
+    const cur = subSel.value;
+    const subs = s.subscriptions || [];
+    const nextHtml = '<option value="">全部来源</option><option value="__manual__">手动导入/本地</option>' +
+      subs.map(x => `<option value="${esc(x.id)}">${esc(x.name)}</option>`).join('');
+    if (subSel.innerHTML !== nextHtml) {
+      subSel.innerHTML = nextHtml;
+      if ([...subSel.options].some(o => o.value === cur)) subSel.value = cur;
+      else subSel.value = '';
+    }
+  }
+}
+const SELECTED_NODE_TAGS = new Set();
+let NODE_SORT_MODE = (() => {
+  try {
+    const v = localStorage.getItem('zxproxy_node_sort');
+    return (v === 'lat_asc' || v === 'lat_desc') ? v : 'default';
+  } catch { return 'default'; }
+})();
+let SPEEDTEST_POLL_TIMER = null;
+let WAS_SPEEDTEST_RUNNING = false;
+
+function setNodeSortMode(mode) {
+  NODE_SORT_MODE = (mode === 'lat_asc' || mode === 'lat_desc') ? mode : 'default';
+  try { localStorage.setItem('zxproxy_node_sort', NODE_SORT_MODE); } catch {}
+  renderNodes(STATE);
+}
+function cycleNodeSortMode() {
+  const next = NODE_SORT_MODE === 'default'
+    ? 'lat_asc'
+    : (NODE_SORT_MODE === 'lat_asc' ? 'lat_desc' : 'default');
+  setNodeSortMode(next);
+}
+function sortLatencyRank(lat) {
+  if (lat == null) return 2; // untested
+  if (lat < 0) return 3;     // timeout
+  return 1;                  // valid ms
+}
+function getFilteredNodes(s) {
+  const allNodes = (s && s.nodes) || [];
+  const subFilter = document.getElementById('node-filter-sub')?.value || '';
+  const kw = (document.getElementById('node-filter-kw')?.value || '').trim().toLowerCase();
+  const filtered = allNodes.filter(n => {
+    if (subFilter === '__manual__' && n.source_sub) return false;
+    if (subFilter && subFilter !== '__manual__' && n.source_sub !== subFilter) return false;
+    if (kw) {
+      const hay = `${n.tag} ${n.server}:${n.port} ${n.transport}`.toLowerCase();
+      if (!hay.includes(kw)) return false;
+    }
+    return true;
+  });
+  if (NODE_SORT_MODE === 'lat_asc') {
+    filtered.sort((a, b) => {
+      const ra = sortLatencyRank(a.latency_ms), rb = sortLatencyRank(b.latency_ms);
+      if (ra !== rb) return ra - rb;
+      if (ra === 1) return a.latency_ms - b.latency_ms;
+      return 0;
+    });
+  } else if (NODE_SORT_MODE === 'lat_desc') {
+    const descRank = lat => (lat == null ? 3 : (lat < 0 ? 2 : 1));
+    filtered.sort((a, b) => {
+      const ra = descRank(a.latency_ms), rb = descRank(b.latency_ms);
+      if (ra !== rb) return ra - rb;
+      if (ra === 1) return b.latency_ms - a.latency_ms;
+      return 0;
+    });
+  }
+  return filtered;
+}
+function syncSpeedtestProgress(s) {
+  const p = s && s.speedtest_progress;
+  const box = document.getElementById('node-speedtest-progress');
+  const btn = document.getElementById('btn-test-all');
+  if (!p) return;
+
+  if (p.running) {
+    WAS_SPEEDTEST_RUNNING = true;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = `⏳ 测速中 (${p.completed}/${p.total})`;
+    }
+    if (box) {
+      const pct = p.total > 0 ? Math.min(100, Math.round((p.completed / p.total) * 100)) : 0;
+      box.classList.add('show');
+      document.getElementById('st-prog-title').textContent = '⚡ 正在测速...';
+      document.getElementById('st-prog-pct').textContent = `${pct}%`;
+      document.getElementById('st-prog-current').textContent = p.current_tag ? `最近完成: ${p.current_tag}` : '正在并发探测节点延迟...';
+      document.getElementById('st-prog-ok').textContent = `成功 ${p.succeeded}`;
+      document.getElementById('st-prog-fail').textContent = `超时 ${p.failed}`;
+      document.getElementById('st-prog-count').textContent = `${p.completed} / ${p.total}`;
+      document.getElementById('st-prog-fill').style.width = `${pct}%`;
+    }
+    startSpeedtestPolling();
+  } else {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '⚡ 全部测速';
+    }
+    if (WAS_SPEEDTEST_RUNNING) {
+      WAS_SPEEDTEST_RUNNING = false;
+      stopSpeedtestPolling();
+      if (box && p.total > 0) {
+        box.classList.add('show');
+        document.getElementById('st-prog-title').textContent = '✅ 测速完成';
+        document.getElementById('st-prog-pct').textContent = '100%';
+        document.getElementById('st-prog-current').textContent = '';
+        document.getElementById('st-prog-ok').textContent = `成功 ${p.succeeded}`;
+        document.getElementById('st-prog-fail').textContent = `超时 ${p.failed}`;
+        document.getElementById('st-prog-count').textContent = `${p.completed} / ${p.total}`;
+        document.getElementById('st-prog-fill').style.width = '100%';
+      }
+      toast(`全部节点测速完成：成功 ${p.succeeded}，超时 ${p.failed}`);
+    } else if (box && !p.running && p.total === 0) {
+      box.classList.remove('show');
+    }
+  }
+}
+function startSpeedtestPolling() {
+  if (SPEEDTEST_POLL_TIMER) return;
+  SPEEDTEST_POLL_TIMER = setInterval(() => {
+    refreshStatus();
+  }, 350);
+}
+function stopSpeedtestPolling() {
+  if (SPEEDTEST_POLL_TIMER) {
+    clearInterval(SPEEDTEST_POLL_TIMER);
+    SPEEDTEST_POLL_TIMER = null;
+  }
+}
+function syncNodeBatchBar(filteredNodes) {
+  const allChk = document.getElementById('node-select-all-chk');
+  const selBadge = document.getElementById('node-selected-badge');
+  const timeoutBtn = document.getElementById('btn-select-timeout');
+  const clearBtn = document.getElementById('btn-clear-selection');
+  const delBtn = document.getElementById('btn-delete-selected');
+
+  const totalSelected = SELECTED_NODE_TAGS.size;
+  const visibleSelected = filteredNodes.filter(n => SELECTED_NODE_TAGS.has(n.tag)).length;
+  const timeoutCount = filteredNodes.filter(n => n.latency_ms != null && n.latency_ms < 0).length;
+
+  if (allChk) {
+    allChk.disabled = filteredNodes.length === 0;
+    allChk.checked = filteredNodes.length > 0 && visibleSelected === filteredNodes.length;
+    allChk.indeterminate = visibleSelected > 0 && visibleSelected < filteredNodes.length;
+  }
+  if (selBadge) {
+    selBadge.textContent = `已选 ${totalSelected}`;
+    selBadge.className = totalSelected > 0 ? 'badge pri' : 'badge';
+  }
+  if (timeoutBtn) {
+    timeoutBtn.textContent = `⏱ 选中超时 (${timeoutCount})`;
+  }
+  if (clearBtn) {
+    clearBtn.style.display = totalSelected > 0 ? '' : 'none';
+  }
+  if (delBtn) {
+    delBtn.disabled = totalSelected === 0;
+    delBtn.textContent = totalSelected > 0 ? `🗑 删除选中 (${totalSelected})` : '🗑 删除选中';
+  }
+}
+function toggleNodeSelect(tag, checked) {
+  if (!tag) return;
+  if (checked) SELECTED_NODE_TAGS.add(tag);
+  else SELECTED_NODE_TAGS.delete(tag);
+  renderNodes(STATE);
+}
+function toggleSelectAllNodes(checked) {
+  const nodes = getFilteredNodes(STATE);
+  for (const n of nodes) {
+    if (checked) SELECTED_NODE_TAGS.add(n.tag);
+    else SELECTED_NODE_TAGS.delete(n.tag);
+  }
+  renderNodes(STATE);
+}
+function selectTimeoutNodes() {
+  const nodes = getFilteredNodes(STATE);
+  const timeouts = nodes.filter(n => n.latency_ms != null && n.latency_ms < 0);
+  if (!timeouts.length) {
+    toast('当前列表暂无测速超时的节点（请先执行测速）');
+    return;
+  }
+  for (const n of timeouts) SELECTED_NODE_TAGS.add(n.tag);
+  renderNodes(STATE);
+  toast(`已选中 ${timeouts.length} 个超时节点`);
+}
+function clearNodeSelection() {
+  SELECTED_NODE_TAGS.clear();
+  renderNodes(STATE);
+}
+async function deleteSelectedNodes() {
+  const tags = Array.from(SELECTED_NODE_TAGS);
+  if (!tags.length) return;
+  if (!confirm(`确定删除已选中的 ${tags.length} 个节点？若域名组直接绑定了其中节点，将自动回退；动态或开启自动清理的静态组合也会同步更新。`)) return;
+  const delBtn = document.getElementById('btn-delete-selected');
+  if (delBtn) delBtn.disabled = true;
+  try {
+    const r = await api('/api/nodes/delete', {method:'POST', body: JSON.stringify({tags})});
+    for (const t of tags) SELECTED_NODE_TAGS.delete(t);
+    toast(`已删除 ${r.deleted || tags.length} 个节点`);
+    refreshStatus();
+  } catch (e) {
+    toast(e.message, 'err');
+    if (delBtn) delBtn.disabled = SELECTED_NODE_TAGS.size === 0;
+  }
+}
 function renderNodes(s) {
-  const nodes = s.nodes || [];
-  document.getElementById('node-count-badge').textContent = nodes.length;
+  syncNodeToolbar(s);
+  syncSpeedtestProgress(s);
+  const sortSel = document.getElementById('node-sort-mode');
+  if (sortSel && document.activeElement !== sortSel) sortSel.value = NODE_SORT_MODE;
+  const allNodes = s.nodes || [];
+  const validTags = new Set(allNodes.map(n => n.tag));
+  for (const t of Array.from(SELECTED_NODE_TAGS)) {
+    if (!validTags.has(t)) SELECTED_NODE_TAGS.delete(t);
+  }
+
+  const subFilter = document.getElementById('node-filter-sub')?.value || '';
+  const kw = (document.getElementById('node-filter-kw')?.value || '').trim().toLowerCase();
+  const nodes = getFilteredNodes(s);
+  syncNodeBatchBar(nodes);
+
+  document.getElementById('node-count-badge').textContent = (subFilter || kw)
+    ? `${nodes.length} / ${allNodes.length}`
+    : `${allNodes.length}`;
+
   const box = document.getElementById('node-list');
-  if (!nodes.length) {
+  if (!allNodes.length) {
+    box.className = 'list-cards';
     box.innerHTML = '<div class="muted">暂无节点，请点击上方「JSON 导入」或「订阅地址导入」。</div>';
     return;
   }
+  if (!nodes.length) {
+    box.className = 'list-cards';
+    box.innerHTML = '<div class="muted">当前筛选条件下无匹配节点。</div>';
+    return;
+  }
+
+  const latHtml = n => n.latency_ms == null
+    ? '<span class="badge">未测速</span>'
+    : (n.latency_ms < 0 ? '<span class="badge err">超时</span>' : `<span class="badge ok">${n.latency_ms} ms</span>`);
+
+  if (NODE_VIEW_MODE === 'list') {
+    const visibleSelected = nodes.filter(n => SELECTED_NODE_TAGS.has(n.tag)).length;
+    const tblAllChecked = nodes.length > 0 && visibleSelected === nodes.length;
+    const sortMark = NODE_SORT_MODE === 'lat_asc' ? ' ↑' : (NODE_SORT_MODE === 'lat_desc' ? ' ↓' : ' ↕');
+    box.className = 'table-wrap';
+    box.innerHTML = `
+      <table>
+        <thead>
+          <tr>
+            <th style="width:36px;"><input type="checkbox" id="node-table-select-all" class="node-chk" ${tblAllChecked ? 'checked' : ''} onchange="toggleSelectAllNodes(this.checked)" title="全选当前"></th>
+            <th>节点名称</th><th>类型 / 来源</th><th>地址</th><th class="th-sort" onclick="cycleNodeSortMode()" title="点击切换延迟排序">延迟${sortMark}</th><th>操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${nodes.map(n => {
+            const checked = SELECTED_NODE_TAGS.has(n.tag);
+            const subTag = n.source_sub ? `<span class="badge">${esc(subNameById(n.source_sub))}</span>` : '';
+            const hostPort = `${n.server}:${n.port}`;
+            const rowBg = checked ? 'background:var(--pri-bg);' : (n.active ? 'background:var(--pri-bg);' : '');
+            return `
+            <tr ${rowBg ? `style="${rowBg}"` : ''}>
+              <td><input type="checkbox" class="node-chk" data-tag="${esc(n.tag)}" ${checked ? 'checked' : ''} onchange="toggleNodeSelect(this.dataset.tag, this.checked)"></td>
+              <td class="td-ellipsis" title="${esc(n.tag)}" style="max-width:220px;font-weight:600;">
+                ${n.active ? '<span class="badge pri" style="margin-right:4px;">默认</span>' : ''}${esc(n.tag)}
+              </td>
+              <td>
+                <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap;">
+                  <span class="badge mono">${esc(n.transport)}</span>${subTag}${n.supported ? '' : '<span class="badge err">配置不完整</span>'}
+                </div>
+              </td>
+              <td class="td-ellipsis mono muted" title="${esc(hostPort)}" style="max-width:240px;font-size:12px;">${esc(hostPort)}</td>
+              <td>${latHtml(n)}</td>
+              <td>
+                <div style="display:flex;gap:6px;flex-wrap:nowrap;">
+                  ${n.active ? '' : `<button class="sm pri" onclick="selectNode('${esc(n.tag)}')" ${n.supported?'':'disabled'}>设为默认</button>`}
+                  <button class="sm sec" onclick="openNodeEdit('${esc(n.tag)}')">编辑</button>
+                  <button class="sm danger" onclick="deleteNode('${esc(n.tag)}')">删除</button>
+                </div>
+              </td>
+            </tr>`;
+          }).join('')}
+        </tbody>
+      </table>`;
+    const tblChk = document.getElementById('node-table-select-all');
+    if (tblChk) tblChk.indeterminate = visibleSelected > 0 && visibleSelected < nodes.length;
+    return;
+  }
+
+  box.className = 'list-cards';
   box.innerHTML = nodes.map(n => {
-    const lat = n.latency_ms == null ? '' : (n.latency_ms < 0 ? '<span class="badge err">超时</span>' : `<span class="badge ok">${n.latency_ms} ms</span>`);
+    const checked = SELECTED_NODE_TAGS.has(n.tag);
+    const lat = n.latency_ms == null ? '' : latHtml(n);
     const subTag = n.source_sub ? `<span class="badge">${esc(subNameById(n.source_sub))}</span>` : '';
     const hostPort = `${n.server}:${n.port}`;
     return `
-    <div class="item-card ${n.active ? 'active-item' : ''}">
+    <div class="item-card ${n.active ? 'active-item' : ''} ${checked ? 'selected-item' : ''}">
       <div class="item-top">
-        <div class="item-head-main">
+        <div class="item-head-main" style="display:flex;align-items:center;gap:8px;">
+          <input type="checkbox" class="node-chk" data-tag="${esc(n.tag)}" ${checked ? 'checked' : ''} onchange="toggleNodeSelect(this.dataset.tag, this.checked)">
           <div class="item-name" title="${esc(n.tag)}">${esc(n.tag)}</div>
         </div>
         <div class="item-badges">
@@ -1503,12 +1902,21 @@ async function deleteNode(tag) {
 }
 async function testAllNodes() {
   const btn = document.getElementById('btn-test-all');
-  btn.disabled = true;
+  if (btn) btn.disabled = true;
   try {
-    await api('/api/test', {method:'POST', body: '{}'});
-    toast('全部节点测速完成');
+    const r = await api('/api/test', {method:'POST', body: '{}'});
+    if (r.total === 0) {
+      toast('暂无可测速的节点');
+      if (btn) btn.disabled = false;
+      return;
+    }
+    WAS_SPEEDTEST_RUNNING = true;
+    startSpeedtestPolling();
     refreshStatus();
-  } catch (e) { toast(e.message, 'err'); } finally { btn.disabled = false; }
+  } catch (e) {
+    toast(e.message, 'err');
+    if (btn) btn.disabled = false;
+  }
 }
 async function openNodeEdit(tag) {
   try {

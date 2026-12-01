@@ -1,5 +1,5 @@
+use super::reality::RealityStream;
 use crate::config::ProxyNode;
-use crate::reality::RealityStream;
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
 use base64::Engine;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};

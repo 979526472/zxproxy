@@ -3,10 +3,11 @@ use crate::config::{
     parse_daily_hm, save_state_atomic, verify_password, OutboundGroup, ProxyNode, SavedState,
     Subscription, MIN_URLTEST_INTERVAL_SECS,
 };
-use crate::fakeip::{DomainRules, FakeIpPool};
-use crate::outbound::{test_node_latency, ProxyStream};
+use crate::protocol::{
+    normalize_speedtest_target, test_node_latency_with_target, ProxyStream, TargetAddr,
+};
+use crate::routing::{DomainRules, FakeIpPool};
 use crate::sys::{get_original_dst_v4, is_lan_ipv4};
-use crate::vless::TargetAddr;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -121,6 +122,16 @@ pub struct DomainCheckResult {
     pub summary: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SpeedtestProgress {
+    pub running: bool,
+    pub total: usize,
+    pub completed: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub current_tag: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct GroupTestResult {
     pub group_name: String,
@@ -147,9 +158,11 @@ pub struct AppState {
     pub subscriptions: RwLock<Vec<Subscription>>,
     pub active_node_tag: RwLock<String>,
     pub admin_password_hash: RwLock<String>,
+    pub speedtest_target: RwLock<String>,
     pub auth_sessions: RwLock<VecDeque<String>>,
     pub prev_cpu_stat: Mutex<Option<(u64, u64)>>,
     pub latencies_ms: RwLock<HashMap<String, i64>>,
+    pub speedtest_progress: RwLock<SpeedtestProgress>,
     pub pool: Arc<FakeIpPool>,
     pub rules: Arc<DomainRules>,
     pub active_conns: AtomicU64,
@@ -212,9 +225,11 @@ impl AppState {
             subscriptions: RwLock::new(norm_subs),
             active_node_tag: RwLock::new(active_tag),
             admin_password_hash: RwLock::new(admin_password_hash),
+            speedtest_target: RwLock::new("google".to_string()),
             auth_sessions: RwLock::new(VecDeque::with_capacity(16)),
             prev_cpu_stat: Mutex::new(None),
             latencies_ms: RwLock::new(HashMap::new()),
+            speedtest_progress: RwLock::new(SpeedtestProgress::default()),
             pool,
             rules,
             active_conns: AtomicU64::new(0),
@@ -282,6 +297,14 @@ impl AppState {
         sessions.retain(|s| s != token);
     }
 
+    pub fn get_speedtest_target(&self) -> String {
+        self.speedtest_target.read().unwrap().clone()
+    }
+
+    pub fn set_speedtest_target(&self, raw: &str) {
+        *self.speedtest_target.write().unwrap() = normalize_speedtest_target(raw).to_string();
+    }
+
     pub fn persist_state(&self) {
         if let Some(ref path) = self.state_path {
             let saved = SavedState {
@@ -291,6 +314,7 @@ impl AppState {
                 outbound_groups: self.outbound_groups.read().unwrap().clone(),
                 subscriptions: self.subscriptions.read().unwrap().clone(),
                 admin_password_hash: self.admin_password_hash.read().unwrap().clone(),
+                speedtest_target: self.speedtest_target.read().unwrap().clone(),
             };
             if let Err(e) = save_state_atomic(path, &saved) {
                 eprintln!("[state] save {} failed: {}", path, e);
@@ -488,15 +512,34 @@ impl AppState {
     }
 
     pub fn delete_node_by_tag(&self, tag: &str) -> Result<(), String> {
+        let deleted = self.delete_nodes_by_tags(&[tag.to_string()])?;
+        if deleted == 0 {
+            return Err(format!("未找到节点: {}", tag));
+        }
+        Ok(())
+    }
+
+    pub fn delete_nodes_by_tags(&self, tags: &[String]) -> Result<usize, String> {
+        let tag_set: std::collections::HashSet<&str> = tags
+            .iter()
+            .map(|t| t.as_str())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tag_set.is_empty() {
+            return Err("未选择要删除的节点".to_string());
+        }
+
+        let deleted_count;
         {
             let mut nodes = self.nodes.write().unwrap();
             let before = nodes.len();
-            nodes.retain(|n| n.tag != tag);
-            if nodes.len() == before {
-                return Err(format!("未找到节点: {}", tag));
+            nodes.retain(|n| !tag_set.contains(n.tag.as_str()));
+            deleted_count = before - nodes.len();
+            if deleted_count == 0 {
+                return Err("未找到要删除的节点".to_string());
             }
             let mut active = self.active_node_tag.write().unwrap();
-            if *active == tag {
+            if tag_set.contains(active.as_str()) {
                 *active = nodes
                     .iter()
                     .find(|n| n.supported)
@@ -510,17 +553,24 @@ impl AppState {
             for g in og.iter_mut() {
                 // Static groups keep embedded snapshots unless auto_prune_deleted is enabled.
                 if g.group_mode == "dynamic" || g.auto_prune_deleted {
-                    g.members.retain(|m| m != tag);
-                    g.static_nodes.retain(|n| n.tag != tag);
-                    if g.selected.as_deref() == Some(tag) {
-                        g.selected = pick_best_member_from_latencies(&g.members, &lats);
+                    g.members.retain(|m| !tag_set.contains(m.as_str()));
+                    g.static_nodes.retain(|n| !tag_set.contains(n.tag.as_str()));
+                    if let Some(ref sel) = g.selected {
+                        if tag_set.contains(sel.as_str()) {
+                            g.selected = pick_best_member_from_latencies(&g.members, &lats);
+                        }
                     }
                 }
             }
         }
-        self.latencies_ms.write().unwrap().remove(tag);
+        {
+            let mut lats = self.latencies_ms.write().unwrap();
+            for tag in &tag_set {
+                lats.remove(*tag);
+            }
+        }
         self.reconcile_domain_groups();
-        Ok(())
+        Ok(deleted_count)
     }
 
     /// Reconcile domain groups after node/outbound-group updates:
@@ -714,10 +764,64 @@ impl AppState {
     }
 
     pub fn delete_subscription(&self, id: &str) -> bool {
-        let mut subs = self.subscriptions.write().unwrap();
-        let before = subs.len();
-        subs.retain(|s| s.id != id);
-        subs.len() != before
+        let removed_sub = {
+            let mut subs = self.subscriptions.write().unwrap();
+            let before = subs.len();
+            subs.retain(|s| s.id != id);
+            subs.len() != before
+        };
+        if !removed_sub {
+            return false;
+        }
+        let removed_tags: Vec<String> = {
+            let mut nodes = self.nodes.write().unwrap();
+            let mut tags = Vec::new();
+            nodes.retain(|n| {
+                if n.source_sub.as_deref() == Some(id) {
+                    tags.push(n.tag.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            if !tags.is_empty() {
+                let mut active = self.active_node_tag.write().unwrap();
+                if tags.iter().any(|t| t == &*active) {
+                    *active = nodes
+                        .iter()
+                        .find(|n| n.supported)
+                        .map(|n| n.tag.clone())
+                        .unwrap_or_default();
+                }
+            }
+            tags
+        };
+        if !removed_tags.is_empty() {
+            let lats = self.latencies_ms.read().unwrap().clone();
+            {
+                let mut og = self.outbound_groups.write().unwrap();
+                for g in og.iter_mut() {
+                    // Static groups keep their embedded node snapshots unless auto_prune_deleted is enabled.
+                    if g.group_mode == "dynamic" || g.auto_prune_deleted {
+                        g.members.retain(|m| !removed_tags.contains(m));
+                        g.static_nodes.retain(|n| !removed_tags.contains(&n.tag));
+                        if let Some(ref sel) = g.selected {
+                            if removed_tags.contains(sel) {
+                                g.selected = pick_best_member_from_latencies(&g.members, &lats);
+                            }
+                        }
+                    }
+                }
+            }
+            {
+                let mut map = self.latencies_ms.write().unwrap();
+                for t in &removed_tags {
+                    map.remove(t);
+                }
+            }
+            self.reconcile_domain_groups();
+        }
+        true
     }
 
     pub fn apply_subscription_result(
@@ -964,11 +1068,13 @@ pub async fn run_urltest_for_group(
         .filter_map(|tag| state.resolve_group_member_node(&group, tag))
         .collect();
 
+    let target_id = state.get_speedtest_target();
     let mut handles = Vec::with_capacity(target_nodes.len());
     for node in target_nodes {
+        let tid = target_id.clone();
         handles.push(tokio::spawn(async move {
             let tag = node.tag.clone();
-            let res = test_node_latency(&node).await;
+            let res = test_node_latency_with_target(&node, &tid).await;
             (tag, res)
         }));
     }
@@ -1116,8 +1222,8 @@ pub async fn run_subscription_scheduler(state: Arc<AppState>) {
                 .collect()
         };
         for sub in due_subs {
-            let fetched = match crate::sub::fetch_subscription_text(&sub.url).await {
-                Ok(raw) => crate::sub::parse_subscription_content(&raw),
+            let fetched = match crate::parser::fetch_subscription_text(&sub.url).await {
+                Ok(raw) => crate::parser::parse_subscription_content(&raw),
                 Err(e) => Err(e),
             };
             match state.apply_subscription_result(&sub.id, fetched) {
@@ -1505,7 +1611,7 @@ fn host_to_target(host: &str, port: u16) -> TargetAddr {
 mod tests {
     use super::*;
     use crate::config::DomainGroup;
-    use crate::fakeip::find_duplicate_domains;
+    use crate::routing::find_duplicate_domains;
 
     fn dummy_node(tag: &str) -> ProxyNode {
         ProxyNode {
@@ -1905,5 +2011,160 @@ mod tests {
             last_tested_unix: 100,
         }]);
         assert_eq!(st.get_outbound_groups()[0].selected.as_deref(), Some("N2"));
+    }
+
+    #[test]
+    fn test_delete_subscription_removes_nodes_but_keeps_static_group_snapshots() {
+        let mut n1 = dummy_node("SUB-HK");
+        n1.source_sub = Some("sub_1".into());
+        let mut n2 = dummy_node("SUB-JP");
+        n2.source_sub = Some("sub_1".into());
+        let n3 = dummy_node("MANUAL-US");
+
+        let sub = crate::config::Subscription {
+            id: "sub_1".into(),
+            name: "测试订阅".into(),
+            url: "https://example.com/sub".into(),
+            dup_strategy: "overwrite".into(),
+            schedule_mode: "off".into(),
+            interval_secs: 86400,
+            daily_time: "04:00".into(),
+            last_updated_unix: 0,
+            last_status: String::new(),
+            last_error: String::new(),
+            node_count: 2,
+        };
+        let rules = Arc::new(DomainRules::new(vec![
+            DomainGroup {
+                name: "DirectSubNode".into(),
+                outbound: "SUB-HK".into(),
+                domains: vec!["openai.com".into()],
+                fallback: "direct".into(),
+            },
+            DomainGroup {
+                name: "StaticSubGroup".into(),
+                outbound: "group:静态保留".into(),
+                domains: vec!["google.com".into()],
+                fallback: "direct".into(),
+            },
+        ]));
+        let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096));
+        let st = AppState::new(
+            vec![n1, n2, n3],
+            vec![],
+            vec![sub],
+            Some("SUB-HK".into()),
+            String::new(),
+            pool,
+            rules,
+            "br0".into(),
+            15353,
+            12345,
+            2334,
+            None,
+        );
+
+        st.set_outbound_groups(vec![OutboundGroup {
+            name: "静态保留".into(),
+            members: vec!["SUB-HK".into()],
+            group_mode: "static".into(),
+            static_nodes: vec![],
+            auto_prune_deleted: false,
+            dyn_sub_id: String::new(),
+            dyn_name_keyword: String::new(),
+            dyn_host_keyword: String::new(),
+            dyn_update_trigger: "any_sub".into(),
+            dyn_trigger_sub_id: String::new(),
+            schedule_mode: "interval".into(),
+            interval_secs: 3600,
+            daily_time: "04:00".into(),
+            selected: Some("SUB-HK".into()),
+            last_tested_unix: 0,
+        }]);
+
+        assert!(st.delete_subscription("sub_1"));
+        assert!(st.get_subscriptions().is_empty());
+        // Only MANUAL-US should remain in global nodes
+        let remaining_tags: Vec<String> = st
+            .nodes
+            .read()
+            .unwrap()
+            .iter()
+            .map(|n| n.tag.clone())
+            .collect();
+        assert_eq!(remaining_tags, vec!["MANUAL-US"]);
+        // Active node falls back to MANUAL-US
+        assert_eq!(*st.active_node_tag.read().unwrap(), "MANUAL-US");
+        // Static group keeps its embedded snapshot of SUB-HK!
+        assert_eq!(
+            st.resolve_outbound_group_node("静态保留").map(|n| n.tag),
+            Some("SUB-HK".to_string())
+        );
+        // Domain group bound to SUB-HK falls back to __direct__, while StaticSubGroup stays intact
+        let dgs = st.rules.get_groups();
+        assert_eq!(dgs[0].outbound, "__direct__");
+        assert_eq!(dgs[1].outbound, "group:静态保留");
+    }
+
+    #[test]
+    fn test_batch_delete_nodes_by_tags() {
+        let rules = Arc::new(DomainRules::new(vec![DomainGroup {
+            name: "G1".into(),
+            outbound: "TIMEOUT-1".into(),
+            domains: vec!["example.com".into()],
+            fallback: "direct".into(),
+        }]));
+        let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096));
+        let st = AppState::new(
+            vec![
+                dummy_node("TIMEOUT-1"),
+                dummy_node("TIMEOUT-2"),
+                dummy_node("ALIVE-1"),
+            ],
+            vec![],
+            vec![],
+            Some("TIMEOUT-1".into()),
+            String::new(),
+            pool,
+            rules,
+            "br0".into(),
+            15353,
+            12345,
+            2334,
+            None,
+        );
+        st.latencies_ms
+            .write()
+            .unwrap()
+            .insert("TIMEOUT-1".into(), -1);
+        st.latencies_ms
+            .write()
+            .unwrap()
+            .insert("TIMEOUT-2".into(), -1);
+        st.latencies_ms
+            .write()
+            .unwrap()
+            .insert("ALIVE-1".into(), 42);
+
+        let deleted = st
+            .delete_nodes_by_tags(&[
+                "TIMEOUT-1".into(),
+                "TIMEOUT-2".into(),
+                "NON-EXISTENT".into(),
+            ])
+            .unwrap();
+        assert_eq!(deleted, 2);
+        let remaining: Vec<String> = st
+            .nodes
+            .read()
+            .unwrap()
+            .iter()
+            .map(|n| n.tag.clone())
+            .collect();
+        assert_eq!(remaining, vec!["ALIVE-1"]);
+        assert_eq!(*st.active_node_tag.read().unwrap(), "ALIVE-1");
+        assert!(!st.latencies_ms.read().unwrap().contains_key("TIMEOUT-1"));
+        assert!(st.latencies_ms.read().unwrap().contains_key("ALIVE-1"));
+        assert_eq!(st.rules.get_groups()[0].outbound, "__direct__");
     }
 }

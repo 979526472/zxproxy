@@ -1,5 +1,5 @@
+use super::vless::{shared_tls_config_with_alpn, TargetAddr};
 use crate::config::ProxyNode;
-use crate::vless::{shared_tls_config_with_alpn, TargetAddr};
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, TransportConfig};
 use std::collections::HashMap;

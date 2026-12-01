@@ -1,6 +1,6 @@
+use super::hy2::Hy2Stream;
+use super::vless::{dial_tcp_prefer_v4, shared_tls_config, TargetAddr, VlessStream};
 use crate::config::ProxyNode;
-use crate::hy2::Hy2Stream;
-use crate::vless::{dial_tcp_prefer_v4, shared_tls_config, TargetAddr, VlessStream};
 use base64::engine::general_purpose::STANDARD as B64_STD;
 use base64::Engine;
 use rustls::pki_types::ServerName;
@@ -358,19 +358,39 @@ impl ProxyStream {
 }
 
 /// End-to-end latency test through any supported proxy node to `cp.cloudflare.com/generate_204`.
-pub async fn test_node_latency(node: &ProxyNode) -> Result<u64, String> {
+pub fn normalize_speedtest_target(raw: &str) -> &'static str {
+    if raw.trim().eq_ignore_ascii_case("cloudflare") {
+        "cloudflare"
+    } else {
+        "google"
+    }
+}
+
+pub async fn test_node_latency_with_target(
+    node: &ProxyNode,
+    target_id: &str,
+) -> Result<u64, String> {
     if !node.supported {
         return Err("unsupported".to_string());
     }
+    let (host, req): (&str, &[u8]) = match normalize_speedtest_target(target_id) {
+        "cloudflare" => (
+            "cp.cloudflare.com",
+            b"GET /generate_204 HTTP/1.1\r\nHost: cp.cloudflare.com\r\nConnection: close\r\n\r\n",
+        ),
+        _ => (
+            "www.gstatic.com",
+            b"GET /generate_204 HTTP/1.1\r\nHost: www.gstatic.com\r\nConnection: close\r\n\r\n",
+        ),
+    };
     let start = Instant::now();
-    let target = TargetAddr::Domain("cp.cloudflare.com".to_string(), 80);
+    let target = TargetAddr::Domain(host.to_string(), 80);
     let mut stream =
         tokio::time::timeout(Duration::from_secs(7), ProxyStream::connect(node, &target))
             .await
             .map_err(|_| "connect timeout".to_string())?
             .map_err(|e| e.to_string())?;
 
-    let req = b"GET /generate_204 HTTP/1.1\r\nHost: cp.cloudflare.com\r\nConnection: close\r\n\r\n";
     stream.write_all(req).await.map_err(|e| e.to_string())?;
     stream.flush().await.map_err(|e| e.to_string())?;
 
@@ -393,7 +413,7 @@ pub async fn test_node_latency(node: &ProxyNode) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::parse_nodes_import;
+    use crate::parser::parse_nodes_import;
 
     #[tokio::test]
     #[ignore]
@@ -405,7 +425,7 @@ mod tests {
             if tested_protos.contains(&n.protocol) {
                 continue;
             }
-            let res = test_node_latency(n).await;
+            let res = test_node_latency_with_target(n, "google").await;
             println!("[{}] ({}) => {:?}", n.protocol, n.tag, res);
             if res.is_ok() {
                 tested_protos.insert(n.protocol.clone());

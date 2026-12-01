@@ -1,17 +1,13 @@
 mod config;
-mod dns;
-mod fakeip;
-mod hy2;
-mod outbound;
+mod parser;
+mod protocol;
 mod proxy;
-mod reality;
-mod sub;
+mod routing;
 mod sys;
-mod vless;
 mod web;
 
-use fakeip::{DomainRules, FakeIpPool};
 use proxy::AppState;
+use routing::{dns, DomainRules, FakeIpPool};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -135,11 +131,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let loaded = config::load_singbox_config(&config_path)?;
-    let (nodes, groups, outbound_groups, subscriptions, saved_active, saved_pw_hash) = if let Some(
-        ref sp,
-    ) =
-        state_path
-    {
+    let (
+        nodes,
+        groups,
+        outbound_groups,
+        subscriptions,
+        saved_active,
+        saved_pw_hash,
+        saved_speedtest_target,
+    ) = if let Some(ref sp) = state_path {
         if let Some(st) = config::load_saved_state(sp) {
             eprintln!(
                     "[state] restored {} nodes, {} outbound groups, {} subscriptions, {} domain groups from {}",
@@ -156,6 +156,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 st.subscriptions,
                 Some(st.active_node_tag),
                 st.admin_password_hash,
+                st.speedtest_target,
             )
         } else {
             (
@@ -165,6 +166,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Vec::new(),
                 None,
                 String::new(),
+                "google".to_string(),
             )
         }
     } else {
@@ -175,6 +177,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Vec::new(),
             None,
             String::new(),
+            "google".to_string(),
         )
     };
 
@@ -244,6 +247,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             mixed_bound.port(),
             state_path,
         ));
+        state.set_speedtest_target(&saved_speedtest_target);
 
         let dns_task = tokio::spawn(async move {
             if let Err(e) = dns::run_dns_server(dns_sock, dns_upstream, pool, rules).await {

@@ -1,0 +1,177 @@
+pub mod clash;
+pub mod fetch;
+pub mod formats;
+pub mod uri;
+
+pub use fetch::fetch_subscription_text;
+pub use formats::{parse_nodes_import, parse_subscription_content};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+
+    #[test]
+    fn test_parse_multi_protocol_import() {
+        let arr = r#"[
+            {"type":"vless","tag":"n1","server":"1.2.3.4","server_port":443,"uuid":"ee9e38b3-b701-4c5a-8a6b-bacf4116cd14","tls":{"enabled":true,"server_name":"a.com"},"transport":{"type":"ws","path":"/?ed=2560","headers":{"Host":"a.com"}}},
+            {"type":"http","tag":"h1","server":"h.example.com","server_port":443,"username":"u","password":"p","tls":{"enabled":true,"server_name":"h.example.com"}},
+            {"type":"socks","tag":"s1","server":"s.example.com","server_port":1080,"username":"u","password":"p"},
+            {"type":"hysteria2","tag":"hy1","server":"hy.example.com","server_port":443,"password":"pw","tls":{"enabled":true,"server_name":"hy.example.com","insecure":true}},
+            {"type":"shadowsocks","tag":"ignored","server":"x","server_port":8388}
+        ]"#;
+        let nodes = parse_nodes_import(arr).unwrap();
+        assert_eq!(nodes.len(), 4);
+        assert_eq!(nodes[0].protocol, "vless");
+        assert_eq!(nodes[0].early_data_len, 2560);
+        assert_eq!(nodes[1].protocol, "http");
+        assert!(nodes[1].tls_enabled);
+        assert_eq!(nodes[1].username, "u");
+        assert_eq!(nodes[2].protocol, "socks");
+        assert_eq!(nodes[3].protocol, "hysteria2");
+        assert!(nodes[3].tls_insecure);
+        assert_eq!(nodes[3].password, "pw");
+
+        let uris = "\
+vless://ee9e38b3-b701-4c5a-8a6b-bacf4116cd14@1.2.3.4:2053?type=ws&security=tls&sni=cdn.aoco.tech&host=cdn.aoco.tech&path=%2F%3Fed%3D2560#TestVless
+hy2://secret@hy.example.com:443?sni=hy.example.com&insecure=1#TestHy2
+socks5://user:pass@1.2.3.4:1080#TestSocks
+https://user:pass@proxy.example.com:443#TestHttps";
+        let nodes2 = parse_nodes_import(uris).unwrap();
+        assert_eq!(nodes2.len(), 4);
+        assert_eq!(nodes2[0].tag, "TestVless");
+        assert_eq!(nodes2[1].protocol, "hysteria2");
+        assert!(nodes2[1].tls_insecure);
+        assert_eq!(nodes2[2].protocol, "socks");
+        assert_eq!(nodes2[3].protocol, "http");
+        assert!(nodes2[3].tls_enabled);
+    }
+
+    fn read_test_import_json() -> String {
+        std::fs::read_to_string("import.json")
+            .or_else(|_| std::fs::read_to_string("../import.json"))
+            .expect("read import.json or ../import.json")
+    }
+
+    #[test]
+    fn test_parse_workspace_import_json() {
+        let raw = read_test_import_json();
+        let nodes = parse_nodes_import(&raw).expect("parse import.json");
+        assert!(nodes.iter().any(|n| n.protocol == "vless"));
+        assert!(nodes.iter().any(|n| n.protocol == "http"));
+        assert!(nodes.iter().any(|n| n.protocol == "socks"));
+        assert!(nodes.iter().any(|n| n.protocol == "hysteria2"));
+    }
+
+    #[test]
+    fn test_node_to_singbox_json_roundtrip() {
+        let raw = read_test_import_json();
+        let nodes = parse_nodes_import(&raw).expect("parse import.json");
+        for proto in ["vless", "http", "socks", "hysteria2"] {
+            let n = nodes
+                .iter()
+                .find(|x| x.protocol == proto)
+                .expect("proto present");
+            let json_str = serde_json::to_string_pretty(&n.to_singbox_json()).unwrap();
+            let reparsed = parse_nodes_import(&json_str).expect("reparse");
+            assert_eq!(reparsed.len(), 1);
+            assert_eq!(reparsed[0].tag, n.tag);
+            assert_eq!(reparsed[0].protocol, n.protocol);
+            assert_eq!(reparsed[0].server, n.server);
+            assert_eq!(reparsed[0].server_port, n.server_port);
+        }
+    }
+
+    #[test]
+    fn test_parse_clash_yaml_multiline_and_flow() {
+        let yaml = r#"
+port: 7890
+proxies:
+  - name: "HK-VLESS"
+    type: vless
+    server: 1.1.1.1
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    tls: true
+    servername: hk.example.com
+    network: ws
+    ws-opts:
+      path: /ws
+      headers:
+        Host: hk.example.com
+  - { name: "JP-Hy2", type: hysteria2, server: 2.2.2.2, port: 8443, password: secret, sni: jp.example.com }
+"#;
+        let nodes = parse_subscription_content(yaml).expect("parse clash yaml");
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].tag, "HK-VLESS");
+        assert_eq!(nodes[0].protocol, "vless");
+        assert!(nodes[0].ws_enabled);
+        assert_eq!(nodes[0].ws_path, "/ws");
+        assert_eq!(nodes[1].tag, "JP-Hy2");
+        assert_eq!(nodes[1].protocol, "hysteria2");
+        assert_eq!(nodes[1].password, "secret");
+    }
+
+    #[test]
+    fn test_parse_base64_uris() {
+        let raw_uris = "vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443?security=tls&sni=a.com#NodeA\nhy2://pass@5.6.7.8:443?sni=b.com#NodeB\n";
+        let b64 = STANDARD.encode(raw_uris.as_bytes());
+        let nodes = parse_subscription_content(&b64).expect("parse b64");
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].tag, "NodeA");
+        assert_eq!(nodes[1].tag, "NodeB");
+    }
+
+    #[test]
+    fn test_parse_workspace_import_json_via_subscription_parser() {
+        let raw = std::fs::read_to_string("import.json").expect("read import.json");
+        let nodes = parse_subscription_content(&raw).expect("parse import.json via sub parser");
+        assert!(!nodes.is_empty());
+    }
+
+    #[test]
+    fn test_parse_clash_json_proxies_ignores_non_node_fields() {
+        let raw = r#"{
+            "mixed-port": 7890,
+            "dns": { "enable": true, "nameserver": ["8.8.8.8"] },
+            "tun": { "enable": true },
+            "proxies": [
+                {
+                    "name": "💦 1 - VLESS - Domain - 443",
+                    "type": "vless",
+                    "server": "example.org",
+                    "port": 443,
+                    "uuid": "168e96e0-8575-4059-9e8c-cf55fcf73880",
+                    "tls": true,
+                    "network": "ws",
+                    "ws-opts": {
+                        "path": "/abc",
+                        "headers": { "Host": "ws.example.org" },
+                        "max-early-data": 2560
+                    },
+                    "servername": "sni.example.org",
+                    "skip-cert-verify": false
+                },
+                {
+                    "name": "unsupported-trojan",
+                    "type": "trojan",
+                    "server": "example.org",
+                    "port": 443,
+                    "password": "pw"
+                }
+            ],
+            "proxy-groups": [{"name": "Selector"}],
+            "rules": ["MATCH,Selector"]
+        }"#;
+        let nodes = parse_subscription_content(raw).unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].tag, "💦 1 - VLESS - Domain - 443");
+        assert_eq!(nodes[0].protocol, "vless");
+        assert!(nodes[0].ws_enabled);
+        assert_eq!(nodes[0].ws_path, "/abc");
+        assert_eq!(nodes[0].ws_host, "ws.example.org");
+        assert_eq!(nodes[0].sni, "sni.example.org");
+        assert_eq!(nodes[0].early_data_len, 2560);
+    }
+}
