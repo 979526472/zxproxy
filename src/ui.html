@@ -236,7 +236,7 @@
   <header>
     <div>
       <h1>ZXProxy · 中兴 BE7200 Pro+ (SR7410)</h1>
-      <div class="muted" style="font-size:12px;margin-top:3px;">纯 Rust 双核 NEON · VLESS / HTTP / SOCKS5 / Hysteria2 · 代理入口 <span class="mono">192.168.0.1:2334</span></div>
+      <div class="muted" style="font-size:12px;margin-top:3px;">纯 Rust 双核 NEON · VLESS / HTTP / SOCKS5 / Hysteria2 · 代理入口 <span class="mono" id="mixed-entry">:2334</span></div>
     </div>
     <div class="hdr-right">
       <button id="tproxy-btn" class="sec sm" onclick="toggleTproxy()">全局透明代理：已关闭</button>
@@ -1311,6 +1311,8 @@ async function applyImport(mode) {
   refresh();
 }
 
+const mixedEntryEl = document.getElementById('mixed-entry');
+if (mixedEntryEl) mixedEntryEl.textContent = (window.location.hostname || '192.168.0.1') + ':2334';
 checkAuthAndBoot();
 </script>
 </body>
