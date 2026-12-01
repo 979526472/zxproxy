@@ -22,7 +22,7 @@
 
 使用本项目前，需先为路由器开启 SSH 持久化权限，可以使用如下项目实现离线部署 Dropbear SSH 与开机自启
 
-**[ZTE-WenTian-SR7410-telnet-ssh](https://github.com/geekdex/ZTE-WenTian-SR7410-telnet-ssh)
+[ZTE-WenTian-SR7410-telnet-ssh](https://github.com/geekdex/ZTE-WenTian-SR7410-telnet-ssh)
 
 ## 二、实现原理
 
