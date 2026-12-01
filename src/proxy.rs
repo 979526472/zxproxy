@@ -1,6 +1,7 @@
 use crate::config::{
-    hash_password, normalize_outbound_group, parse_daily_hm, save_state_atomic, verify_password,
-    OutboundGroup, ProxyNode, SavedState, MIN_URLTEST_INTERVAL_SECS,
+    format_local_timestamp, hash_password, normalize_outbound_group, normalize_subscription,
+    parse_daily_hm, save_state_atomic, verify_password, OutboundGroup, ProxyNode, SavedState,
+    Subscription, MIN_URLTEST_INTERVAL_SECS,
 };
 use crate::fakeip::{DomainRules, FakeIpPool};
 use crate::outbound::{test_node_latency, ProxyStream};
@@ -139,9 +140,11 @@ pub struct AppState {
     pub lan_if: String,
     pub dns_port: u16,
     pub tcp_port: u16,
+    pub mixed_port: u16,
     pub state_path: Option<String>,
     pub nodes: RwLock<Vec<ProxyNode>>,
     pub outbound_groups: RwLock<Vec<OutboundGroup>>,
+    pub subscriptions: RwLock<Vec<Subscription>>,
     pub active_node_tag: RwLock<String>,
     pub admin_password_hash: RwLock<String>,
     pub auth_sessions: RwLock<VecDeque<String>>,
@@ -163,6 +166,7 @@ impl AppState {
     pub fn new(
         nodes: Vec<ProxyNode>,
         outbound_groups: Vec<OutboundGroup>,
+        subscriptions: Vec<Subscription>,
         default_tag: Option<String>,
         admin_password_hash: String,
         pool: Arc<FakeIpPool>,
@@ -170,24 +174,42 @@ impl AppState {
         lan_if: String,
         dns_port: u16,
         tcp_port: u16,
+        mixed_port: u16,
         state_path: Option<String>,
     ) -> Self {
         let active_tag = default_tag
             .filter(|t| nodes.iter().any(|n| n.tag == *t && n.supported))
             .or_else(|| nodes.iter().find(|n| n.supported).map(|n| n.tag.clone()))
             .unwrap_or_default();
-        let norm_groups = outbound_groups
+        let norm_groups: Vec<OutboundGroup> = outbound_groups
             .into_iter()
-            .map(normalize_outbound_group)
+            .map(|g| {
+                let mut ng = normalize_outbound_group(g);
+                if ng.group_mode == "static" && ng.static_nodes.is_empty() && !ng.members.is_empty()
+                {
+                    for m in &ng.members {
+                        if let Some(n) = nodes.iter().find(|x| x.tag == *m) {
+                            ng.static_nodes.push(n.clone());
+                        }
+                    }
+                }
+                ng
+            })
+            .collect();
+        let norm_subs: Vec<Subscription> = subscriptions
+            .into_iter()
+            .map(normalize_subscription)
             .collect();
         Self {
             started_at: Instant::now(),
             lan_if,
             dns_port,
             tcp_port,
+            mixed_port,
             state_path,
             nodes: RwLock::new(nodes),
             outbound_groups: RwLock::new(norm_groups),
+            subscriptions: RwLock::new(norm_subs),
             active_node_tag: RwLock::new(active_tag),
             admin_password_hash: RwLock::new(admin_password_hash),
             auth_sessions: RwLock::new(VecDeque::with_capacity(16)),
@@ -267,6 +289,7 @@ impl AppState {
                 nodes: self.nodes.read().unwrap().clone(),
                 groups: self.rules.get_groups(),
                 outbound_groups: self.outbound_groups.read().unwrap().clone(),
+                subscriptions: self.subscriptions.read().unwrap().clone(),
                 admin_password_hash: self.admin_password_hash.read().unwrap().clone(),
             };
             if let Err(e) = save_state_atomic(path, &saved) {
@@ -356,11 +379,38 @@ impl AppState {
 
     pub fn set_outbound_groups(&self, incoming: Vec<OutboundGroup>) {
         let existing = self.outbound_groups.read().unwrap().clone();
+        let global_nodes = self.nodes.read().unwrap().clone();
         let mut next = Vec::with_capacity(incoming.len());
         for raw in incoming {
             let mut g = normalize_outbound_group(raw);
+            let old_opt = existing.iter().find(|x| x.name == g.name);
+
+            if g.group_mode == "dynamic" {
+                g.static_nodes.clear();
+                g.members = global_nodes
+                    .iter()
+                    .filter(|n| g.matches_dynamic(n))
+                    .map(|n| n.tag.clone())
+                    .collect();
+            } else {
+                // Static group: snapshot ProxyNode definitions so deleting global nodes does not break this group.
+                let mut snaps = Vec::with_capacity(g.members.len());
+                for m in &g.members {
+                    if let Some(sn) = g.static_nodes.iter().find(|n| n.tag == *m) {
+                        snaps.push(sn.clone());
+                    } else if let Some(sn) = global_nodes.iter().find(|n| n.tag == *m) {
+                        snaps.push(sn.clone());
+                    } else if let Some(old) = old_opt {
+                        if let Some(sn) = old.static_nodes.iter().find(|n| n.tag == *m) {
+                            snaps.push(sn.clone());
+                        }
+                    }
+                }
+                g.static_nodes = snaps;
+            }
+
             // Preserve runtime selection/timestamp if group already existed and selection is still valid
-            if let Some(old) = existing.iter().find(|x| x.name == g.name) {
+            if let Some(old) = old_opt {
                 if g.selected.is_none() {
                     if let Some(ref old_sel) = old.selected {
                         if g.members.contains(old_sel) {
@@ -372,11 +422,30 @@ impl AppState {
                     g.last_tested_unix = old.last_tested_unix;
                 }
             }
+            if let Some(ref sel) = g.selected {
+                if !g.members.contains(sel) {
+                    g.selected = None;
+                }
+            }
             if !next.iter().any(|x: &OutboundGroup| x.name == g.name) {
                 next.push(g);
             }
         }
         *self.outbound_groups.write().unwrap() = next;
+        self.reconcile_domain_groups();
+    }
+
+    pub fn resolve_group_member_node(&self, group: &OutboundGroup, tag: &str) -> Option<ProxyNode> {
+        if group.group_mode == "static" {
+            if let Some(n) = group
+                .static_nodes
+                .iter()
+                .find(|n| n.tag == tag && n.supported)
+            {
+                return Some(n.clone());
+            }
+        }
+        self.find_supported_node(tag)
     }
 
     pub fn resolve_outbound_group_node(&self, group_name: &str) -> Option<ProxyNode> {
@@ -385,12 +454,12 @@ impl AppState {
             groups.iter().find(|g| g.name == group_name).cloned()
         }?;
         if let Some(ref sel) = group.selected {
-            if let Some(node) = self.find_supported_node(sel) {
+            if let Some(node) = self.resolve_group_member_node(&group, sel) {
                 return Some(node);
             }
         }
         for member in &group.members {
-            if let Some(node) = self.find_supported_node(member) {
+            if let Some(node) = self.resolve_group_member_node(&group, member) {
                 return Some(node);
             }
         }
@@ -430,17 +499,87 @@ impl AppState {
         {
             let mut og = self.outbound_groups.write().unwrap();
             for g in og.iter_mut() {
-                g.members.retain(|m| m != tag);
-                if g.selected.as_deref() == Some(tag) {
-                    g.selected = None;
+                // Static groups keep their own embedded node snapshots even if global node is deleted.
+                if g.group_mode == "dynamic" {
+                    g.members.retain(|m| m != tag);
+                    if g.selected.as_deref() == Some(tag) {
+                        g.selected = None;
+                    }
                 }
             }
         }
         self.latencies_ms.write().unwrap().remove(tag);
+        self.reconcile_domain_groups();
         Ok(())
     }
 
-    /// Check or apply batch node import (`mode`: "check" | "overwrite" | "skip").
+    /// Reconcile domain groups after node/outbound-group updates:
+    /// if a domain group's bound node no longer exists or its bound outbound group is missing/empty,
+    /// fall back its outbound to "__direct__" (hardware high-speed direct).
+    pub fn reconcile_domain_groups(&self) -> usize {
+        let nodes = self.nodes.read().unwrap().clone();
+        let ogs = self.outbound_groups.read().unwrap().clone();
+        let mut dgs = self.rules.get_groups();
+        let mut changed = 0usize;
+        for dg in dgs.iter_mut() {
+            if dg.outbound == "__direct__" || dg.outbound == "__default__" {
+                continue;
+            }
+            if let Some(og_name) = dg.outbound.strip_prefix(OUTBOUND_GROUP_PREFIX) {
+                let valid = ogs
+                    .iter()
+                    .find(|g| g.name == og_name)
+                    .map(|g| !g.members.is_empty())
+                    .unwrap_or(false);
+                if !valid {
+                    dg.outbound = "__direct__".to_string();
+                    changed += 1;
+                }
+            } else {
+                let valid = nodes.iter().any(|n| n.tag == dg.outbound && n.supported);
+                if !valid {
+                    dg.outbound = "__direct__".to_string();
+                    changed += 1;
+                }
+            }
+        }
+        if changed > 0 {
+            self.rules.set_groups(dgs);
+        }
+        changed
+    }
+
+    /// Refresh dynamic outbound groups from current global nodes.
+    /// If `updated_sub_id` is Some(id), only groups triggered by "any_sub" or that specific sub are updated;
+    /// if None, all dynamic groups are refreshed.
+    pub fn refresh_dynamic_groups(&self, updated_sub_id: Option<&str>) {
+        let global_nodes = self.nodes.read().unwrap().clone();
+        let mut ogs = self.outbound_groups.write().unwrap();
+        for g in ogs.iter_mut() {
+            if g.group_mode != "dynamic" {
+                continue;
+            }
+            if let Some(sub_id) = updated_sub_id {
+                if g.dyn_update_trigger == "specific_sub" && g.dyn_trigger_sub_id != sub_id {
+                    continue;
+                }
+            }
+            g.members = global_nodes
+                .iter()
+                .filter(|n| g.matches_dynamic(n))
+                .map(|n| n.tag.clone())
+                .collect();
+            if let Some(ref sel) = g.selected {
+                if !g.members.contains(sel) {
+                    g.selected = g.members.first().cloned();
+                }
+            } else {
+                g.selected = g.members.first().cloned();
+            }
+        }
+    }
+
+    /// Check or apply batch node import (`mode`: "check" | "overwrite" | "skip" | "coexist").
     pub fn import_nodes(&self, incoming: Vec<ProxyNode>, mode: &str) -> ImportSummary {
         let mut nodes = self.nodes.write().unwrap();
         let mut new_tags = Vec::new();
@@ -449,10 +588,13 @@ impl AppState {
         let mut added = 0usize;
         let mut overwritten = 0usize;
         let mut skipped = 0usize;
+        let ts_suffix = format_local_timestamp(now_unix_secs());
 
         let mut deduped: Vec<ProxyNode> = Vec::new();
         for n in incoming {
-            if let Some(pos) = deduped.iter().position(|x| x.tag == n.tag) {
+            if mode == "coexist" {
+                deduped.push(n);
+            } else if let Some(pos) = deduped.iter().position(|x| x.tag == n.tag) {
                 deduped[pos] = n;
             } else {
                 deduped.push(n);
@@ -460,28 +602,42 @@ impl AppState {
         }
         let total = deduped.len();
 
-        for n in deduped {
+        for mut n in deduped {
             if !n.supported {
                 unsupported_tags.push(n.tag.clone());
             }
-            if let Some(pos) = nodes.iter().position(|x| x.tag == n.tag) {
+            if nodes.iter().any(|x| x.tag == n.tag) {
                 duplicate_tags.push(n.tag.clone());
                 if mode == "overwrite" {
-                    nodes[pos] = n;
+                    if let Some(pos) = nodes.iter().position(|x| x.tag == n.tag) {
+                        nodes[pos] = n;
+                    }
                     overwritten += 1;
+                } else if mode == "coexist" {
+                    let base = n.tag.clone();
+                    let mut candidate = format!("{}{}", base, ts_suffix);
+                    let mut idx = 2usize;
+                    while nodes.iter().any(|x| x.tag == candidate) {
+                        candidate = format!("{}{}_{}", base, ts_suffix, idx);
+                        idx += 1;
+                    }
+                    n.tag = candidate.clone();
+                    new_tags.push(candidate);
+                    nodes.push(n);
+                    added += 1;
                 } else if mode == "skip" {
                     skipped += 1;
                 }
             } else {
                 new_tags.push(n.tag.clone());
-                if mode == "overwrite" || mode == "skip" {
+                if mode == "overwrite" || mode == "skip" || mode == "coexist" {
                     nodes.push(n);
                     added += 1;
                 }
             }
         }
 
-        if mode == "overwrite" || mode == "skip" {
+        if mode == "overwrite" || mode == "skip" || mode == "coexist" {
             nodes.sort_by_key(|n| !n.supported);
             let mut active = self.active_node_tag.write().unwrap();
             if active.is_empty() {
@@ -489,6 +645,12 @@ impl AppState {
                     *active = first.tag.clone();
                 }
             }
+        }
+        drop(nodes);
+
+        if mode == "overwrite" || mode == "skip" || mode == "coexist" {
+            self.refresh_dynamic_groups(None);
+            self.reconcile_domain_groups();
         }
 
         ImportSummary {
@@ -499,6 +661,95 @@ impl AppState {
             new_tags,
             duplicate_tags,
             unsupported_tags,
+        }
+    }
+
+    pub fn get_subscriptions(&self) -> Vec<Subscription> {
+        self.subscriptions.read().unwrap().clone()
+    }
+
+    pub fn upsert_subscription(&self, mut sub: Subscription) -> Subscription {
+        if sub.id.trim().is_empty() {
+            sub.id = format!("sub_{}", now_unix_secs());
+        }
+        sub = normalize_subscription(sub);
+        let mut subs = self.subscriptions.write().unwrap();
+        if let Some(pos) = subs.iter().position(|s| s.id == sub.id) {
+            let old = &subs[pos];
+            if sub.last_updated_unix == 0 {
+                sub.last_updated_unix = old.last_updated_unix;
+            }
+            if sub.last_status.is_empty() {
+                sub.last_status = old.last_status.clone();
+                sub.last_error = old.last_error.clone();
+            }
+            if sub.node_count == 0 {
+                sub.node_count = old.node_count;
+            }
+            subs[pos] = sub.clone();
+        } else {
+            subs.push(sub.clone());
+        }
+        sub
+    }
+
+    pub fn delete_subscription(&self, id: &str) -> bool {
+        let mut subs = self.subscriptions.write().unwrap();
+        let before = subs.len();
+        subs.retain(|s| s.id != id);
+        subs.len() != before
+    }
+
+    pub fn apply_subscription_result(
+        &self,
+        sub_id: &str,
+        result: Result<Vec<ProxyNode>, String>,
+    ) -> Result<ImportSummary, String> {
+        let (strategy, exists) = {
+            let subs = self.subscriptions.read().unwrap();
+            match subs.iter().find(|s| s.id == sub_id) {
+                Some(s) => (s.dup_strategy.clone(), true),
+                None => (String::new(), false),
+            }
+        };
+        if !exists {
+            return Err(format!("未找到订阅: {}", sub_id));
+        }
+        let now = now_unix_secs();
+        match result {
+            Ok(mut nodes) => {
+                let count = nodes.len();
+                for n in nodes.iter_mut() {
+                    n.source_sub = Some(sub_id.to_string());
+                }
+                let summary = self.import_nodes(nodes, &strategy);
+                // Ensure refresh_dynamic_groups runs with specific sub_id too
+                self.refresh_dynamic_groups(Some(sub_id));
+                self.reconcile_domain_groups();
+                {
+                    let mut subs = self.subscriptions.write().unwrap();
+                    if let Some(s) = subs.iter_mut().find(|s| s.id == sub_id) {
+                        s.last_updated_unix = now;
+                        s.last_status = "ok".to_string();
+                        s.last_error.clear();
+                        s.node_count = count;
+                    }
+                }
+                self.persist_state();
+                Ok(summary)
+            }
+            Err(err) => {
+                {
+                    let mut subs = self.subscriptions.write().unwrap();
+                    if let Some(s) = subs.iter_mut().find(|s| s.id == sub_id) {
+                        s.last_updated_unix = now;
+                        s.last_status = "error".to_string();
+                        s.last_error = err.clone();
+                    }
+                }
+                self.persist_state();
+                Err(err)
+            }
         }
     }
 
@@ -662,21 +913,16 @@ pub async fn run_urltest_for_group(
     state: &Arc<AppState>,
     group_name: &str,
 ) -> Option<GroupTestResult> {
-    let members = {
+    let group = {
         let groups = state.outbound_groups.read().unwrap();
-        groups
-            .iter()
-            .find(|g| g.name == group_name)
-            .map(|g| g.members.clone())
+        groups.iter().find(|g| g.name == group_name).cloned()
     }?;
 
-    let target_nodes: Vec<ProxyNode> = {
-        let nodes = state.nodes.read().unwrap();
-        members
-            .iter()
-            .filter_map(|tag| nodes.iter().find(|n| n.tag == *tag && n.supported).cloned())
-            .collect()
-    };
+    let target_nodes: Vec<ProxyNode> = group
+        .members
+        .iter()
+        .filter_map(|tag| state.resolve_group_member_node(&group, tag))
+        .collect();
 
     let mut handles = Vec::with_capacity(target_nodes.len());
     for node in target_nodes {
@@ -788,6 +1034,59 @@ pub async fn run_urltest_scheduler(state: Arc<AppState>) {
         };
         for name in due_names {
             let _ = run_urltest_for_group(&state, &name).await;
+        }
+    }
+}
+
+pub fn is_subscription_due(sub: &Subscription, now_unix: u64) -> bool {
+    if sub.url.trim().is_empty() || sub.schedule_mode == "off" {
+        return false;
+    }
+    if sub.schedule_mode == "daily" {
+        let (target_h, target_m) = parse_daily_hm(&sub.daily_time).unwrap_or((4, 0));
+        let target_min = target_h * 60 + target_m;
+        let now_cst = now_unix.saturating_add(CST_OFFSET_SECS);
+        let today_day = now_cst / 86_400;
+        let cur_min = ((now_cst % 86_400) / 60) as u32;
+        let last_day = if sub.last_updated_unix == 0 {
+            0
+        } else {
+            sub.last_updated_unix.saturating_add(CST_OFFSET_SECS) / 86_400
+        };
+        today_day > last_day && cur_min >= target_min
+    } else if sub.schedule_mode == "interval" {
+        let interval = sub.interval_secs.max(3600);
+        sub.last_updated_unix == 0 || now_unix.saturating_sub(sub.last_updated_unix) >= interval
+    } else {
+        false
+    }
+}
+
+pub async fn run_subscription_scheduler(state: Arc<AppState>) {
+    let mut ticker = tokio::time::interval(Duration::from_secs(30));
+    ticker.tick().await;
+    loop {
+        ticker.tick().await;
+        let now = now_unix_secs();
+        let due_subs: Vec<Subscription> = {
+            let subs = state.subscriptions.read().unwrap();
+            subs.iter()
+                .filter(|s| is_subscription_due(s, now))
+                .cloned()
+                .collect()
+        };
+        for sub in due_subs {
+            let fetched = match crate::sub::fetch_subscription_text(&sub.url).await {
+                Ok(raw) => crate::sub::parse_subscription_content(&raw),
+                Err(e) => Err(e),
+            };
+            match state.apply_subscription_result(&sub.id, fetched) {
+                Ok(sum) => eprintln!(
+                    "[sub] auto-updated [{}]: added={}, overwritten={}, skipped={}",
+                    sub.name, sum.added, sum.overwritten, sum.skipped
+                ),
+                Err(e) => eprintln!("[sub] auto-update [{}] failed: {}", sub.name, e),
+            }
         }
     }
 }
@@ -916,11 +1215,8 @@ async fn relay_target(
 const MAX_ACTIVE_CONNS: u64 = 1024;
 
 /// Transparent TCP proxy listener using iptables REDIRECT + SO_ORIGINAL_DST.
-pub async fn run_transparent_proxy(
-    listen_addr: SocketAddr,
-    state: Arc<AppState>,
-) -> io::Result<()> {
-    let listener = TcpListener::bind(listen_addr).await?;
+pub async fn run_transparent_proxy(listener: TcpListener, state: Arc<AppState>) -> io::Result<()> {
+    let listen_addr = listener.local_addr()?;
     eprintln!("[tproxy] transparent REDIRECT listener on {}", listen_addr);
 
     loop {
@@ -971,8 +1267,8 @@ pub async fn run_transparent_proxy(
 }
 
 /// Lightweight Mixed SOCKS5 + HTTP CONNECT proxy (e.g. :2334).
-pub async fn run_mixed_proxy(listen_addr: SocketAddr, state: Arc<AppState>) -> io::Result<()> {
-    let listener = TcpListener::bind(listen_addr).await?;
+pub async fn run_mixed_proxy(listener: TcpListener, state: Arc<AppState>) -> io::Result<()> {
+    let listen_addr = listener.local_addr()?;
     eprintln!("[mixed] SOCKS5/HTTP proxy listener on {}", listen_addr);
 
     loop {
@@ -1193,6 +1489,7 @@ mod tests {
             reality_public_key: [0u8; 32],
             reality_short_id: [0u8; 8],
             supported: true,
+            source_sub: None,
         }
     }
 
@@ -1202,6 +1499,13 @@ mod tests {
         let og = vec![OutboundGroup {
             name: "高速优选".into(),
             members: vec!["HK-1".into(), "JP-1".into()],
+            group_mode: "static".into(),
+            static_nodes: vec![],
+            dyn_sub_id: String::new(),
+            dyn_name_keyword: String::new(),
+            dyn_host_keyword: String::new(),
+            dyn_update_trigger: "any_sub".into(),
+            dyn_trigger_sub_id: String::new(),
             schedule_mode: "interval".into(),
             interval_secs: 3600,
             daily_time: "04:00".into(),
@@ -1224,6 +1528,7 @@ mod tests {
         let st = AppState::new(
             nodes,
             og,
+            vec![],
             Some("HK-1".into()),
             String::new(),
             pool,
@@ -1231,6 +1536,7 @@ mod tests {
             "br0".into(),
             15353,
             12345,
+            2334,
             None,
         );
 
@@ -1272,6 +1578,13 @@ mod tests {
         let g = OutboundGroup {
             name: "g".into(),
             members: vec!["n1".into()],
+            group_mode: "static".into(),
+            static_nodes: vec![],
+            dyn_sub_id: String::new(),
+            dyn_name_keyword: String::new(),
+            dyn_host_keyword: String::new(),
+            dyn_update_trigger: "any_sub".into(),
+            dyn_trigger_sub_id: String::new(),
             schedule_mode: "daily".into(),
             interval_secs: 3600,
             daily_time: "04:00".into(),
@@ -1282,5 +1595,112 @@ mod tests {
         let mut g_done = g.clone();
         g_done.last_tested_unix = cst_04_05;
         assert!(!is_group_due_for_urltest(&g_done, cst_04_05 + 60));
+    }
+
+    #[test]
+    fn test_static_group_isolation_dynamic_group_and_domain_fallback() {
+        let mut n1 = dummy_node("HK-1");
+        n1.source_sub = Some("sub_a".into());
+        n1.server = "hk1.example.com".into();
+        let mut n2 = dummy_node("JP-1");
+        n2.source_sub = Some("sub_b".into());
+        n2.server = "jp1.example.com".into();
+
+        let rules = Arc::new(DomainRules::new(vec![
+            DomainGroup {
+                name: "DirectNodeBind".into(),
+                outbound: "HK-1".into(),
+                domains: vec!["openai.com".into()],
+            },
+            DomainGroup {
+                name: "DynGroupBind".into(),
+                outbound: "group:动态日本".into(),
+                domains: vec!["youtube.com".into()],
+            },
+            DomainGroup {
+                name: "StaticGroupBind".into(),
+                outbound: "group:静态香港".into(),
+                domains: vec!["google.com".into()],
+            },
+        ]));
+        let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096));
+        let st = AppState::new(
+            vec![n1.clone(), n2.clone()],
+            vec![],
+            vec![],
+            Some("HK-1".into()),
+            String::new(),
+            pool,
+            rules,
+            "br0".into(),
+            15353,
+            12345,
+            2334,
+            None,
+        );
+
+        st.set_outbound_groups(vec![
+            OutboundGroup {
+                name: "静态香港".into(),
+                members: vec!["HK-1".into()],
+                group_mode: "static".into(),
+                static_nodes: vec![],
+                dyn_sub_id: String::new(),
+                dyn_name_keyword: String::new(),
+                dyn_host_keyword: String::new(),
+                dyn_update_trigger: "any_sub".into(),
+                dyn_trigger_sub_id: String::new(),
+                schedule_mode: "interval".into(),
+                interval_secs: 3600,
+                daily_time: "04:00".into(),
+                selected: None,
+                last_tested_unix: 0,
+            },
+            OutboundGroup {
+                name: "动态日本".into(),
+                members: vec![],
+                group_mode: "dynamic".into(),
+                static_nodes: vec![],
+                dyn_sub_id: "sub_b".into(),
+                dyn_name_keyword: "JP".into(),
+                dyn_host_keyword: "jp1".into(),
+                dyn_update_trigger: "any_sub".into(),
+                dyn_trigger_sub_id: String::new(),
+                schedule_mode: "interval".into(),
+                interval_secs: 3600,
+                daily_time: "04:00".into(),
+                selected: None,
+                last_tested_unix: 0,
+            },
+        ]);
+
+        // Dynamic group should have matched JP-1
+        let ogs = st.get_outbound_groups();
+        assert_eq!(ogs[1].members, vec!["JP-1"]);
+
+        // Delete HK-1 and JP-1 from global nodes
+        st.delete_node_by_tag("HK-1").unwrap();
+        st.delete_node_by_tag("JP-1").unwrap();
+
+        // Static group still resolves HK-1 from its embedded snapshot!
+        assert_eq!(
+            st.resolve_outbound_group_node("静态香港").map(|n| n.tag),
+            Some("HK-1".to_string())
+        );
+
+        // Domain groups bound to deleted HK-1 or emptied 动态日本 must fall back to __direct__
+        let dgs = st.rules.get_groups();
+        assert_eq!(dgs[0].outbound, "__direct__");
+        assert_eq!(dgs[1].outbound, "__direct__");
+        assert_eq!(dgs[2].outbound, "group:静态香港");
+
+        // Coexist import test
+        let sum = st.import_nodes(vec![dummy_node("SG-1")], "coexist");
+        assert_eq!(sum.added, 1);
+        let sum2 = st.import_nodes(vec![dummy_node("SG-1")], "coexist");
+        assert_eq!(sum2.added, 1);
+        assert_eq!(sum2.duplicate_tags, vec!["SG-1"]);
+        assert!(sum2.new_tags[0].starts_with("SG-1"));
+        assert!(sum2.new_tags[0].len() > "SG-1".len());
     }
 }

@@ -118,12 +118,13 @@ pub fn build_nodata_response(req: &[u8], q: &DnsQuestion) -> Vec<u8> {
 }
 
 pub async fn run_dns_server(
-    listen_addr: SocketAddr,
+    sock: UdpSocket,
     upstream_addr: SocketAddr,
     pool: Arc<FakeIpPool>,
     rules: Arc<DomainRules>,
 ) -> std::io::Result<()> {
-    let sock = Arc::new(UdpSocket::bind(listen_addr).await?);
+    let listen_addr = sock.local_addr()?;
+    let sock = Arc::new(sock);
     eprintln!(
         "[dns] listening on {} (upstream: {})",
         listen_addr, upstream_addr

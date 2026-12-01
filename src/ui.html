@@ -2,1317 +2,1338 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=5">
-<title>ZXProxy · SR7410 路由代理面板</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>zxproxy 路由代理控制台</title>
 <style>
-  /* Local Tailwind-inspired Slate/Sky/Emerald design tokens (100% offline, zero external CDN) */
-  :root {
-    --bg:#020617; --surface:#0f172a; --surface2:#1e293b; --border:#1e293b; --border2:#334155;
-    --text:#f1f5f9; --text2:#cbd5e1; --muted:#94a3b8;
-    --accent:#38bdf8; --accent-hover:#0ea5e9; --accent-fg:#082f49;
-    --ok:#34d399; --ok-bg:rgba(16,185,129,.14); --ok-bd:rgba(16,185,129,.35);
-    --err:#fb7185; --err-bg:rgba(244,63,94,.14); --err-bd:rgba(244,63,94,.35);
-    --warn:#fbbf24; --warn-bg:rgba(245,158,11,.14); --warn-bd:rgba(245,158,11,.35);
-    --dim-bg:rgba(148,163,184,.14); --dim-bd:rgba(148,163,184,.25);
-    --active-bg:rgba(56,189,248,.11); --input-bg:#020617;
-    --ring:0 0 0 2px rgba(56,189,248,.35);
-    --shadow:0 1px 3px rgba(0,0,0,.35), 0 4px 16px rgba(0,0,0,.22);
-  }
-  [data-theme="light"] {
-    --bg:#f8fafc; --surface:#ffffff; --surface2:#f1f5f9; --border:#e2e8f0; --border2:#cbd5e1;
-    --text:#0f172a; --text2:#334155; --muted:#64748b;
-    --accent:#0284c7; --accent-hover:#0369a1; --accent-fg:#ffffff;
-    --ok:#059669; --ok-bg:#ecfdf5; --ok-bd:#a7f3d0;
-    --err:#e11d48; --err-bg:#fff1f2; --err-bd:#fecdd3;
-    --warn:#d97706; --warn-bg:#fffbeb; --warn-bd:#fde68a;
-    --dim-bg:#f1f5f9; --dim-bd:#e2e8f0;
-    --active-bg:#f0f9ff; --input-bg:#ffffff;
-    --ring:0 0 0 2px rgba(2,132,199,.25);
-    --shadow:0 1px 2px rgba(15,23,42,.05), 0 4px 12px rgba(15,23,42,.04);
-  }
-  * { box-sizing:border-box; }
-  body {
-    margin:0;
-    font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;
-    background:var(--bg); color:var(--text);
-    line-height:1.5; -webkit-font-smoothing:antialiased; -webkit-tap-highlight-color:transparent;
-    transition:background .18s,color .18s;
-  }
-  .wrap { max-width:1100px; margin:0 auto; padding:20px 16px 56px; }
-  header { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-bottom:18px; }
-  h1 { margin:0; font-size:20px; font-weight:700; letter-spacing:-.02em; }
-  .hdr-right { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
-  .badge {
-    font-size:12px; padding:5px 10px; border-radius:9999px;
-    background:var(--active-bg); color:var(--accent); border:1px solid var(--border2); font-weight:500;
-  }
-  /* Stat Grid */
-  .grid { display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); gap:12px; margin-bottom:18px; }
-  .stat {
-    background:var(--surface); border:1px solid var(--border); border-radius:14px;
-    padding:14px 16px; box-shadow:var(--shadow);
-  }
-  .stat .k { font-size:12px; font-weight:500; color:var(--muted); margin-bottom:4px; }
-  .stat .v { font-size:20px; font-weight:700; font-variant-numeric:tabular-nums; letter-spacing:-.02em; line-height:1.25; }
-  .stat .sub { font-size:11.5px; color:var(--muted); margin-top:5px; font-variant-numeric:tabular-nums; }
-  .bar-bg { height:5px; border-radius:9999px; background:var(--dim-bg); margin-top:7px; overflow:hidden; }
-  .bar-fg { height:100%; border-radius:9999px; background:var(--accent); transition:width .3s ease; }
-  /* Cards */
-  .card {
-    background:var(--surface); border:1px solid var(--border); border-radius:14px;
-    padding:16px 18px; margin-bottom:16px; box-shadow:var(--shadow);
-  }
-  .card-hd { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px; }
-  .card-hd.collapsed { margin-bottom:0; }
-  .card-hd h2 { margin:0; font-size:15px; font-weight:700; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
-  .btn-row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
-  /* Buttons */
-  button {
-    display:inline-flex; align-items:center; justify-content:center; gap:4px;
-    background:var(--accent); color:var(--accent-fg); border:1px solid transparent;
-    border-radius:9px; padding:7px 13px; font-size:13px; font-weight:600;
-    cursor:pointer; transition:all .15s; white-space:nowrap; min-height:34px;
-  }
-  button:hover { opacity:.92; }
-  button:active { transform:scale(.98); }
-  button:disabled { opacity:.5; cursor:not-allowed; transform:none; }
-  button.sec { background:var(--surface2); color:var(--text); border-color:var(--border2); }
-  button.sec:hover { border-color:var(--accent); }
-  button.danger { background:var(--err-bg); color:var(--err); border-color:var(--err-bd); }
-  button.sm { padding:5px 10px; font-size:12px; min-height:30px; border-radius:8px; }
-  button.link { background:transparent; color:var(--accent); padding:4px 6px; font-weight:500; min-height:auto; }
-  /* Tables */
-  .table-wrap { overflow-x:auto; -webkit-overflow-scrolling:touch; margin:0 -4px; padding:0 4px; }
-  table { width:100%; border-collapse:collapse; font-size:13px; }
-  th, td { text-align:left; padding:9px 8px; border-bottom:1px solid var(--border); vertical-align:middle; }
-  th { color:var(--muted); font-weight:600; font-size:11.5px; text-transform:none; white-space:nowrap; }
-  tr:last-child td { border-bottom:none; }
-  tr.active td { background:var(--active-bg); }
-  /* Pills & Latency badges */
-  .pill {
-    display:inline-flex; align-items:center; gap:4px;
-    padding:2px 8px; border-radius:9999px; font-size:11.5px; font-weight:600;
-    border:1px solid transparent; white-space:nowrap; font-variant-numeric:tabular-nums;
-  }
-  .pill.ok { background:var(--ok-bg); color:var(--ok); border-color:var(--ok-bd); }
-  .pill.err { background:var(--err-bg); color:var(--err); border-color:var(--err-bd); }
-  .pill.warn { background:var(--warn-bg); color:var(--warn); border-color:var(--warn-bd); }
-  .pill.dim { background:var(--dim-bg); color:var(--muted); border-color:var(--dim-bd); }
-  /* Inputs & Selects */
-  textarea, input[type="text"], input[type="password"], input[type="number"], input[type="time"], select {
-    background:var(--input-bg); color:var(--text); border:1px solid var(--border2);
-    border-radius:9px; padding:7px 11px; font-size:13px; outline:none; max-width:100%;
-    transition:border-color .15s, box-shadow .15s; min-height:36px;
-  }
-  textarea:focus, input:focus, select:focus { border-color:var(--accent); box-shadow:var(--ring); }
-  select {
-    appearance:none; -webkit-appearance:none; padding-right:28px; cursor:pointer;
-    background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
-    background-repeat:no-repeat; background-position:right 9px center;
-  }
-  textarea { width:100%; min-height:110px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; resize:vertical; }
-  .mono { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; font-variant-numeric:tabular-nums; }
-  .muted { color:var(--muted); }
-  /* Group Items */
-  .group-item {
-    border:1px solid var(--border2); border-radius:12px; padding:12px 14px;
-    margin-bottom:10px; background:var(--surface2);
-  }
-  .group-top { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; }
-  .group-left { display:flex; align-items:center; gap:8px; flex-wrap:wrap; flex:1; min-width:220px; }
-  .group-editor { margin-top:10px; padding-top:10px; border-top:1px dashed var(--border2); }
-  .member-chips { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
-  .chip {
-    display:inline-flex; align-items:center; gap:5px; padding:5px 10px;
-    border-radius:9px; border:1px solid var(--border2); background:var(--surface);
-    font-size:12px; cursor:pointer; user-select:none;
-  }
-  .chip.on { border-color:var(--accent); background:var(--active-bg); }
-  /* Domain check bar */
-  .check-bar {
-    display:flex; gap:8px; flex-wrap:wrap; align-items:center;
-    margin-bottom:12px; padding:10px 12px; border-radius:12px;
-    background:var(--surface2); border:1px solid var(--border2);
-  }
-  .check-res { margin-top:8px; padding:10px 12px; border-radius:10px; font-size:13px; line-height:1.55; width:100%; }
-  .check-res.direct { background:var(--ok-bg); border:1px solid var(--ok-bd); }
-  .check-res.proxy { background:var(--active-bg); border:1px solid var(--accent); }
-  .check-res.unmatched { background:var(--dim-bg); border:1px solid var(--dim-bd); }
-  /* Modals & Alerts */
-  .modal-bg {
-    position:fixed; inset:0; background:rgba(2,6,23,.65); backdrop-filter:blur(2px);
-    display:none; align-items:center; justify-content:center; padding:16px; z-index:100;
-  }
-  .modal-bg.open { display:flex; }
-  .modal {
-    width:100%; max-width:640px; max-height:90vh; overflow-y:auto;
-    background:var(--surface); border:1px solid var(--border2); border-radius:16px;
-    padding:18px 20px; box-shadow:0 20px 50px rgba(0,0,0,.45);
-  }
-  .warn-box {
-    margin-bottom:12px; padding:11px 13px; border-radius:11px;
-    background:var(--warn-bg); color:var(--warn); font-size:13px;
-    border:1px solid var(--warn-bd); line-height:1.55;
-  }
-  .info-box {
-    margin-top:12px; padding:11px 13px; border-radius:11px;
-    background:var(--surface2); border:1px solid var(--border2); font-size:12px; line-height:1.6;
-  }
-  .code-cmd {
-    display:block; margin-top:6px; padding:8px 10px; border-radius:8px;
-    background:var(--bg); border:1px solid var(--border2);
-    font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px;
-    word-break:break-all; user-select:all;
-  }
-  .toast {
-    position:fixed; right:16px; bottom:16px; max-width:calc(100vw - 32px);
-    background:var(--surface); color:var(--text); border:1px solid var(--accent);
-    padding:10px 16px; border-radius:11px; box-shadow:var(--shadow);
-    font-size:13px; display:none; z-index:200;
-  }
-  /* Login View */
-  .login-wrap { min-height:100vh; display:flex; align-items:center; justify-content:center; padding:20px 16px; }
-  .login-card {
-    width:100%; max-width:400px; background:var(--surface); border:1px solid var(--border2);
-    border-radius:16px; padding:26px 22px; box-shadow:var(--shadow);
-  }
-  .login-card h1 { font-size:20px; margin:0 0 6px; }
-  .field { margin-top:14px; }
-  .field label { display:block; font-size:12px; font-weight:500; color:var(--muted); margin-bottom:6px; }
-  .field input { width:100%; padding:10px 12px; }
-  /* Responsive */
-  @media (max-width: 860px) {
-    .grid { grid-template-columns:repeat(2, minmax(0, 1fr)); }
-  }
-  @media (max-width: 640px) {
-    .wrap { padding:14px 12px 48px; }
-    header { flex-direction:column; align-items:flex-start; }
-    .hdr-right { width:100%; }
-    h1 { font-size:18px; }
-    .grid { gap:9px; }
-    .stat { padding:11px 12px; border-radius:12px; }
-    .stat .v { font-size:17px; }
-    .card { padding:13px 12px; border-radius:12px; }
-    .card-hd { align-items:flex-start; }
-    .group-left { width:100%; }
-    .group-left input[type="text"], .group-left select { width:100% !important; }
-    .check-bar input[type="text"] { min-width:100% !important; }
-    .check-bar button { width:100%; }
-    input[type="text"], input[type="password"], input[type="number"], input[type="time"], select, textarea { font-size:16px; min-height:40px; }
-    th, td { padding:8px 6px; font-size:12px; }
-    .hide-sm { display:none; }
-  }
+:root{
+  --bg:#0b1120;--bg2:#111827;--card:#151f32;--card2:#1a263d;--border:#26354d;
+  --text:#e5edf7;--muted:#94a3b8;--accent:#3b82f6;--accent2:#2563eb;
+  --ok:#10b981;--warn:#f59e0b;--err:#ef4444;--info:#06b6d4;
+  --radius:12px;--shadow:0 8px 24px rgba(0,0,0,.28);
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent;}
+html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;font-size:14px;line-height:1.5;}
+a{color:var(--accent);text-decoration:none;}
+button,input,select,textarea{font-family:inherit;font-size:13px;color:var(--text);}
+button{cursor:pointer;border:none;border-radius:8px;padding:8px 14px;font-weight:500;transition:all .15s ease;display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap;}
+button:disabled{opacity:.5;cursor:not-allowed;}
+button.pri{background:var(--accent);color:#fff;}button.pri:hover:not(:disabled){background:var(--accent2);}
+button.sec{background:var(--card2);color:var(--text);border:1px solid var(--border);}button.sec:hover:not(:disabled){border-color:var(--accent);color:#fff;}
+button.ok{background:rgba(16,185,129,.16);color:#34d399;border:1px solid rgba(16,185,129,.35);}
+button.danger{background:rgba(239,68,68,.14);color:#f87171;border:1px solid rgba(239,68,68,.35);}button.danger:hover:not(:disabled){background:rgba(239,68,68,.24);}
+button.sm{padding:5px 10px;font-size:12px;border-radius:6px;}
+input[type=text],input[type=password],input[type=number],input[type=time],select,textarea{
+  background:#0d1526;border:1px solid var(--border);border-radius:8px;padding:8px 10px;width:100%;outline:none;transition:border-color .15s;
+}
+input:focus,select:focus,textarea:focus{border-color:var(--accent);}
+textarea{resize:vertical;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.5;}
+
+.topbar{position:sticky;top:0;z-index:40;background:rgba(11,17,32,.88);backdrop-filter:blur(12px);border-bottom:1px solid var(--border);}
+.topbar-inner{max-width:1280px;margin:0 auto;padding:10px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;}
+.brand{display:flex;align-items:center;gap:10px;}
+.brand-logo{width:32px;height:32px;border-radius:9px;background:linear-gradient(135deg,#3b82f6,#06b6d4);display:flex;align-items:center;justify-content:center;font-weight:700;color:#fff;font-size:15px;}
+.brand-title{font-size:16px;font-weight:700;letter-spacing:.3px;}
+.brand-sub{font-size:11px;color:var(--muted);}
+.top-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:12px;background:var(--card2);border:1px solid var(--border);}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--muted);}
+.dot.on{background:var(--ok);box-shadow:0 0 8px var(--ok);}
+.dot.off{background:var(--warn);}
+
+.nav-wrap{background:var(--bg2);border-bottom:1px solid var(--border);position:sticky;top:53px;z-index:35;}
+.nav{max-width:1280px;margin:0 auto;padding:0 16px;display:flex;gap:4px;overflow-x:auto;scrollbar-width:none;}
+.nav::-webkit-scrollbar{display:none;}
+.nav-btn{background:transparent;color:var(--muted);border-radius:0;padding:12px 16px;border-bottom:2px solid transparent;font-weight:500;}
+.nav-btn:hover{color:var(--text);}
+.nav-btn.active{color:#fff;border-bottom-color:var(--accent);}
+
+.container{max-width:1280px;margin:0 auto;padding:16px;}
+.view{display:none;}.view.active{display:block;}
+.banner{padding:10px 14px;border-radius:10px;margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:13px;}
+.banner.warn{background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.35);color:#fcd34d;}
+.banner.err{background:rgba(239,68,68,.12);border:1px solid rgba(239,68,68,.35);color:#fca5a5;}
+.banner.info{background:rgba(59,130,246,.12);border:1px solid rgba(59,130,246,.35);color:#93c5fd;}
+
+.grid-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:16px;}
+.stat-card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:14px;}
+.stat-label{font-size:12px;color:var(--muted);margin-bottom:4px;}
+.stat-val{font-size:20px;font-weight:700;letter-spacing:-.2px;}
+.stat-sub{font-size:11px;color:var(--muted);margin-top:4px;}
+
+.card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:16px;margin-bottom:16px;box-shadow:var(--shadow);}
+.card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px;}
+.card-title{font-size:15px;font-weight:600;display:flex;align-items:center;gap:8px;}
+.muted{color:var(--muted);}
+.badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:500;background:var(--card2);border:1px solid var(--border);color:var(--muted);}
+.badge.ok{background:rgba(16,185,129,.14);border-color:rgba(16,185,129,.35);color:#34d399;}
+.badge.warn{background:rgba(245,158,11,.14);border-color:rgba(245,158,11,.35);color:#fbbf24;}
+.badge.err{background:rgba(239,68,68,.14);border-color:rgba(239,68,68,.35);color:#f87171;}
+.badge.pri{background:rgba(59,130,246,.15);border-color:rgba(59,130,246,.4);color:#60a5fa;}
+
+.table-wrap{overflow-x:auto;}
+table{width:100%;border-collapse:collapse;font-size:13px;}
+th,td{text-align:left;padding:10px 8px;border-bottom:1px solid var(--border);vertical-align:middle;}
+th{color:var(--muted);font-weight:500;font-size:12px;white-space:nowrap;}
+tr:last-child td{border-bottom:none;}
+
+.list-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:12px;}
+.item-card{background:var(--card2);border:1px solid var(--border);border-radius:10px;padding:14px;display:flex;flex-direction:column;gap:10px;}
+.item-card.active-item{border-color:var(--accent);box-shadow:0 0 0 1px rgba(59,130,246,.35);}
+.item-top{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;}
+.item-name{font-weight:600;font-size:14px;word-break:break-all;}
+.item-meta{font-size:12px;color:var(--muted);word-break:break-all;}
+.item-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:auto;}
+
+.domain-card{background:var(--card2);border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:12px;}
+.domain-row{display:grid;grid-template-columns:1fr 1fr auto;gap:10px;align-items:center;margin-bottom:10px;}
+@media(max-width:700px){.domain-row{grid-template-columns:1fr;}}
+
+.modal-mask{position:fixed;inset:0;background:rgba(0,0,0,.68);backdrop-filter:blur(4px);z-index:100;display:none;align-items:center;justify-content:center;padding:14px;}
+.modal-mask.show{display:flex;}
+.modal{background:var(--bg2);border:1px solid var(--border);border-radius:14px;width:100%;max-width:640px;max-height:90vh;display:flex;flex-direction:column;box-shadow:0 20px 50px rgba(0,0,0,.5);}
+.modal-head{padding:14px 18px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;font-weight:600;font-size:15px;}
+.modal-body{padding:16px 18px;overflow-y:auto;display:flex;flex-direction:column;gap:12px;}
+.modal-foot{padding:12px 18px;border-top:1px solid var(--border);display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;}
+.field{display:flex;flex-direction:column;gap:6px;}
+.field label{font-size:12px;color:var(--muted);font-weight:500;}
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:10px;}
+@media(max-width:600px){.row2{grid-template-columns:1fr;}}
+
+.check-list{max-height:220px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;padding:8px;background:#0d1526;display:flex;flex-direction:column;gap:6px;}
+.check-item{display:flex;align-items:center;gap:8px;font-size:13px;padding:4px 6px;border-radius:6px;}
+.check-item:hover{background:rgba(255,255,255,.04);}
+.check-item input{width:auto;}
+
+.login-wrap{min-height:100vh;display:none;align-items:center;justify-content:center;padding:16px;}
+.login-wrap.show{display:flex;}
+.login-box{background:var(--card);border:1px solid var(--border);border-radius:16px;padding:28px;width:100%;max-width:380px;box-shadow:var(--shadow);}
+
+.toast{position:fixed;bottom:20px;right:20px;z-index:200;background:var(--card2);border:1px solid var(--border);color:#fff;padding:10px 16px;border-radius:10px;box-shadow:var(--shadow);display:none;max-width:90vw;}
+.toast.show{display:block;}
+.toast.ok{border-color:var(--ok);color:#6ee7b7;}
+.toast.err{border-color:var(--err);color:#fca5a5;}
 </style>
 </head>
 <body>
 
-<!-- Login Screen -->
-<div id="login-view" class="login-wrap" style="display:none;">
-  <div class="login-card">
-    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-      <h1>ZXProxy 管理登录</h1>
-      <button class="sec sm" onclick="toggleTheme()" id="login-theme-btn">☀️ 亮色</button>
+<div id="login-wrap" class="login-wrap">
+  <div class="login-box">
+    <div style="display:flex;align-items:center;gap:10px;margin-bottom:18px;">
+      <div class="brand-logo">ZX</div>
+      <div>
+        <div style="font-size:18px;font-weight:700;">zxproxy 控制台</div>
+        <div class="muted" style="font-size:12px;">路由器轻量透明代理</div>
+      </div>
     </div>
-    <div class="muted" style="font-size:12px;">中兴 BE7200 Pro+ (SR7410) · 仅限局域网访问</div>
-    <div class="field">
-      <label for="login-pw">管理员密码</label>
-      <input type="password" id="login-pw" placeholder="请输入管理员密码" autocomplete="current-password" onkeydown="if(event.key==='Enter')doLogin()">
+    <div class="field" style="margin-bottom:14px;">
+      <label>管理密码（默认 admin）</label>
+      <input type="password" id="login-pw" placeholder="请输入密码" onkeydown="if(event.key==='Enter')doLogin()">
     </div>
-    <div id="login-err" style="color:var(--err);font-size:12px;margin-top:8px;min-height:16px;"></div>
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px;gap:8px;">
-      <button class="link sm" type="button" onclick="toggleForgotHint()">忘记密码？</button>
-      <button id="login-btn" onclick="doLogin()">登录后台</button>
-    </div>
-    <div id="forgot-box" class="info-box" style="display:none;">
-      <strong>如何重置密码为默认值 <span class="mono">admin</span>：</strong><br>
-      请通过 SSH 登录路由器后台，执行以下命令即可立即重置密码并重启面板：
-      <code class="code-cmd">/Plugin/zxproxy/zxproxy.sh reset-password</code>
-    </div>
+    <button class="pri" style="width:100%;" onclick="doLogin()">登录</button>
+    <div id="login-err" class="muted" style="color:#f87171;font-size:12px;margin-top:10px;"></div>
   </div>
 </div>
 
-<!-- Main Dashboard -->
-<div id="app-view" class="wrap" style="display:none;">
-  <header>
-    <div>
-      <h1>ZXProxy · 中兴 BE7200 Pro+ (SR7410)</h1>
-      <div class="muted" style="font-size:12px;margin-top:3px;">纯 Rust 双核 NEON · VLESS / HTTP / SOCKS5 / Hysteria2 · 代理入口 <span class="mono" id="mixed-entry">:2334</span></div>
-    </div>
-    <div class="hdr-right">
-      <button id="tproxy-btn" class="sec sm" onclick="toggleTproxy()">全局透明代理：已关闭</button>
-      <div id="sys-badge" class="badge">加载中...</div>
-      <button class="sec sm" onclick="openPwModal()">🔑 改密码</button>
-      <button class="sec sm" id="theme-btn" onclick="toggleTheme()">☀️ 亮色</button>
-      <button class="sec sm" onclick="doLogout()">退出</button>
+<div id="app" style="display:none;">
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-logo">ZX</div>
+        <div>
+          <div class="brand-title">zxproxy</div>
+          <div class="brand-sub">HTTP/SOCKS5: <span id="mixed-entry"></span></div>
+        </div>
+      </div>
+      <div class="top-actions">
+        <span class="pill"><span id="tp-dot" class="dot off"></span><span id="tp-label">透明代理: 关闭</span></span>
+        <button id="tp-btn" class="sm sec" onclick="toggleTproxy()">开启透明代理</button>
+        <button class="sm sec" onclick="openPwModal()">🔑 改密码</button>
+        <button class="sm sec" onclick="doLogout()">退出</button>
+      </div>
     </div>
   </header>
 
-  <div id="default-pw-warn" class="warn-box" style="display:none;">
-    当前正在使用初始默认密码，建议点击右上角「🔑 改密码」修改为自定义密码。
+  <div class="nav-wrap">
+    <nav class="nav">
+      <button class="nav-btn active" data-tab="dashboard" onclick="switchTab('dashboard')">控制面板</button>
+      <button class="nav-btn" data-tab="subscriptions" onclick="switchTab('subscriptions')">订阅</button>
+      <button class="nav-btn" data-tab="nodes" onclick="switchTab('nodes')">节点</button>
+      <button class="nav-btn" data-tab="outbound-groups" onclick="switchTab('outbound-groups')">节点组合</button>
+      <button class="nav-btn" data-tab="domain-groups" onclick="switchTab('domain-groups')">代理域名</button>
+    </nav>
   </div>
 
-  <div class="grid">
-    <div class="stat">
-      <div class="k">系统 CPU 利用率</div>
-      <div class="v" id="s-cpu">-</div>
-      <div class="bar-bg"><div class="bar-fg" id="bar-cpu" style="width:0%"></div></div>
-      <div class="sub" id="s-cpu-sub">路由器整机负载（仅开页采样）</div>
+  <main class="container">
+    <div id="pw-warn" class="banner warn" style="display:none;">
+      <span>⚠️ 当前正在使用初始默认密码 <b>admin</b>，建议点击右上角「🔑 改密码」修改。</span>
+      <button class="sm sec" onclick="openPwModal()">立即修改</button>
     </div>
-    <div class="stat">
-      <div class="k">系统内存利用率</div>
-      <div class="v" id="s-mem">-</div>
-      <div class="bar-bg"><div class="bar-fg" id="bar-mem" style="width:0%"></div></div>
-      <div class="sub" id="s-mem-sub">路由器整机已用 / 总内存</div>
-    </div>
-    <div class="stat">
-      <div class="k">ZXProxy 内存占用</div>
-      <div class="v" id="s-rss">-</div>
-      <div class="sub" id="s-up-time">本插件常驻内存 (RSS)</div>
-    </div>
-    <div class="stat">
-      <div class="k">当前代理连接</div>
-      <div class="v" id="s-conns">-</div>
-      <div class="sub" id="s-traffic">实时速率采样中...</div>
-    </div>
-  </div>
 
-  <div class="card">
-    <div class="card-hd" id="nodes-card-hd">
-      <h2>
-        <span>代理节点列表（<span id="nodes-cnt">0</span>）</span>
-        <span id="nodes-active-pill" class="pill ok" style="display:none;"></span>
-      </h2>
-      <div class="btn-row">
-        <button class="sec sm" id="btn-nodes-toggle" onclick="toggleNodesCollapse()">收起列表</button>
-        <button class="sec sm" id="btn-sort" onclick="cycleNodeSort()">排序：延迟升序 ↑</button>
-        <button class="sec sm" onclick="openImport()">+ 导入节点</button>
-        <button class="sm" id="btn-test" onclick="testAll()">全部测速 (204)</button>
+    <!-- 1. 控制面板 -->
+    <section id="tab-dashboard" class="view active">
+      <div class="grid-stats">
+        <div class="stat-card">
+          <div class="stat-label">默认出站节点</div>
+          <div class="stat-val" id="st-active-node" style="font-size:15px;word-break:break-all;">-</div>
+          <div class="stat-sub" id="st-uptime">运行时长: -</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">连接统计</div>
+          <div class="stat-val"><span id="st-active-conns">0</span> <span class="muted" style="font-size:13px;">活跃</span></div>
+          <div class="stat-sub">总计 <span id="st-total-conns">0</span> · 失败 <span id="st-failed-conns">0</span></div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">累计流量</div>
+          <div class="stat-val" id="st-traffic" style="font-size:16px;">↑ 0 B / ↓ 0 B</div>
+          <div class="stat-sub">Fake-IP 池: <span id="st-fakeip">0</span></div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">系统资源</div>
+          <div class="stat-val" id="st-cpu" style="font-size:16px;">CPU -</div>
+          <div class="stat-sub">内存 <span id="st-mem">-</span> · 进程 <span id="st-rss">-</span></div>
+        </div>
       </div>
-    </div>
-    <div id="nodes-body" class="table-wrap">
-      <table>
-        <thead><tr><th>节点名称</th><th class="hide-sm">服务器</th><th>协议</th><th style="cursor:pointer;user-select:none;" onclick="cycleNodeSort()" title="点击切换延迟排序">延迟 <span id="lat-sort-icon">↑</span></th><th>操作</th></tr></thead>
-        <tbody id="nodes-tb"></tbody>
-      </table>
-    </div>
-  </div>
 
-  <div class="card">
-    <div class="card-hd">
-      <h2>出口分组（URLTest 自动选优 · 共 <span id="og-cnt">0</span> 组）</h2>
-      <div class="btn-row">
-        <button class="sec sm" onclick="addOutboundGroup()">+ 新建出口分组</button>
-        <button class="sec sm" id="btn-test-og" onclick="testOutboundGroup('')">全部测速选优</button>
-        <button class="sm" onclick="saveOutboundGroups()">保存出口分组</button>
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">🔍 域名分流诊断</div>
+          <span class="muted" style="font-size:12px;">检查域名是否命中代理规则及实际走线</span>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <input type="text" id="chk-domain" placeholder="输入域名或 URL，如 chatgpt.com 或 https://www.baidu.com" style="flex:1;min-width:220px;" onkeydown="if(event.key==='Enter')checkDomain()">
+          <button class="pri" onclick="checkDomain()">诊断</button>
+        </div>
+        <div id="chk-result" style="margin-top:10px;display:none;" class="banner info"></div>
       </div>
-    </div>
-    <div class="muted" style="font-size:12px;margin-bottom:10px;">
-      将多个出口节点加入同一个分组，按设定周期自动执行 204 测速并切换至延迟最低的可用节点；下方「域名分组路由」可直接选择单节点或出口分组。
-    </div>
-    <div id="og-list"></div>
-  </div>
 
-  <div class="card">
-    <div class="card-hd">
-      <h2>域名分组路由（共 <span id="groups-cnt">0</span> 组 / <span id="domains-cnt">0</span> 条后缀）</h2>
-      <div class="btn-row">
-        <button class="sec sm" onclick="addGroup()">+ 自定义分组</button>
-        <button class="sm" onclick="saveGroups()">保存全部生效</button>
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">📜 近期连接日志</div>
+          <button class="sm sec" onclick="refreshStatus()">刷新</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>时间</th><th>模式</th><th>来源</th><th>目标</th><th>命中分组</th><th>出站节点</th><th>状态</th></tr>
+            </thead>
+            <tbody id="recent-conns-body">
+              <tr><td colspan="7" class="muted">暂无连接记录</td></tr>
+            </tbody>
+          </table>
+        </div>
       </div>
-    </div>
-    <div class="muted" style="font-size:12px;margin-bottom:10px;">
-      未匹配任意分组的域名自动走路由器原厂 FFE 硬件高速直连（0% CPU）；每个分组可独立选择「跟随默认节点」「直连 DIRECT」「出口分组」或「单个节点」：
-    </div>
+    </section>
 
-    <!-- Domain Check Tool -->
-    <div class="check-bar">
-      <strong style="font-size:13px;">域名检测</strong>
-      <input type="text" id="check-domain-input" style="flex:1;min-width:200px;" placeholder="输入域名或网址，例如 api.openai.com 或 baidu.com" onkeydown="if(event.key==='Enter')checkDomain()">
-      <button class="sm" onclick="checkDomain()">检测路由</button>
-      <div id="check-domain-res" style="display:none;width:100%;"></div>
-    </div>
+    <!-- 2. 订阅 -->
+    <section id="tab-subscriptions" class="view">
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">📡 订阅管理 <span class="badge" id="sub-count-badge">0</span></div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="pri" onclick="openSubModal(null)">+ 添加订阅</button>
+          </div>
+        </div>
+        <div class="muted" style="font-size:12px;margin-bottom:12px;">
+          支持 Sing-box JSON、Clash YAML、Base64、分享链接等自适应格式；支持配置同名节点处理策略与自动更新计划。
+        </div>
+        <div id="sub-list" class="list-cards"></div>
+      </div>
+    </section>
 
-    <!-- Duplicate Domain Suffix Warning -->
-    <div id="dup-domains-warn" class="warn-box" style="display:none;"></div>
+    <!-- 3. 节点 -->
+    <section id="tab-nodes" class="view">
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">🌐 出口节点管理 <span class="badge" id="node-count-badge">0</span></div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="sec" onclick="testAllNodes()" id="btn-test-all">⚡ 全部测速</button>
+            <button class="pri" onclick="openJsonImportModal()">📄 JSON 导入</button>
+            <button class="pri" onclick="openSubUrlImportModal()">🔗 订阅地址导入</button>
+          </div>
+        </div>
+        <div class="muted" style="font-size:12px;margin-bottom:12px;">
+          节点以名称作为唯一标识。支持 VLESS / Hysteria2 / SOCKS5 / HTTP。
+        </div>
+        <div id="node-list" class="list-cards"></div>
+      </div>
+    </section>
 
-    <div class="btn-row" style="margin-bottom:12px;">
-      <button class="sec sm" onclick="addPreset('ai')">+ AI 服务</button>
-      <button class="sec sm" onclick="addPreset('google')">+ Google &amp; YouTube</button>
-      <button class="sec sm" onclick="addPreset('dev')">+ GitHub &amp; 开发</button>
-      <button class="sec sm" onclick="addPreset('common')">+ 常用海外</button>
-    </div>
-    <div id="groups-list"></div>
-  </div>
+    <!-- 4. 节点组合 -->
+    <section id="tab-outbound-groups" class="view">
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">🧩 节点组合管理 <span class="badge" id="og-count-badge">0</span></div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="sec" onclick="testOutboundGroup('')">⚡ 全部组合测速</button>
+            <button class="pri" onclick="openOgModal(null)">+ 新建节点组合</button>
+          </div>
+        </div>
+        <div class="muted" style="font-size:12px;margin-bottom:12px;">
+          <b>静态组合</b>：保存节点独立配置快照，删除全局节点不影响已加入组合的节点；<b>动态组合</b>：按订阅/名称关键词/Host关键词自动筛选并随订阅更新联动。
+        </div>
+        <div id="og-list" class="list-cards"></div>
+      </div>
+    </section>
 
-  <div class="card">
-    <div class="card-hd"><h2>最近连接（最新 30 条）</h2></div>
-    <div class="table-wrap">
-      <table>
-        <thead><tr><th>时间</th><th>方式</th><th class="hide-sm">来源</th><th>目标</th><th>命中分组</th><th>实际出口</th><th>状态</th></tr></thead>
-        <tbody id="conns-tb"></tbody>
-      </table>
-    </div>
-  </div>
+    <!-- 5. 代理域名 -->
+    <section id="tab-domain-groups" class="view">
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">🛡 代理域名配置 <span class="badge" id="dg-count-badge">0</span></div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="pri" onclick="saveDomainGroups()">💾 保存域名规则</button>
+          </div>
+        </div>
+        <div id="dup-domain-warn" class="banner warn" style="display:none;"></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;">
+          <button class="sec sm" onclick="addPreset('google')">+ Google全家桶</button>
+          <button class="sec sm" onclick="addPreset('openai')">+ Openai</button>
+          <button class="sec sm" onclick="addPreset('meta')">+ Meta</button>
+          <button class="sec sm" onclick="addPreset('x')">+ X</button>
+          <button class="sec sm" onclick="addCustomDomainGroup()">+ 自定义组合</button>
+        </div>
+        <div class="muted" style="font-size:12px;margin-bottom:12px;">
+          按从上到下顺序后缀匹配（仅需填写二级域名如 <code>openai.com</code>）。若绑定节点或组合被删除/清空，将自动回退为直连（硬件高速出口）。
+        </div>
+        <div id="dg-list"></div>
+      </div>
+    </section>
+  </main>
 </div>
 
-<!-- Import Modal -->
-<div class="modal-bg" id="import-modal">
+<!-- 订阅编辑模态框 -->
+<div id="modal-sub" class="modal-mask">
   <div class="modal">
-    <div class="card-hd" style="margin-bottom:8px;">
-      <h2>导入节点（单个或批量）</h2>
-      <button class="sec sm" onclick="closeImport()">关闭</button>
+    <div class="modal-head">
+      <span id="modal-sub-title">添加订阅</span>
+      <button class="sm sec" onclick="closeModal('modal-sub')">✕</button>
     </div>
-    <div class="muted" style="font-size:12px;margin-bottom:10px;">
-      支持协议：<span class="mono">vless</span>、<span class="mono">http</span>、<span class="mono">socks</span>、<span class="mono">hysteria2</span>。可直接粘贴 sing-box 节点 JSON 数组（如 <span class="mono">import.json</span>）、单个节点 JSON、完整 sing-box 配置，或逐行分享链接（<span class="mono">vless://</span> / <span class="mono">hy2://</span> / <span class="mono">http://</span> / <span class="mono">socks5://</span>）。
+    <div class="modal-body">
+      <input type="hidden" id="sub-id">
+      <div class="field">
+        <label>订阅名称</label>
+        <input type="text" id="sub-name" placeholder="例如：机场主用订阅">
+      </div>
+      <div class="field">
+        <label>订阅地址 (URL)</label>
+        <input type="text" id="sub-url" placeholder="https://example.com/sub?token=...">
+      </div>
+      <div class="field">
+        <label>同名节点处理策略</label>
+        <select id="sub-dup">
+          <option value="overwrite">覆盖（使用新节点覆盖同名旧节点）</option>
+          <option value="skip">跳过（保留已有同名节点）</option>
+          <option value="coexist">共存（新节点名称追加时间戳后缀，如 香港家宽2026-12-01_15:11:00）</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>自动更新策略</label>
+        <select id="sub-sched-mode" onchange="onSubSchedModeChange()">
+          <option value="off">关闭自动更新（默认）</option>
+          <option value="interval">固定时间间隔（按最后更新时间计算）</option>
+          <option value="daily">固定每天时间点更新</option>
+        </select>
+      </div>
+      <div id="sub-sched-interval-box" class="field" style="display:none;">
+        <label>更新间隔</label>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+          <button type="button" class="sm sec" onclick="setSubIntervalPreset('hour',1)">1 小时</button>
+          <button type="button" class="sm sec" onclick="setSubIntervalPreset('day',1)">1 天</button>
+          <button type="button" class="sm sec" onclick="setSubIntervalPreset('day',7)">7 天</button>
+          <button type="button" class="sm sec" onclick="setSubIntervalPreset('day',30)">1 个月(30天)</button>
+        </div>
+        <div class="row2">
+          <select id="sub-interval-unit">
+            <option value="day">按天（1 ~ 1000 天）</option>
+            <option value="hour">按小时（1 小时）</option>
+          </select>
+          <input type="number" id="sub-interval-val" min="1" max="1000" value="1">
+        </div>
+      </div>
+      <div id="sub-sched-daily-box" class="field" style="display:none;">
+        <label>每天更新时间（北京时间）</label>
+        <input type="time" id="sub-daily-time" value="04:00">
+      </div>
     </div>
-    <textarea id="import-ta" style="min-height:180px;" placeholder='例如粘贴 import.json 中的 JSON 数组，或单个 {"type":"hysteria2",...}'></textarea>
-    <div id="import-dup-box" class="warn-box" style="display:none;margin-top:10px;margin-bottom:0;"></div>
-    <div id="import-err" class="muted" style="color:var(--err);font-size:12px;margin-top:8px;"></div>
-    <div class="btn-row" style="justify-content:flex-end;margin-top:12px;" id="import-actions">
-      <button class="sec" onclick="closeImport()">取消</button>
-      <button onclick="checkImport()">解析并导入</button>
+    <div class="modal-foot">
+      <button class="sec" onclick="closeModal('modal-sub')">取消</button>
+      <button class="pri" onclick="saveSub()">保存订阅</button>
     </div>
   </div>
 </div>
 
-<!-- Change Password Modal -->
-<div class="modal-bg" id="pw-modal">
-  <div class="modal" style="max-width:420px;">
-    <div class="card-hd" style="margin-bottom:8px;">
-      <h2>修改后台登录密码</h2>
-      <button class="sec sm" onclick="closePwModal()">关闭</button>
-    </div>
-    <div class="field">
-      <label for="pw-old">当前密码</label>
-      <input type="password" id="pw-old" placeholder="请输入当前密码" autocomplete="current-password">
-    </div>
-    <div class="field">
-      <label for="pw-new">新密码（至少 4 位）</label>
-      <input type="password" id="pw-new" placeholder="请输入新密码" autocomplete="new-password">
-    </div>
-    <div class="field">
-      <label for="pw-new2">确认新密码</label>
-      <input type="password" id="pw-new2" placeholder="请再次输入新密码" autocomplete="new-password" onkeydown="if(event.key==='Enter')submitChangePw()">
-    </div>
-    <div id="pw-err" style="color:var(--err);font-size:12px;margin-top:8px;min-height:16px;"></div>
-    <div class="btn-row" style="justify-content:flex-end;margin-top:12px;">
-      <button class="sec" onclick="closePwModal()">取消</button>
-      <button onclick="submitChangePw()">保存新密码</button>
-    </div>
-  </div>
-</div>
-
-<!-- Node Detail / JSON Editor Modal -->
-<div class="modal-bg" id="node-detail-modal">
+<!-- JSON 导入模态框 -->
+<div id="modal-json-import" class="modal-mask">
   <div class="modal">
-    <div class="card-hd" style="margin-bottom:8px;">
-      <h2>节点详情与编辑：<span id="nd-title" class="mono"></span></h2>
-      <button class="sec sm" onclick="closeNodeDetail()">关闭</button>
+    <div class="modal-head">
+      <span>📄 JSON 导入节点</span>
+      <button class="sm sec" onclick="closeModal('modal-json-import')">✕</button>
     </div>
-    <div class="muted" style="font-size:12px;margin-bottom:10px;">
-      以下为该节点的完整 sing-box JSON 配置，可直接修改字段（含端口、密码、SNI、节点名等）后保存立即生效；修改节点名会自动同步更新出口分组与域名分组引用。
+    <div class="modal-body">
+      <div class="field">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <label>Sing-box JSON 内容（支持单个对象、数组或 { "outbounds": [...] }）</label>
+          <button type="button" class="sm sec" onclick="fillJsonExample()">填入示例</button>
+        </div>
+        <textarea id="json-import-raw" rows="10" placeholder="粘贴 sing-box JSON..."></textarea>
+      </div>
+      <div class="field">
+        <label>同名节点处理策略</label>
+        <select id="json-import-mode">
+          <option value="overwrite">覆盖同名节点</option>
+          <option value="skip">跳过同名节点</option>
+          <option value="coexist">共存（重名追加时间戳后缀）</option>
+        </select>
+      </div>
+      <div id="json-import-preview" class="muted" style="font-size:12px;"></div>
     </div>
-    <textarea id="nd-ta" style="min-height:260px;"></textarea>
-    <div id="nd-err" style="color:var(--err);font-size:12px;margin-top:8px;min-height:16px;"></div>
-    <div class="btn-row" style="justify-content:flex-end;margin-top:12px;">
-      <button class="sec" onclick="formatNodeDetailJson()">格式化 JSON</button>
-      <button class="sec" onclick="closeNodeDetail()">取消</button>
-      <button id="nd-save-btn" onclick="saveNodeDetail()">保存修改</button>
+    <div class="modal-foot">
+      <button class="sec" onclick="closeModal('modal-json-import')">取消</button>
+      <button class="sec" onclick="runJsonImport('check')">校验预览</button>
+      <button class="pri" onclick="runJsonImport(null)">确认导入</button>
     </div>
   </div>
 </div>
 
-<div class="toast" id="toast"></div>
+<!-- 订阅地址一次性导入模态框 -->
+<div id="modal-suburl-import" class="modal-mask">
+  <div class="modal">
+    <div class="modal-head">
+      <span>🔗 订阅地址导入（不保存订阅）</span>
+      <button class="sm sec" onclick="closeModal('modal-suburl-import')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="field">
+        <label>订阅地址 (URL)</label>
+        <input type="text" id="suburl-import-url" placeholder="https://example.com/sub?token=...">
+      </div>
+      <div class="field">
+        <label>同名节点处理策略</label>
+        <select id="suburl-import-mode">
+          <option value="overwrite">覆盖同名节点</option>
+          <option value="skip">跳过同名节点</option>
+          <option value="coexist">共存（重名追加时间戳后缀）</option>
+        </select>
+      </div>
+      <div id="suburl-import-preview" class="muted" style="font-size:12px;"></div>
+    </div>
+    <div class="modal-foot">
+      <button class="sec" onclick="closeModal('modal-suburl-import')">取消</button>
+      <button class="sec" onclick="runSubUrlImport('check')">拉取预览</button>
+      <button class="pri" onclick="runSubUrlImport(null)">确认导入</button>
+    </div>
+  </div>
+</div>
+
+<!-- 节点组合编辑模态框 -->
+<div id="modal-og" class="modal-mask">
+  <div class="modal">
+    <div class="modal-head">
+      <span id="modal-og-title">新建节点组合</span>
+      <button class="sm sec" onclick="closeModal('modal-og')">✕</button>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="og-orig-name">
+      <div class="row2">
+        <div class="field">
+          <label>组合名称</label>
+          <input type="text" id="og-name" placeholder="例如：香港高速优选">
+        </div>
+        <div class="field">
+          <label>组合类型</label>
+          <select id="og-mode" onchange="onOgModeChange()">
+            <option value="static">静态节点组合（独立快照，不受全局删除影响）</option>
+            <option value="dynamic">动态节点组合（按条件自动匹配并随订阅更新）</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="og-static-box" class="field">
+        <label>选择成员节点（静态快照）</label>
+        <div id="og-static-members" class="check-list"></div>
+      </div>
+
+      <div id="og-dynamic-box" style="display:none;flex-direction:column;gap:10px;">
+        <div class="row2">
+          <div class="field">
+            <label>所属订阅（可选）</label>
+            <select id="og-dyn-sub" onchange="previewDynNodes()"></select>
+          </div>
+          <div class="field">
+            <label>触发更新方式</label>
+            <select id="og-dyn-trigger" onchange="onOgDynTriggerChange()">
+              <option value="any_sub">有任意订阅更新则更新</option>
+              <option value="specific_sub">在指定订阅更新之后更新</option>
+            </select>
+          </div>
+        </div>
+        <div id="og-dyn-trigger-sub-box" class="field" style="display:none;">
+          <label>指定触发订阅</label>
+          <select id="og-dyn-trigger-sub"></select>
+        </div>
+        <div class="row2">
+          <div class="field">
+            <label>节点名称关键词（可选，忽略大小写）</label>
+            <input type="text" id="og-dyn-name-kw" placeholder="如：香港 或 HK" oninput="previewDynNodes()">
+          </div>
+          <div class="field">
+            <label>Host 关键词（可选，忽略大小写）</label>
+            <input type="text" id="og-dyn-host-kw" placeholder="如：hkg 或 .example.com" oninput="previewDynNodes()">
+          </div>
+        </div>
+        <div class="field">
+          <label>当前匹配预览（<span id="og-dyn-preview-cnt">0</span> 个节点）</label>
+          <div id="og-dyn-preview" class="muted" style="font-size:12px;background:#0d1526;border:1px solid var(--border);border-radius:8px;padding:8px;max-height:110px;overflow-y:auto;"></div>
+        </div>
+      </div>
+
+      <div class="row2">
+        <div class="field">
+          <label>测速调度模式</label>
+          <select id="og-sched-mode" onchange="onOgSchedChange()">
+            <option value="interval">固定间隔</option>
+            <option value="daily">每天定时</option>
+          </select>
+        </div>
+        <div class="field" id="og-sched-val-box">
+          <label>测速间隔（秒，最小 300）</label>
+          <input type="number" id="og-interval" min="300" value="3600">
+        </div>
+        <div class="field" id="og-sched-daily-box" style="display:none;">
+          <label>每天测速时间</label>
+          <input type="time" id="og-daily" value="04:00">
+        </div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="sec" onclick="closeModal('modal-og')">取消</button>
+      <button class="pri" onclick="saveOg()">保存组合</button>
+    </div>
+  </div>
+</div>
+
+<!-- 节点编辑 JSON 模态框 -->
+<div id="modal-node-edit" class="modal-mask">
+  <div class="modal">
+    <div class="modal-head">
+      <span>编辑节点 JSON</span>
+      <button class="sm sec" onclick="closeModal('modal-node-edit')">✕</button>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="edit-node-orig">
+      <textarea id="edit-node-json" rows="12"></textarea>
+    </div>
+    <div class="modal-foot">
+      <button class="sec" onclick="closeModal('modal-node-edit')">取消</button>
+      <button class="pri" onclick="saveNodeEdit()">保存修改</button>
+    </div>
+  </div>
+</div>
+
+<!-- 修改密码模态框 -->
+<div id="modal-pw" class="modal-mask">
+  <div class="modal" style="max-width:400px;">
+    <div class="modal-head">
+      <span>🔑 修改管理密码</span>
+      <button class="sm sec" onclick="closeModal('modal-pw')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="field"><label>当前密码</label><input type="password" id="pw-old"></div>
+      <div class="field"><label>新密码（至少 4 位）</label><input type="password" id="pw-new"></div>
+    </div>
+    <div class="modal-foot">
+      <button class="sec" onclick="closeModal('modal-pw')">取消</button>
+      <button class="pri" onclick="submitPwChange()">确认修改</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
 
 <script>
-let stateNodes = [];
-let stateOutboundGroups = [];
-let stateGroups = [];
-let expandedGroups = new Set();
-let expandedOGs = new Set();
-let groupsDirty = false;
-let ogDirty = false;
-let lastOgKey = '';
-let lastGroupsKey = '';
-let tproxyEnabled = false;
-let refreshTimer = null;
-let lastTraffic = null;
-let nodeSort = localStorage.getItem('zxproxy_node_sort') || 'lat_asc';
-let nodesCollapsed = localStorage.getItem('zxproxy_nodes_collapsed') === '1';
+let STATE = {
+  nodes: [],
+  outbound_groups: [],
+  subscriptions: [],
+  groups: [],
+  active_node_tag: '',
+  tproxy_enabled: false
+};
+let DOMAIN_GROUPS_DIRTY = false;
+let POLL_TIMER = null;
 
-const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const fmtSpeed = bps => {
-  const b = Math.max(0, bps || 0);
-  if (b < 1024) return Math.round(b) + ' B/s';
-  if (b < 1048576) return (b/1024).toFixed(1) + ' KB/s';
-  return (b/1048576).toFixed(2) + ' MB/s';
+const JSON_IMPORT_EXAMPLE = JSON.stringify({
+  outbounds: [
+    {
+      type: "vless",
+      tag: "示例-HK-Reality",
+      server: "example-hk.invalid",
+      server_port: 443,
+      uuid: "00000000-0000-0000-0000-000000000000",
+      flow: "xtls-rprx-vision",
+      tls: {
+        enabled: true,
+        server_name: "www.example.com",
+        reality: {
+          enabled: true,
+          public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          short_id: "01234567"
+        }
+      }
+    },
+    {
+      type: "hysteria2",
+      tag: "示例-JP-Hy2",
+      server: "example-jp.invalid",
+      server_port: 8443,
+      password: "example-password-placeholder",
+      tls: {
+        enabled: true,
+        server_name: "example-jp.invalid",
+        insecure: false
+      }
+    }
+  ]
+}, null, 2);
+
+const DOMAIN_PRESETS = {
+  google: {
+    name: 'Google全家桶',
+    outbound: '__default__',
+    domains: ['google.com','googleapis.com','gstatic.com','googleusercontent.com','googlevideo.com','youtube.com','youtu.be','ytimg.com','ggpht.com','gmail.com','android.com']
+  },
+  openai: {
+    name: 'Openai',
+    outbound: '__default__',
+    domains: ['openai.com','chatgpt.com','oaistatic.com','oaiusercontent.com','auth0.com']
+  },
+  meta: {
+    name: 'Meta',
+    outbound: '__default__',
+    domains: ['facebook.com','fbcdn.net','instagram.com','cdninstagram.com','messenger.com','whatsapp.com','whatsapp.net','threads.net','meta.com','muse.ai']
+  },
+  x: {
+    name: 'X',
+    outbound: '__default__',
+    domains: ['x.com','twitter.com','twimg.com','t.co']
+  }
 };
-const fmtTime = s => {
-  const h = Math.floor(s/3600), m = Math.floor((s%3600)/60), sec = s%60;
-  return (h?h+'h ':'') + (m?m+'m ':'') + sec + 's';
-};
-const fmtUnix = ts => {
-  if (!ts) return '尚未测速';
-  const d = new Date(ts * 1000);
+
+function fmtTs(d = new Date()) {
   const pad = n => String(n).padStart(2, '0');
-  return `${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-};
-const fmtClock = ts => {
-  if (!ts) return '-';
-  const d = new Date(ts * 1000);
-  const pad = n => String(n).padStart(2, '0');
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-};
-
-function isInteractingInside(containerId) {
-  const el = document.activeElement;
-  if (!el) return false;
-  const tag = el.tagName;
-  if (tag !== 'SELECT' && tag !== 'INPUT' && tag !== 'TEXTAREA') return false;
-  const box = document.getElementById(containerId);
-  return !!(box && box.contains(el));
+  return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+function fmtUnix(u) {
+  if (!u) return '从未';
+  return fmtTs(new Date(u * 1000));
+}
+function fmtBytes(b) {
+  if (b < 1024) return b + ' B';
+  if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
+  if (b < 1073741824) return (b / 1048576).toFixed(1) + ' MB';
+  return (b / 1073741824).toFixed(2) + ' GB';
+}
+function fmtDur(s) {
+  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
+  return (d ? d + '天' : '') + (h ? h + '小时' : '') + m + '分';
+}
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function toast(msg, type = 'ok') {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.className = 'toast show ' + type;
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.remove('show'), 3200);
+}
+async function api(url, opts = {}) {
+  const res = await fetch(url, {
+    headers: {'Content-Type': 'application/json', ...(opts.headers || {})},
+    ...opts
+  });
+  if (res.status === 401) {
+    showLogin();
+    throw new Error('登录已失效');
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ('请求失败: ' + res.status));
+  return data;
 }
 
-function toast(msg) {
-  const t = document.getElementById('toast');
-  t.textContent = msg;
-  t.style.display = 'block';
-  clearTimeout(t._tm);
-  t._tm = setTimeout(() => t.style.display = 'none', 3200);
-}
-
-// Theme toggle
-function applyTheme(theme) {
-  document.documentElement.setAttribute('data-theme', theme);
-  const label = theme === 'light' ? '🌙 暗色' : '☀️ 亮色';
-  const b1 = document.getElementById('theme-btn');
-  const b2 = document.getElementById('login-theme-btn');
-  if (b1) b1.textContent = label;
-  if (b2) b2.textContent = label;
-  localStorage.setItem('zxproxy_theme', theme);
-}
-function toggleTheme() {
-  const cur = document.documentElement.getAttribute('data-theme') || 'dark';
-  applyTheme(cur === 'light' ? 'dark' : 'light');
-}
-(function initTheme() {
-  const saved = localStorage.getItem('zxproxy_theme');
-  if (saved) applyTheme(saved);
-  else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) applyTheme('light');
-  else applyTheme('dark');
-})();
-
-// ---------- Auth Flow ----------
 function showLogin() {
-  if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; }
-  document.getElementById('app-view').style.display = 'none';
-  document.getElementById('login-view').style.display = 'flex';
-  document.getElementById('login-err').textContent = '';
-  setTimeout(() => document.getElementById('login-pw').focus(), 60);
+  document.getElementById('app').style.display = 'none';
+  document.getElementById('login-wrap').classList.add('show');
+  if (POLL_TIMER) clearInterval(POLL_TIMER);
 }
-
 function showApp() {
-  document.getElementById('login-view').style.display = 'none';
-  document.getElementById('app-view').style.display = 'block';
-  applyNodesCollapseUI();
-  refresh();
-  if (refreshTimer) clearInterval(refreshTimer);
-  refreshTimer = setInterval(refresh, 3000);
-}
-
-function toggleForgotHint() {
-  const box = document.getElementById('forgot-box');
-  box.style.display = box.style.display === 'none' ? 'block' : 'none';
+  document.getElementById('login-wrap').classList.remove('show');
+  document.getElementById('app').style.display = 'block';
+  const host = window.location.hostname || '192.168.0.1';
+  document.getElementById('mixed-entry').textContent = host + ':2334';
+  refreshStatus();
+  if (POLL_TIMER) clearInterval(POLL_TIMER);
+  POLL_TIMER = setInterval(() => {
+    if (!DOMAIN_GROUPS_DIRTY) refreshStatus();
+  }, 5000);
 }
 
 async function checkAuthAndBoot() {
   try {
-    const r = await fetch('/api/auth/status');
-    const d = await r.json();
-    if (d.authenticated) showApp(); else showLogin();
-  } catch (e) {
+    const r = await fetch('/api/auth/status').then(x => x.json());
+    if (r.authenticated) showApp();
+    else showLogin();
+  } catch {
     showLogin();
   }
 }
-
 async function doLogin() {
   const pw = document.getElementById('login-pw').value;
-  const err = document.getElementById('login-err');
-  const btn = document.getElementById('login-btn');
-  err.textContent = '';
-  if (!pw) { err.textContent = '请输入密码'; return; }
-  btn.disabled = true;
+  document.getElementById('login-err').textContent = '';
   try {
-    const r = await fetch('/api/auth/login', {
-      method: 'POST',
-      headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ password: pw })
-    });
-    const d = await r.json();
-    if (r.ok && d.ok) {
-      document.getElementById('login-pw').value = '';
-      showApp();
-    } else {
-      err.textContent = d.error || '登录失败';
-    }
+    await api('/api/auth/login', {method:'POST', body: JSON.stringify({password: pw})});
+    showApp();
   } catch (e) {
-    err.textContent = '连接路由器失败';
-  } finally {
-    btn.disabled = false;
+    document.getElementById('login-err').textContent = e.message;
   }
 }
-
 async function doLogout() {
-  await fetch('/api/auth/logout', { method: 'POST' });
+  await fetch('/api/auth/logout', {method:'POST'}).catch(()=>{});
   showLogin();
 }
 
-function openPwModal() {
-  document.getElementById('pw-old').value = '';
-  document.getElementById('pw-new').value = '';
-  document.getElementById('pw-new2').value = '';
-  document.getElementById('pw-err').textContent = '';
-  document.getElementById('pw-modal').classList.add('open');
-}
-function closePwModal() {
-  document.getElementById('pw-modal').classList.remove('open');
-}
-async function submitChangePw() {
-  const old_password = document.getElementById('pw-old').value;
-  const new_password = document.getElementById('pw-new').value;
-  const new_password2 = document.getElementById('pw-new2').value;
-  const err = document.getElementById('pw-err');
-  err.textContent = '';
-  if (new_password.trim().length < 4) { err.textContent = '新密码长度至少为 4 位'; return; }
-  if (new_password !== new_password2) { err.textContent = '两次输入的新密码不一致'; return; }
-  const r = await fetch('/api/auth/password', {
-    method: 'POST',
-    headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({ old_password, new_password })
-  });
-  if (r.status === 401) { showLogin(); return; }
-  const d = await r.json();
-  if (d.ok) {
-    closePwModal();
-    toast('管理密码已修改并保存');
-    refresh();
-  } else {
-    err.textContent = d.error || '修改失败';
-  }
+function switchTab(tab) {
+  document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+  document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === 'tab-' + tab));
 }
 
-async function apiFetch(url, opts) {
-  const r = await fetch(url, opts);
-  if (r.status === 401) {
-    showLogin();
-    throw new Error('unauthorized');
-  }
-  return r;
-}
+function openModal(id) { document.getElementById(id).classList.add('show'); }
+function closeModal(id) { document.getElementById(id).classList.remove('show'); }
 
-// ---------- Nodes (Collapsible + Clean Latency Pills) ----------
-function applyNodesCollapseUI() {
-  const body = document.getElementById('nodes-body');
-  const hd = document.getElementById('nodes-card-hd');
-  const btn = document.getElementById('btn-nodes-toggle');
-  if (nodesCollapsed) {
-    body.style.display = 'none';
-    hd.classList.add('collapsed');
-    btn.textContent = '展开列表';
-  } else {
-    body.style.display = 'block';
-    hd.classList.remove('collapsed');
-    btn.textContent = '收起列表';
-  }
-}
-
-function toggleNodesCollapse() {
-  nodesCollapsed = !nodesCollapsed;
-  localStorage.setItem('zxproxy_nodes_collapsed', nodesCollapsed ? '1' : '0');
-  applyNodesCollapseUI();
-}
-
-function updateSortUI() {
-  const btn = document.getElementById('btn-sort');
-  const ico = document.getElementById('lat-sort-icon');
-  if (nodeSort === 'lat_asc') {
-    btn.textContent = '排序：延迟升序 ↑';
-    ico.textContent = '↑';
-  } else if (nodeSort === 'lat_desc') {
-    btn.textContent = '排序：延迟降序 ↓';
-    ico.textContent = '↓';
-  } else {
-    btn.textContent = '排序：默认顺序';
-    ico.textContent = '⇅';
-  }
-}
-
-function cycleNodeSort() {
-  nodeSort = nodeSort === 'lat_asc' ? 'lat_desc' : (nodeSort === 'lat_desc' ? 'default' : 'lat_asc');
-  localStorage.setItem('zxproxy_node_sort', nodeSort);
-  updateSortUI();
-  renderNodes();
-}
-
-function getSortedNodes() {
-  if (nodeSort === 'default') return stateNodes;
-  const rank = n => {
-    if (n.latency_ms !== null && n.latency_ms !== undefined && n.latency_ms >= 0) return [0, n.latency_ms];
-    if (n.latency_ms === null || n.latency_ms === undefined) return [1, 0];
-    return [2, 0];
-  };
-  return [...stateNodes].sort((a, b) => {
-    const [ra, va] = rank(a), [rb, vb] = rank(b);
-    if (ra !== rb) return ra - rb;
-    if (ra === 0) return nodeSort === 'lat_asc' ? (va - vb) : (vb - va);
-    return 0;
-  });
-}
-
-function fmtLatencyPill(ms) {
-  if (ms === null || ms === undefined) return '<span class="pill dim">未测速</span>';
-  if (ms < 0) return '<span class="pill err">超时</span>';
-  const cls = ms <= 300 ? 'ok' : 'warn';
-  return `<span class="pill ${cls}">${ms} ms</span>`;
-}
-
-function renderNodes() {
-  document.getElementById('nodes-cnt').textContent = stateNodes.length;
-  const activeNode = stateNodes.find(n => n.active);
-  const pill = document.getElementById('nodes-active-pill');
-  if (activeNode) {
-    pill.textContent = `默认：${activeNode.tag}`;
-    pill.style.display = 'inline-flex';
-  } else {
-    pill.style.display = 'none';
-  }
-
-  const tb = document.getElementById('nodes-tb');
-  tb.innerHTML = getSortedNodes().map(n => {
-    const lat = fmtLatencyPill(n.latency_ms);
-    const actBtn = !n.supported
-      ? '<span class="muted">暂未启用</span>'
-      : (n.active ? '<span class="pill ok">默认出口</span>' : `<button class="sec sm" data-tag="${esc(n.tag)}" onclick="selectNode(this.dataset.tag)">设为默认</button>`);
-    const detailBtn = `<button class="sec sm" style="margin-left:6px;" data-tag="${esc(n.tag)}" onclick="openNodeDetail(this.dataset.tag)">详情</button>`;
-    const delBtn = `<button class="danger sm" style="margin-left:6px;" data-tag="${esc(n.tag)}" onclick="deleteNode(this.dataset.tag)">删除</button>`;
-    return `<tr class="${n.active?'active':''}">
-      <td><strong>${esc(n.tag)}</strong></td>
-      <td class="mono muted hide-sm">${esc(n.server)}:${n.port}</td>
-      <td class="mono">${esc(n.transport)}</td>
-      <td>${lat}</td>
-      <td style="white-space:nowrap;">${actBtn}${detailBtn}${delBtn}</td>
-    </tr>`;
-  }).join('') || '<tr><td colspan="5" class="muted">暂无节点，请点击上方「导入节点」</td></tr>';
-}
-
-// ---------- Outbound Groups (URLTest) ----------
-function renderOutboundGroups() {
-  document.getElementById('og-cnt').textContent = stateOutboundGroups.length;
-  const box = document.getElementById('og-list');
-  if (!stateOutboundGroups.length) {
-    box.innerHTML = '<div class="muted" style="font-size:13px;">当前暂无出口分组；点击「+ 新建出口分组」可将多个节点组合并开启自动测速选优（URLTest）。</div>';
-    return;
-  }
-  const latByTag = {};
-  for (const n of stateNodes) latByTag[n.tag] = n.latency_ms;
-
-  box.innerHTML = stateOutboundGroups.map((g, i) => {
-    const open = expandedOGs.has(i);
-    const selTag = g.selected || (g.members && g.members[0]) || '未选择';
-    const selLat = latByTag[selTag];
-    const selLatStr = (selLat !== null && selLat !== undefined && selLat >= 0) ? ` · ${selLat} ms` : '';
-    const schedHtml = g.schedule_mode === 'daily'
-      ? `<input type="time" value="${esc(g.daily_time || '04:00')}" onchange="onOGDaily(${i}, this.value)" title="每天固定执行时间（北京时间）"> <span class="muted" style="font-size:12px;">每天执行 (UTC+8)</span>`
-      : `<input type="number" min="300" step="60" style="width:92px;" value="${g.interval_secs || 3600}" onchange="onOGInterval(${i}, this.value)" title="测速间隔（秒，最小 300）"> <span class="muted" style="font-size:12px;">秒 (最小 300)</span>`;
-
-    const chips = open ? stateNodes.filter(n => n.supported).map(n => {
-      const checked = (g.members || []).includes(n.tag);
-      const l = n.latency_ms;
-      const lStr = (l !== null && l !== undefined) ? (l >= 0 ? ` ${l}ms` : ' 超时') : '';
-      return `<label class="chip ${checked?'on':''}">
-        <input type="checkbox" ${checked?'checked':''} data-idx="${i}" data-tag="${esc(n.tag)}" onchange="toggleOGMember(Number(this.dataset.idx), this.dataset.tag, this.checked)">
-        <span>${esc(n.tag)}</span><span class="muted mono">${esc(lStr)}</span>
-      </label>`;
-    }).join('') : '';
-
-    return `<div class="group-item">
-      <div class="group-top">
-        <div class="group-left">
-          <input type="text" value="${esc(g.name)}" style="width:150px;font-weight:600;" onchange="onOGName(${i}, this.value)">
-          <select onchange="onOGMode(${i}, this.value)">
-            <option value="interval" ${g.schedule_mode!=='daily'?'selected':''}>间隔测速</option>
-            <option value="daily" ${g.schedule_mode==='daily'?'selected':''}>每日定时</option>
-          </select>
-          ${schedHtml}
-          <span class="pill ok">最优：${esc(selTag)}${esc(selLatStr)}</span>
-          <span class="pill dim">${(g.members||[]).length} 节点 · ${fmtUnix(g.last_tested_unix)}</span>
-        </div>
-        <div class="btn-row">
-          <button class="sec sm" onclick="toggleOGEdit(${i})">${open?'收起成员':'选择节点'}</button>
-          <button class="sec sm" data-name="${esc(g.name)}" onclick="testOutboundGroup(this.dataset.name)">立即测速</button>
-          <button class="danger sm" onclick="removeOutboundGroup(${i})">删除</button>
-        </div>
-      </div>
-      ${open ? `<div class="group-editor">
-        <div class="muted" style="font-size:12px;">勾选要加入该出口分组的节点（修改后请点击「保存出口分组」）：</div>
-        <div class="member-chips">${chips || '<span class="muted">暂无可用节点</span>'}</div>
-      </div>` : ''}
-    </div>`;
-  }).join('');
-}
-
-function addOutboundGroup() {
-  const base = '出口组' + (stateOutboundGroups.length + 1);
-  stateOutboundGroups.push({
-    name: base, members: [], schedule_mode: 'interval',
-    interval_secs: 3600, daily_time: '04:00', selected: null, last_tested_unix: 0
-  });
-  expandedOGs.add(stateOutboundGroups.length - 1);
-  ogDirty = true;
-  renderOutboundGroups();
-}
-function onOGName(i, val) { stateOutboundGroups[i].name = val; ogDirty = true; }
-function onOGMode(i, val) { stateOutboundGroups[i].schedule_mode = val; ogDirty = true; renderOutboundGroups(); }
-function onOGInterval(i, val) {
-  let n = parseInt(val, 10);
-  if (isNaN(n) || n < 300) { n = 300; toast('测速间隔最小为 300 秒，已自动调整为 300 秒'); }
-  stateOutboundGroups[i].interval_secs = n;
-  ogDirty = true;
-  renderOutboundGroups();
-}
-function onOGDaily(i, val) { stateOutboundGroups[i].daily_time = val || '04:00'; ogDirty = true; }
-function toggleOGEdit(i) {
-  if (expandedOGs.has(i)) expandedOGs.delete(i); else expandedOGs.add(i);
-  renderOutboundGroups();
-}
-function toggleOGMember(i, tag, checked) {
-  const m = stateOutboundGroups[i].members || [];
-  if (checked && !m.includes(tag)) m.push(tag);
-  if (!checked) { const idx = m.indexOf(tag); if (idx >= 0) m.splice(idx, 1); }
-  stateOutboundGroups[i].members = m;
-  ogDirty = true;
-  renderOutboundGroups();
-}
-function removeOutboundGroup(i) {
-  if (!confirm(`确定删除出口分组「${stateOutboundGroups[i].name}」吗？`)) return;
-  stateOutboundGroups.splice(i, 1);
-  expandedOGs.clear();
-  ogDirty = true;
-  saveOutboundGroups();
-}
-async function saveOutboundGroups() {
-  for (const g of stateOutboundGroups) {
-    if (g.schedule_mode !== 'daily' && (!g.interval_secs || g.interval_secs < 300)) g.interval_secs = 300;
-  }
-  const r = await apiFetch('/api/outbound-groups', {
-    method: 'POST',
-    headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({ outbound_groups: stateOutboundGroups })
-  });
-  const d = await r.json();
-  if (d.ok) {
-    ogDirty = false;
-    stateOutboundGroups = d.outbound_groups || [];
-    lastOgKey = JSON.stringify(stateOutboundGroups);
-    renderOutboundGroups();
-    if (!groupsDirty) { lastGroupsKey = ''; renderGroups(); }
-    toast('出口分组已保存生效！');
-    refresh();
-  } else {
-    toast(d.error || '保存失败');
-  }
-}
-async function testOutboundGroup(name) {
-  if (ogDirty) await saveOutboundGroups();
-  const btn = document.getElementById('btn-test-og');
-  btn.disabled = true;
-  toast(name ? `正在对出口分组「${name}」执行 URLTest 测速...` : '正在对所有出口分组执行 URLTest 测速...');
+async function refreshStatus() {
   try {
-    const r = await apiFetch('/api/outbound-groups/test', {
-      method: 'POST',
-      headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ name })
-    });
-    const d = await r.json();
-    if (d.ok && d.results && d.results.length) {
-      const msg = d.results.map(x => `${x.group_name} → ${x.selected || '无可用'}${x.best_latency_ms ? ' ('+x.best_latency_ms+'ms)' : ''}`).join('；');
-      toast('测速完成：' + msg);
-    } else {
-      toast('测速完成');
-    }
-  } finally {
-    btn.disabled = false;
-    lastOgKey = '';
-    refresh();
+    const s = await api('/api/status');
+    STATE = s;
+    renderHeader(s);
+    renderDashboard(s);
+    renderSubscriptions(s);
+    renderNodes(s);
+    renderOutboundGroups(s);
+    if (!DOMAIN_GROUPS_DIRTY) renderDomainGroups(s);
+  } catch (e) {
+    // handled by api()
   }
 }
 
-// ---------- Domain Groups & Duplicate Detection ----------
-function computeDuplicateDomains(groups) {
-  const map = new Map();
-  for (const g of groups) {
-    const gname = (g.name || '未命名分组').trim() || '未命名分组';
-    for (const raw of (g.domains || [])) {
-      const d = String(raw).trim().replace(/^\.+|\.+$/g, '').toLowerCase();
-      if (!d) continue;
-      if (!map.has(d)) map.set(d, []);
-      const arr = map.get(d);
-      if (!arr.includes(gname)) arr.push(gname);
-    }
-  }
-  const dups = [];
-  for (const [domain, gs] of map.entries()) {
-    if (gs.length >= 2) dups.push({ domain, groups: gs });
-  }
-  return dups;
-}
-
-function renderDuplicateWarning(dups) {
-  const box = document.getElementById('dup-domains-warn');
-  if (!dups || !dups.length) { box.style.display = 'none'; box.innerHTML = ''; return; }
-  const items = dups.map(x => `<span class="mono"><strong>${esc(x.domain)}</strong></span>（${x.groups.map(g => '「'+esc(g)+'」').join('、')}）`).join('； ');
-  box.innerHTML = `<strong>⚠️ 提示：检测到 ${dups.length} 个域名后缀同时存在于两个以上的分组</strong>（路由按从上到下顺序仅首个匹配分组生效）：<div style="margin-top:4px;">${items}</div>`;
-  box.style.display = 'block';
-}
-
-function outboundOptionsHtml(selected) {
-  let opts = `<optgroup label="快捷选项">`;
-  opts += `<option value="__default__" ${selected==='__default__'?'selected':''}>跟随默认节点</option>`;
-  opts += `<option value="__direct__" ${selected==='__direct__'?'selected':''}>直连 DIRECT（硬件高速通道）</option>`;
-  opts += `</optgroup>`;
-  if (stateOutboundGroups.length) {
-    opts += `<optgroup label="出口分组 (URLTest 自动选优)">`;
-    for (const og of stateOutboundGroups) {
-      const val = 'group:' + og.name;
-      const selInfo = og.selected ? ` [当前:${og.selected}]` : '';
-      opts += `<option value="${esc(val)}" ${selected===val?'selected':''}>分组：${esc(og.name)}${esc(selInfo)}</option>`;
-    }
-    opts += `</optgroup>`;
-  }
-  opts += `<optgroup label="单个节点">`;
-  for (const n of stateNodes) {
-    if (!n.supported) continue;
-    opts += `<option value="${esc(n.tag)}" ${selected===n.tag?'selected':''}>${esc(n.tag)}</option>`;
-  }
-  opts += `</optgroup>`;
-  return opts;
-}
-
-function renderGroups() {
-  document.getElementById('groups-cnt').textContent = stateGroups.length;
-  const totalDom = stateGroups.reduce((a, g) => a + (g.domains ? g.domains.length : 0), 0);
-  document.getElementById('domains-cnt').textContent = totalDom;
-  renderDuplicateWarning(computeDuplicateDomains(stateGroups));
-
-  const box = document.getElementById('groups-list');
-  if (!stateGroups.length) {
-    box.innerHTML = '<div class="muted" style="font-size:13px;">当前暂无代理域名分组，所有流量均走路由器默认直连；点击上方按钮可一键添加预设分组或自定义分组。</div>';
-    return;
-  }
-  box.innerHTML = stateGroups.map((g, i) => {
-    const open = expandedGroups.has(i);
-    const pillCls = g.outbound === '__direct__' ? 'ok' : (g.outbound === '__default__' ? 'dim' : 'warn');
-    return `<div class="group-item">
-      <div class="group-top">
-        <div class="group-left">
-          <input type="text" value="${esc(g.name)}" style="width:170px;font-weight:600;" onchange="onGroupName(${i}, this.value)">
-          <select onchange="onGroupOutbound(${i}, this.value)">${outboundOptionsHtml(g.outbound)}</select>
-          <span class="pill ${pillCls}">${g.domains.length} 条规则</span>
-        </div>
-        <div class="btn-row">
-          <button class="sec sm" onclick="toggleGroupEdit(${i})">${open?'收起域名':'编辑域名'}</button>
-          <button class="sec sm" onclick="moveGroup(${i}, -1)" ${i===0?'disabled':''}>↑</button>
-          <button class="sec sm" onclick="moveGroup(${i}, 1)" ${i===stateGroups.length-1?'disabled':''}>↓</button>
-          <button class="danger sm" onclick="removeGroup(${i})">删除</button>
-        </div>
-      </div>
-      ${open ? `<div class="group-editor">
-        <textarea onchange="onGroupDomains(${i}, this.value)" oninput="onGroupDomains(${i}, this.value)" placeholder="每行一个域名后缀，例如 openai.com">${esc(g.domains.join('\n'))}</textarea>
-      </div>` : ''}
-    </div>`;
-  }).join('');
-}
-
-function onGroupName(i, val) {
-  stateGroups[i].name = val;
-  groupsDirty = true;
-  renderDuplicateWarning(computeDuplicateDomains(stateGroups));
-}
-function onGroupOutbound(i, val) { stateGroups[i].outbound = val; groupsDirty = true; saveGroups(true); }
-function onGroupDomains(i, val) {
-  stateGroups[i].domains = val.split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
-  groupsDirty = true;
-  renderDuplicateWarning(computeDuplicateDomains(stateGroups));
-}
-function toggleGroupEdit(i) {
-  if (expandedGroups.has(i)) expandedGroups.delete(i); else expandedGroups.add(i);
-  renderGroups();
-}
-function moveGroup(i, delta) {
-  const j = i + delta;
-  if (j < 0 || j >= stateGroups.length) return;
-  const tmp = stateGroups[i]; stateGroups[i] = stateGroups[j]; stateGroups[j] = tmp;
-  expandedGroups.clear();
-  groupsDirty = true;
-  renderGroups();
-}
-
-const PRESET_GROUPS = {
-  ai: { name: 'AI 服务', outbound: '__default__', domains: ['openai.com','chatgpt.com','oaistatic.com','oaiusercontent.com','anthropic.com','claude.ai','ai','gemini.google.com'] },
-  google: { name: 'Google & YouTube', outbound: '__default__', domains: ['google.com','googleapis.com','gstatic.com','googleusercontent.com','googlevideo.com','youtube.com','youtu.be','ytimg.com','ggpht.com','google'] },
-  dev: { name: 'GitHub & 开发', outbound: '__default__', domains: ['github.com','githubusercontent.com','githubassets.com','dev','io','app'] },
-  common: { name: '常用海外', outbound: '__default__', domains: ['x.com','twitter.com','twimg.com','t.co','telegram.org','t.me','facebook.com','fbcdn.net','instagram.com','cdninstagram.com','netflix.com','nflxvideo.net','wikipedia.org','wikimedia.org','reddit.com','redd.it','discord.com','discordapp.com','cloudflare.com','ifconfig.me','ipinfo.io','httpbin.org','example.com'] }
-};
-
-function addPreset(key) {
-  const p = PRESET_GROUPS[key];
-  if (!p) return;
-  if (stateGroups.some(g => g.name === p.name)) { toast(`分组「${p.name}」已存在`); return; }
-  stateGroups.push({ name: p.name, outbound: p.outbound, domains: [...p.domains] });
-  groupsDirty = true;
-  saveGroups(true);
-}
-
-function addGroup() {
-  stateGroups.push({ name: '新域名组', outbound: '__default__', domains: [] });
-  expandedGroups.add(stateGroups.length - 1);
-  groupsDirty = true;
-  renderGroups();
-}
-function removeGroup(i) {
-  if (!confirm(`确定删除域名组「${stateGroups[i].name}」吗？`)) return;
-  stateGroups.splice(i, 1);
-  expandedGroups.clear();
-  groupsDirty = true;
-  saveGroups(true);
-}
-async function saveGroups(silent) {
-  const r = await apiFetch('/api/groups', {
-    method: 'POST',
-    headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({ groups: stateGroups })
-  });
-  const d = await r.json();
-  if (r.ok && d.ok) {
-    groupsDirty = false;
-    lastGroupsKey = '';
-    renderDuplicateWarning(d.duplicates || []);
-    if (d.duplicates && d.duplicates.length > 0) {
-      const list = d.duplicates.map(x => `${x.domain} (${x.groups.join('/')})`).join('、');
-      toast(`已保存，但存在重复域名后缀：${list}`);
-    } else {
-      toast(silent ? '出口已切换并生效' : '域名分组规则已热更新生效！');
-    }
-    refresh();
+function renderHeader(s) {
+  const host = window.location.hostname || '192.168.0.1';
+  document.getElementById('mixed-entry').textContent = host + ':' + (s.mixed_port || 2334);
+  document.getElementById('pw-warn').style.display = s.is_default_password ? 'flex' : 'none';
+  const dot = document.getElementById('tp-dot');
+  const lbl = document.getElementById('tp-label');
+  const btn = document.getElementById('tp-btn');
+  if (s.tproxy_enabled) {
+    dot.className = 'dot on';
+    lbl.textContent = '透明代理: 已开启';
+    btn.textContent = '关闭透明代理';
+    btn.className = 'sm danger';
   } else {
-    toast(d.error || '保存失败');
-  }
-}
-
-// ---------- Domain Check Tool ----------
-async function checkDomain() {
-  const inp = document.getElementById('check-domain-input');
-  const box = document.getElementById('check-domain-res');
-  const domain = inp.value.trim();
-  if (!domain) { toast('请输入要检测的域名'); return; }
-  if (groupsDirty) await saveGroups(true);
-  const r = await apiFetch('/api/check-domain', {
-    method: 'POST',
-    headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({ domain })
-  });
-  const d = await r.json();
-  if (!d.ok) {
-    box.style.display = 'block';
-    box.innerHTML = `<div class="check-res unmatched" style="color:var(--err);">${esc(d.error || '检测失败')}</div>`;
-    return;
-  }
-  const res = d.result;
-  let cls = 'unmatched';
-  let badge = '<span class="pill dim">未匹配 · 系统默认直连</span>';
-  if (res.action === 'direct_group') {
-    cls = 'direct';
-    badge = `<span class="pill ok">命中直连分组：${esc(res.matched_group)}</span>`;
-  } else if (res.action === 'proxy') {
-    cls = 'proxy';
-    badge = `<span class="pill warn">命中代理分组：${esc(res.matched_group)}</span>`;
-  }
-  box.style.display = 'block';
-  box.innerHTML = `<div class="check-res ${cls}">
-    <div style="margin-bottom:4px;">${badge} <span class="mono" style="margin-left:6px;">${esc(res.domain)}</span></div>
-    <div><strong>DNS 行为：</strong>${esc(res.dns_behavior)}</div>
-    <div><strong>流量路径：</strong>${esc(res.traffic_path)}</div>
-    <div class="muted" style="font-size:12px;margin-top:4px;">${esc(res.summary)}</div>
-  </div>`;
-}
-
-// ---------- Transparent Proxy Toggle ----------
-function updateTproxyUI() {
-  const b = document.getElementById('tproxy-btn');
-  if (tproxyEnabled) {
-    b.textContent = '全局透明代理：已开启';
-    b.className = 'sm';
-    b.style.background = 'var(--ok)';
-    b.style.color = '#052e16';
-  } else {
-    b.textContent = '全局透明代理：已关闭';
-    b.className = 'sec sm';
-    b.style.background = '';
-    b.style.color = '';
+    dot.className = 'dot off';
+    lbl.textContent = '透明代理: 已关闭';
+    btn.textContent = '开启透明代理';
+    btn.className = 'sm ok';
   }
 }
 
 async function toggleTproxy() {
-  const next = !tproxyEnabled;
-  if (next) {
-    const tip = stateGroups.length === 0
-      ? '提示：当前域名分组为空，开启后需添加分组才会走代理。\n\n确认开启全屋透明代理吗？（仅匹配域名分组走代理，其余流量 100% 走原厂 FFE 硬件转发）'
-      : '确认开启全屋透明代理吗？\n\n仅命中域名分组的流量进入代理，未命中域名 100% 走路由器原厂 FFE 硬件高速转发；随时可一键关闭。';
-    if (!confirm(tip)) return;
-  }
-  const r = await apiFetch('/api/tproxy', {
-    method: 'POST',
-    headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({ enabled: next })
-  });
-  const d = await r.json();
-  if (d.ok) {
-    tproxyEnabled = !!d.tproxy_enabled;
-    updateTproxyUI();
-    toast(tproxyEnabled ? '全局透明代理已开启（仅匹配分组走代理）' : '全局透明代理已关闭（已恢复原厂转发）');
-  } else {
-    toast(d.error || '切换失败');
-  }
-}
-
-function fmtCpuCores(aff) {
-  if (!aff) return '未知';
-  let cnt = 0;
-  for (const part of String(aff).split(',')) {
-    const seg = part.trim();
-    if (!seg) continue;
-    if (seg.includes('-')) {
-      const [a, b] = seg.split('-').map(Number);
-      if (!isNaN(a) && !isNaN(b) && b >= a) cnt += (b - a + 1);
-    } else if (!isNaN(Number(seg))) {
-      cnt += 1;
-    }
-  }
-  return cnt > 0 ? `${cnt} 核已启用 (核心 ${aff})` : `核心 ${aff}`;
-}
-
-async function refresh() {
   try {
-    const r = await apiFetch('/api/status');
-    const d = await r.json();
-    stateNodes = d.nodes || [];
-    tproxyEnabled = !!d.tproxy_enabled;
-    updateTproxyUI();
-    document.getElementById('default-pw-warn').style.display = d.is_default_password ? 'block' : 'none';
-
-    // Only re-render Outbound Groups / Domain Groups when data changed AND user is not interacting with select/input!
-    const nextOg = d.outbound_groups || [];
-    const nextOgKey = JSON.stringify(nextOg) + '|' + stateNodes.map(n => n.tag + ':' + n.latency_ms).join(',');
-    if (!ogDirty && !isInteractingInside('og-list') && nextOgKey !== lastOgKey) {
-      stateOutboundGroups = nextOg;
-      lastOgKey = nextOgKey;
-      renderOutboundGroups();
-    }
-
-    const nextGroups = d.groups || [];
-    const nextGroupsKey = JSON.stringify(nextGroups) + '|' + nextOg.map(g => g.name + ':' + g.selected).join(',') + '|' + stateNodes.map(n => n.tag).join(',');
-    if (!groupsDirty && !isInteractingInside('groups-list') && nextGroupsKey !== lastGroupsKey) {
-      stateGroups = nextGroups;
-      lastGroupsKey = nextGroupsKey;
-      renderGroups();
-    }
-
-    document.getElementById('sys-badge').textContent = `${fmtCpuCores(d.cpu_affinity)} · 节点 ${stateNodes.length}`;
-
-    // System CPU
-    if (d.sys_cpu_percent !== null && d.sys_cpu_percent !== undefined) {
-      const pct = Math.min(100, Math.max(0, d.sys_cpu_percent));
-      document.getElementById('s-cpu').textContent = pct.toFixed(1) + '%';
-      const bc = document.getElementById('bar-cpu');
-      bc.style.width = pct + '%';
-      bc.style.background = pct >= 85 ? 'var(--err)' : (pct >= 60 ? 'var(--warn)' : 'var(--ok)');
-      document.getElementById('s-cpu-sub').textContent = `整机负载 · ${fmtCpuCores(d.cpu_affinity)}`;
-    } else {
-      document.getElementById('s-cpu').textContent = '采样中...';
-      document.getElementById('s-cpu-sub').textContent = `整机负载 · ${fmtCpuCores(d.cpu_affinity)}`;
-    }
-
-    // System Memory
-    if (d.sys_mem_total_kb > 0) {
-      const mpct = Math.min(100, Math.max(0, d.sys_mem_percent || 0));
-      const usedMb = (d.sys_mem_used_kb / 1024).toFixed(0);
-      const totalMb = (d.sys_mem_total_kb / 1024).toFixed(0);
-      document.getElementById('s-mem').textContent = mpct.toFixed(1) + '%';
-      const bm = document.getElementById('bar-mem');
-      bm.style.width = mpct + '%';
-      bm.style.background = mpct >= 85 ? 'var(--err)' : (mpct >= 65 ? 'var(--warn)' : 'var(--accent)');
-      document.getElementById('s-mem-sub').textContent = `整机 ${usedMb} / ${totalMb} MB`;
-    }
-
-    document.getElementById('s-rss').textContent = (d.rss_kb/1024).toFixed(2) + ' MB';
-    document.getElementById('s-up-time').textContent = `本插件占用 · 已运行 ${fmtTime(d.uptime_secs)}`;
-    document.getElementById('s-conns').textContent = `${d.active_conns}`;
-    const nowMs = Date.now();
-    if (lastTraffic && nowMs > lastTraffic.ts) {
-      const dt = (nowMs - lastTraffic.ts) / 1000;
-      const upRate = (d.bytes_up - lastTraffic.up) / dt;
-      const downRate = (d.bytes_down - lastTraffic.down) / dt;
-      document.getElementById('s-traffic').textContent = `↑ ${fmtSpeed(upRate)} · ↓ ${fmtSpeed(downRate)}`;
-    } else {
-      document.getElementById('s-traffic').textContent = '实时速率采样中...';
-    }
-    lastTraffic = { ts: nowMs, up: d.bytes_up, down: d.bytes_down };
-
-    updateSortUI();
-    renderNodes();
-
-    const ctb = document.getElementById('conns-tb');
-    ctb.innerHTML = (d.recent_conns || []).map(c => `<tr>
-      <td class="mono muted">${esc(fmtClock(c.ts_unix))}</td>
-      <td class="mono">${esc(c.mode)}</td>
-      <td class="mono muted hide-sm">${esc(c.peer)}</td>
-      <td class="mono">${esc(c.target)}</td>
-      <td><span class="pill dim">${esc(c.group)}</span></td>
-      <td><span class="pill ${c.node==='DIRECT'?'ok':'warn'}">${esc(c.node)}</span></td>
-      <td><span class="pill ${c.status==='ok'?'ok':'err'}">${esc(c.status)}</span></td>
-    </tr>`).join('') || '<tr><td colspan="7" class="muted">暂无连接记录</td></tr>';
-  } catch (e) {}
+    const next = !STATE.tproxy_enabled;
+    await api('/api/tproxy', {method:'POST', body: JSON.stringify({enabled: next})});
+    toast(next ? '透明代理已开启' : '透明代理已关闭');
+    refreshStatus();
+  } catch (e) { toast(e.message, 'err'); }
 }
 
+function renderDashboard(s) {
+  document.getElementById('st-active-node').textContent = s.active_node_tag || '无可用节点';
+  document.getElementById('st-uptime').textContent = '运行时长: ' + fmtDur(s.uptime_secs);
+  document.getElementById('st-active-conns').textContent = s.active_conns;
+  document.getElementById('st-total-conns').textContent = s.total_conns;
+  document.getElementById('st-failed-conns').textContent = s.failed_conns;
+  document.getElementById('st-traffic').textContent = `↑ ${fmtBytes(s.bytes_up)} / ↓ ${fmtBytes(s.bytes_down)}`;
+  document.getElementById('st-fakeip').textContent = s.fakeip_count;
+  document.getElementById('st-cpu').textContent = s.sys_cpu_percent != null ? `CPU ${s.sys_cpu_percent.toFixed(1)}%` : 'CPU -';
+  document.getElementById('st-mem').textContent = `${s.sys_mem_percent.toFixed(0)}%`;
+  document.getElementById('st-rss').textContent = `${(s.rss_kb/1024).toFixed(1)} MB`;
+
+  const tb = document.getElementById('recent-conns-body');
+  if (!s.recent_conns || !s.recent_conns.length) {
+    tb.innerHTML = '<tr><td colspan="7" class="muted">暂无连接记录</td></tr>';
+    return;
+  }
+  tb.innerHTML = s.recent_conns.slice(0, 20).map(c => `
+    <tr>
+      <td class="muted">${esc(fmtUnix(c.ts_unix).slice(11))}</td>
+      <td><span class="badge">${esc(c.mode)}</span></td>
+      <td class="muted">${esc(c.peer)}</td>
+      <td style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(c.target)}</td>
+      <td>${esc(c.group)}</td>
+      <td>${esc(c.node)}</td>
+      <td><span class="badge ${c.status==='ok'?'ok':'err'}">${esc(c.status)}</span></td>
+    </tr>
+  `).join('');
+}
+
+async function checkDomain() {
+  const dom = document.getElementById('chk-domain').value.trim();
+  if (!dom) return;
+  const box = document.getElementById('chk-result');
+  try {
+    const r = await api('/api/check-domain', {method:'POST', body: JSON.stringify({domain: dom})});
+    box.style.display = 'block';
+    box.innerHTML = `<div><b>${esc(r.domain)}</b> · ${esc(r.dns_behavior)}</div><div style="margin-top:4px;">${esc(r.summary)}</div>`;
+  } catch (e) {
+    box.style.display = 'block';
+    box.innerHTML = esc(e.message);
+  }
+}
+
+// --- 订阅管理 ---
+function subNameById(id) {
+  const found = (STATE.subscriptions || []).find(x => x.id === id);
+  return found ? found.name : id;
+}
+function dupLabel(m) {
+  return m === 'skip' ? '跳过' : (m === 'coexist' ? '共存' : '覆盖');
+}
+function subSchedLabel(s) {
+  if (s.schedule_mode === 'daily') return `每天 ${s.daily_time}`;
+  if (s.schedule_mode === 'interval') {
+    if (s.interval_secs === 3600) return '每 1 小时';
+    return `每 ${Math.round(s.interval_secs / 86400)} 天`;
+  }
+  return '关闭';
+}
+function renderSubscriptions(s) {
+  const list = s.subscriptions || [];
+  document.getElementById('sub-count-badge').textContent = list.length;
+  const box = document.getElementById('sub-list');
+  if (!list.length) {
+    box.innerHTML = '<div class="muted">暂无订阅，点击右上角「+ 添加订阅」开始配置。</div>';
+    return;
+  }
+  box.innerHTML = list.map(sub => {
+    const stBadge = sub.last_status === 'ok'
+      ? `<span class="badge ok">正常 · ${sub.node_count} 节点</span>`
+      : (sub.last_status === 'error' ? `<span class="badge err" title="${esc(sub.last_error)}">失败</span>` : `<span class="badge">未更新</span>`);
+    return `
+    <div class="item-card">
+      <div class="item-top">
+        <div>
+          <div class="item-name">${esc(sub.name)}</div>
+          <div class="item-meta">${esc(sub.url)}</div>
+        </div>
+        ${stBadge}
+      </div>
+      <div class="item-meta">
+        重名策略: <b>${dupLabel(sub.dup_strategy)}</b> · 自动更新: <b>${subSchedLabel(sub)}</b><br>
+        上次更新: ${fmtUnix(sub.last_updated_unix)}
+        ${sub.last_error ? `<div style="color:#f87171;margin-top:4px;">${esc(sub.last_error)}</div>` : ''}
+      </div>
+      <div class="item-actions">
+        <button class="sm pri" onclick="updateSubNow('${esc(sub.id)}', this)">🔄 立即更新</button>
+        <button class="sm sec" onclick="openSubModal('${esc(sub.id)}')">编辑</button>
+        <button class="sm danger" onclick="deleteSub('${esc(sub.id)}')">删除</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+function onSubSchedModeChange() {
+  const m = document.getElementById('sub-sched-mode').value;
+  document.getElementById('sub-sched-interval-box').style.display = m === 'interval' ? 'flex' : 'none';
+  document.getElementById('sub-sched-daily-box').style.display = m === 'daily' ? 'flex' : 'none';
+}
+function setSubIntervalPreset(unit, val) {
+  document.getElementById('sub-interval-unit').value = unit;
+  document.getElementById('sub-interval-val').value = val;
+}
+function openSubModal(id) {
+  const sub = id ? (STATE.subscriptions || []).find(x => x.id === id) : null;
+  document.getElementById('modal-sub-title').textContent = sub ? '编辑订阅' : '添加订阅';
+  document.getElementById('sub-id').value = sub ? sub.id : '';
+  document.getElementById('sub-name').value = sub ? sub.name : '';
+  document.getElementById('sub-url').value = sub ? sub.url : '';
+  document.getElementById('sub-dup').value = sub ? sub.dup_strategy : 'overwrite';
+  document.getElementById('sub-sched-mode').value = sub ? sub.schedule_mode : 'off';
+  if (sub && sub.interval_secs === 3600) {
+    document.getElementById('sub-interval-unit').value = 'hour';
+    document.getElementById('sub-interval-val').value = 1;
+  } else {
+    document.getElementById('sub-interval-unit').value = 'day';
+    document.getElementById('sub-interval-val').value = sub ? Math.max(1, Math.min(1000, Math.round((sub.interval_secs || 86400) / 86400))) : 1;
+  }
+  document.getElementById('sub-daily-time').value = sub ? (sub.daily_time || '04:00') : '04:00';
+  onSubSchedModeChange();
+  openModal('modal-sub');
+}
+async function saveSub() {
+  const unit = document.getElementById('sub-interval-unit').value;
+  let val = parseInt(document.getElementById('sub-interval-val').value || '1', 10);
+  val = Math.max(1, Math.min(1000, isNaN(val) ? 1 : val));
+  const interval_secs = unit === 'hour' ? 3600 : val * 86400;
+  const sub = {
+    id: document.getElementById('sub-id').value.trim(),
+    name: document.getElementById('sub-name').value.trim(),
+    url: document.getElementById('sub-url').value.trim(),
+    dup_strategy: document.getElementById('sub-dup').value,
+    schedule_mode: document.getElementById('sub-sched-mode').value,
+    interval_secs,
+    daily_time: document.getElementById('sub-daily-time').value || '04:00'
+  };
+  if (!sub.url) return toast('请输入订阅地址', 'err');
+  try {
+    await api('/api/subscriptions/save', {method:'POST', body: JSON.stringify({subscription: sub})});
+    closeModal('modal-sub');
+    toast('订阅已保存');
+    refreshStatus();
+  } catch (e) { toast(e.message, 'err'); }
+}
+async function deleteSub(id) {
+  if (!confirm('确定删除该订阅？')) return;
+  try {
+    await api('/api/subscriptions/delete', {method:'POST', body: JSON.stringify({id})});
+    toast('订阅已删除');
+    refreshStatus();
+  } catch (e) { toast(e.message, 'err'); }
+}
+async function updateSubNow(id, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const r = await api('/api/subscriptions/update', {method:'POST', body: JSON.stringify({id})});
+    const sm = r.summary;
+    toast(`更新完成：新增 ${sm.added}，覆盖 ${sm.overwritten}，跳过 ${sm.skipped}`);
+    refreshStatus();
+  } catch (e) {
+    toast(e.message, 'err');
+    refreshStatus();
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+// --- 节点管理 ---
+function renderNodes(s) {
+  const nodes = s.nodes || [];
+  document.getElementById('node-count-badge').textContent = nodes.length;
+  const box = document.getElementById('node-list');
+  if (!nodes.length) {
+    box.innerHTML = '<div class="muted">暂无节点，请点击上方「JSON 导入」或「订阅地址导入」。</div>';
+    return;
+  }
+  box.innerHTML = nodes.map(n => {
+    const lat = n.latency_ms == null ? '' : (n.latency_ms < 0 ? '<span class="badge err">超时</span>' : `<span class="badge ok">${n.latency_ms} ms</span>`);
+    const subTag = n.source_sub ? `<span class="badge">${esc(subNameById(n.source_sub))}</span>` : '';
+    return `
+    <div class="item-card ${n.active ? 'active-item' : ''}">
+      <div class="item-top">
+        <div>
+          <div class="item-name">${esc(n.tag)}</div>
+          <div class="item-meta">${esc(n.transport)} · ${esc(n.server)}:${n.port}</div>
+        </div>
+        <div style="display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end;">
+          ${n.active ? '<span class="badge pri">默认</span>' : ''}
+          ${lat}
+        </div>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">${subTag}${n.supported ? '' : '<span class="badge err">配置不完整</span>'}</div>
+      <div class="item-actions">
+        ${n.active ? '' : `<button class="sm pri" onclick="selectNode('${esc(n.tag)}')" ${n.supported?'':'disabled'}>设为默认</button>`}
+        <button class="sm sec" onclick="openNodeEdit('${esc(n.tag)}')">编辑</button>
+        <button class="sm danger" onclick="deleteNode('${esc(n.tag)}')">删除</button>
+      </div>
+    </div>`;
+  }).join('');
+}
 async function selectNode(tag) {
-  await apiFetch('/api/node', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({tag}) });
-  toast(`默认出口已切换为 ${tag}`);
-  refresh();
+  try {
+    await api('/api/node', {method:'POST', body: JSON.stringify({tag})});
+    toast('已切换默认节点: ' + tag);
+    refreshStatus();
+  } catch (e) { toast(e.message, 'err'); }
 }
 async function deleteNode(tag) {
-  if (!confirm(`确定删除节点「${tag}」吗？`)) return;
-  await apiFetch('/api/node/delete', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({tag}) });
-  toast(`已删除节点 ${tag}`);
-  lastOgKey = ''; lastGroupsKey = '';
-  refresh();
-}
-
-// Node detail / JSON editor modal
-let editingNodeTag = '';
-async function openNodeDetail(tag) {
-  editingNodeTag = tag;
-  document.getElementById('nd-title').textContent = tag;
-  document.getElementById('nd-ta').value = '加载中...';
-  document.getElementById('nd-err').textContent = '';
-  document.getElementById('node-detail-modal').classList.add('open');
+  if (!confirm(`确定删除节点「${tag}」？若域名组直接绑定该节点，将自动回退为直连。`)) return;
   try {
-    const r = await apiFetch('/api/node/detail', {
-      method: 'POST',
-      headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ tag })
-    });
-    const d = await r.json();
-    if (d.ok) document.getElementById('nd-ta').value = d.json;
-    else { document.getElementById('nd-ta').value = ''; document.getElementById('nd-err').textContent = d.error || '获取详情失败'; }
-  } catch (e) {
-    document.getElementById('nd-err').textContent = '获取详情失败';
-  }
+    await api('/api/node/delete', {method:'POST', body: JSON.stringify({tag})});
+    toast('已删除节点');
+    refreshStatus();
+  } catch (e) { toast(e.message, 'err'); }
 }
-function closeNodeDetail() { document.getElementById('node-detail-modal').classList.remove('open'); }
-function formatNodeDetailJson() {
-  const ta = document.getElementById('nd-ta');
-  const err = document.getElementById('nd-err');
-  err.textContent = '';
-  try { ta.value = JSON.stringify(JSON.parse(ta.value), null, 2); } catch (e) { err.textContent = 'JSON 格式错误: ' + e.message; }
-}
-async function saveNodeDetail() {
-  const raw_json = document.getElementById('nd-ta').value;
-  const err = document.getElementById('nd-err');
-  const btn = document.getElementById('nd-save-btn');
-  err.textContent = '';
-  try { JSON.parse(raw_json); } catch (e) { err.textContent = 'JSON 格式错误: ' + e.message; return; }
+async function testAllNodes() {
+  const btn = document.getElementById('btn-test-all');
   btn.disabled = true;
   try {
-    const r = await apiFetch('/api/node/update', {
-      method: 'POST',
-      headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ original_tag: editingNodeTag, raw_json })
+    await api('/api/test', {method:'POST', body: '{}'});
+    toast('全部节点测速完成');
+    refreshStatus();
+  } catch (e) { toast(e.message, 'err'); } finally { btn.disabled = false; }
+}
+async function openNodeEdit(tag) {
+  try {
+    const r = await api('/api/node/detail', {method:'POST', body: JSON.stringify({tag})});
+    document.getElementById('edit-node-orig').value = tag;
+    document.getElementById('edit-node-json').value = r.json || r.raw_json || '';
+    openModal('modal-node-edit');
+  } catch (e) { toast(e.message, 'err'); }
+}
+async function saveNodeEdit() {
+  try {
+    await api('/api/node/update', {
+      method:'POST',
+      body: JSON.stringify({
+        original_tag: document.getElementById('edit-node-orig').value,
+        raw_json: document.getElementById('edit-node-json').value
+      })
     });
-    const d = await r.json();
-    if (d.ok) {
-      closeNodeDetail();
-      toast('节点配置已保存并生效');
-      lastOgKey = ''; lastGroupsKey = '';
-      refresh();
+    closeModal('modal-node-edit');
+    toast('节点已更新');
+    refreshStatus();
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+// JSON 导入
+function openJsonImportModal() {
+  document.getElementById('json-import-raw').value = '';
+  document.getElementById('json-import-preview').textContent = '提示：可点击右上角「填入示例」查看无真值的 Sing-box JSON 格式。';
+  openModal('modal-json-import');
+}
+function fillJsonExample() {
+  document.getElementById('json-import-raw').value = JSON_IMPORT_EXAMPLE;
+}
+async function runJsonImport(overrideMode) {
+  const raw = document.getElementById('json-import-raw').value.trim();
+  if (!raw) return toast('请先粘贴 JSON 内容', 'err');
+  const mode = overrideMode || document.getElementById('json-import-mode').value;
+  try {
+    const r = await api('/api/nodes/import', {method:'POST', body: JSON.stringify({raw, mode})});
+    const sm = r.summary;
+    if (mode === 'check') {
+      document.getElementById('json-import-preview').textContent = `解析成功：共 ${sm.total} 个节点，新增 ${sm.new_tags.length}，重名 ${sm.duplicate_tags.length}。`;
     } else {
-      err.textContent = d.error || '保存失败';
+      closeModal('modal-json-import');
+      toast(`导入完成：新增 ${sm.added}，覆盖 ${sm.overwritten}，跳过 ${sm.skipped}`);
+      refreshStatus();
     }
-  } finally {
-    btn.disabled = false;
-  }
+  } catch (e) { toast(e.message, 'err'); }
 }
 
-async function testAll() {
-  const b = document.getElementById('btn-test');
-  b.disabled = true; b.textContent = '测速中...';
-  try { await apiFetch('/api/test', { method:'POST' }); } finally {
-    b.disabled = false; b.textContent = '全部测速 (204)';
-    refresh();
-  }
+// 订阅地址一次性导入
+function openSubUrlImportModal() {
+  document.getElementById('suburl-import-url').value = '';
+  document.getElementById('suburl-import-preview').textContent = '仅一次性导入节点，不会保存该订阅地址。';
+  openModal('modal-suburl-import');
+}
+async function runSubUrlImport(overrideMode) {
+  const url = document.getElementById('suburl-import-url').value.trim();
+  if (!url) return toast('请输入订阅地址', 'err');
+  const mode = overrideMode || document.getElementById('suburl-import-mode').value;
+  try {
+    const r = await api('/api/nodes/import-sub', {method:'POST', body: JSON.stringify({url, mode})});
+    const sm = r.summary;
+    if (mode === 'check') {
+      document.getElementById('suburl-import-preview').textContent = `拉取成功：共 ${sm.total} 个节点，新增 ${sm.new_tags.length}，重名 ${sm.duplicate_tags.length}。`;
+    } else {
+      closeModal('modal-suburl-import');
+      toast(`导入完成：新增 ${sm.added}，覆盖 ${sm.overwritten}，跳过 ${sm.skipped}`);
+      refreshStatus();
+    }
+  } catch (e) { toast(e.message, 'err'); }
 }
 
-// Import modal flow
-function openImport() {
-  document.getElementById('import-ta').value = '';
-  document.getElementById('import-err').textContent = '';
-  document.getElementById('import-dup-box').style.display = 'none';
-  document.getElementById('import-modal').classList.add('open');
+// --- 节点组合 ---
+function renderOutboundGroups(s) {
+  const list = s.outbound_groups || [];
+  document.getElementById('og-count-badge').textContent = list.length;
+  const box = document.getElementById('og-list');
+  if (!list.length) {
+    box.innerHTML = '<div class="muted">暂无节点组合，点击右上角「+ 新建节点组合」创建静态或动态组合。</div>';
+    return;
+  }
+  box.innerHTML = list.map(g => {
+    const modeBadge = g.group_mode === 'dynamic'
+      ? '<span class="badge pri">动态组合</span>'
+      : '<span class="badge">静态组合</span>';
+    const desc = g.group_mode === 'dynamic'
+      ? `匹配: ${g.dyn_sub_id ? '订阅['+esc(subNameById(g.dyn_sub_id))+'] ' : ''}${g.dyn_name_keyword ? '名称['+esc(g.dyn_name_keyword)+'] ' : ''}${g.dyn_host_keyword ? 'Host['+esc(g.dyn_host_keyword)+']' : ''}`
+      : `包含 ${g.members.length} 个独立快照节点`;
+    return `
+    <div class="item-card">
+      <div class="item-top">
+        <div>
+          <div class="item-name">${esc(g.name)}</div>
+          <div class="item-meta">${desc}</div>
+        </div>
+        ${modeBadge}
+      </div>
+      <div class="item-meta">
+        当前优选: <b>${esc(g.selected || '未选定')}</b> · 成员数: ${g.members.length}
+      </div>
+      <div class="item-actions">
+        <button class="sm pri" onclick="testOutboundGroup('${esc(g.name)}')">⚡ 测速优选</button>
+        <button class="sm sec" onclick="openOgModal('${esc(g.name)}')">编辑</button>
+        <button class="sm danger" onclick="deleteOg('${esc(g.name)}')">删除</button>
+      </div>
+    </div>`;
+  }).join('');
 }
-function closeImport() { document.getElementById('import-modal').classList.remove('open'); }
-async function checkImport() {
-  const raw = document.getElementById('import-ta').value;
-  document.getElementById('import-err').textContent = '';
-  document.getElementById('import-dup-box').style.display = 'none';
-  const r = await apiFetch('/api/nodes/import', {
-    method: 'POST',
-    headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({ raw, mode: 'check' })
+function onOgModeChange() {
+  const m = document.getElementById('og-mode').value;
+  document.getElementById('og-static-box').style.display = m === 'static' ? 'flex' : 'none';
+  document.getElementById('og-dynamic-box').style.display = m === 'dynamic' ? 'flex' : 'none';
+  if (m === 'dynamic') previewDynNodes();
+}
+function onOgDynTriggerChange() {
+  const t = document.getElementById('og-dyn-trigger').value;
+  document.getElementById('og-dyn-trigger-sub-box').style.display = t === 'specific_sub' ? 'flex' : 'none';
+}
+function onOgSchedChange() {
+  const m = document.getElementById('og-sched-mode').value;
+  document.getElementById('og-sched-val-box').style.display = m === 'interval' ? 'flex' : 'none';
+  document.getElementById('og-sched-daily-box').style.display = m === 'daily' ? 'flex' : 'none';
+}
+function previewDynNodes() {
+  const subId = document.getElementById('og-dyn-sub').value;
+  const nkw = document.getElementById('og-dyn-name-kw').value.trim().toLowerCase();
+  const hkw = document.getElementById('og-dyn-host-kw').value.trim().toLowerCase();
+  const matched = (STATE.nodes || []).filter(n => {
+    if (!n.supported) return false;
+    if (!subId && !nkw && !hkw) return false;
+    if (subId && n.source_sub !== subId) return false;
+    if (nkw && !n.tag.toLowerCase().includes(nkw)) return false;
+    if (hkw && !n.server.toLowerCase().includes(hkw)) return false;
+    return true;
   });
-  const d = await r.json();
-  if (!d.ok) { document.getElementById('import-err').textContent = d.error || '解析失败'; return; }
-  const s = d.summary;
-  if (s.duplicate_tags && s.duplicate_tags.length > 0) {
-    const box = document.getElementById('import-dup-box');
-    box.innerHTML = `
-      <div><strong>检测到 ${s.duplicate_tags.length} 个同名节点</strong>（共解析 ${s.total} 个，新增 ${s.new_tags.length} 个）：</div>
-      <div class="mono" style="margin:6px 0;">${s.duplicate_tags.map(esc).join('、')}</div>
-      <div class="btn-row" style="margin-top:8px;">
-        <button onclick="applyImport('overwrite')">覆盖同名节点</button>
-        <button class="sec" onclick="applyImport('skip')">跳过同名节点（仅导入新增）</button>
-      </div>`;
-    box.style.display = 'block';
+  document.getElementById('og-dyn-preview-cnt').textContent = matched.length;
+  document.getElementById('og-dyn-preview').innerHTML = matched.length
+    ? matched.map(n => esc(n.tag)).join('<br>')
+    : '暂无匹配节点（请至少填写一项筛选条件）';
+}
+function openOgModal(name) {
+  const og = name ? (STATE.outbound_groups || []).find(x => x.name === name) : null;
+  document.getElementById('modal-og-title').textContent = og ? '编辑节点组合' : '新建节点组合';
+  document.getElementById('og-orig-name').value = og ? og.name : '';
+  document.getElementById('og-name').value = og ? og.name : '';
+  document.getElementById('og-mode').value = og ? (og.group_mode || 'static') : 'static';
+
+  const subs = STATE.subscriptions || [];
+  document.getElementById('og-dyn-sub').innerHTML = '<option value="">不限订阅</option>' +
+    subs.map(s => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('');
+  document.getElementById('og-dyn-trigger-sub').innerHTML = subs.length
+    ? subs.map(s => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('')
+    : '<option value="">暂无订阅</option>';
+
+  document.getElementById('og-dyn-sub').value = og ? (og.dyn_sub_id || '') : '';
+  document.getElementById('og-dyn-name-kw').value = og ? (og.dyn_name_keyword || '') : '';
+  document.getElementById('og-dyn-host-kw').value = og ? (og.dyn_host_keyword || '') : '';
+  document.getElementById('og-dyn-trigger').value = og ? (og.dyn_update_trigger || 'any_sub') : 'any_sub';
+  document.getElementById('og-dyn-trigger-sub').value = og ? (og.dyn_trigger_sub_id || '') : '';
+  document.getElementById('og-sched-mode').value = og ? (og.schedule_mode || 'interval') : 'interval';
+  document.getElementById('og-interval').value = og ? (og.interval_secs || 3600) : 3600;
+  document.getElementById('og-daily').value = og ? (og.daily_time || '04:00') : '04:00';
+
+  const selectedSet = new Set(og ? (og.members || []) : []);
+  const globalTags = new Set((STATE.nodes || []).map(n => n.tag));
+  let itemsHtml = (STATE.nodes || []).filter(n => n.supported).map(n => `
+    <label class="check-item">
+      <input type="checkbox" class="og-member-cb" value="${esc(n.tag)}" ${selectedSet.has(n.tag)?'checked':''}>
+      <span>${esc(n.tag)}</span> <span class="muted" style="font-size:11px;">(${esc(n.server)})</span>
+    </label>`).join('');
+  if (og && og.group_mode === 'static') {
+    for (const m of (og.members || [])) {
+      if (!globalTags.has(m)) {
+        itemsHtml += `
+        <label class="check-item">
+          <input type="checkbox" class="og-member-cb" value="${esc(m)}" checked>
+          <span>${esc(m)}</span> <span class="badge warn">已从全局删除·保留快照</span>
+        </label>`;
+      }
+    }
+  }
+  document.getElementById('og-static-members').innerHTML = itemsHtml || '<div class="muted">暂无可用节点</div>';
+
+  onOgModeChange();
+  onOgDynTriggerChange();
+  onOgSchedChange();
+  openModal('modal-og');
+}
+async function saveOg() {
+  const orig = document.getElementById('og-orig-name').value;
+  const name = document.getElementById('og-name').value.trim();
+  if (!name) return toast('请输入组合名称', 'err');
+  const group_mode = document.getElementById('og-mode').value;
+  const existing = orig ? (STATE.outbound_groups || []).find(x => x.name === orig) : null;
+  const members = group_mode === 'static'
+    ? Array.from(document.querySelectorAll('.og-member-cb:checked')).map(c => c.value)
+    : [];
+  const nextObj = {
+    name,
+    members,
+    group_mode,
+    static_nodes: (group_mode === 'static' && existing) ? (existing.static_nodes || []) : [],
+    dyn_sub_id: document.getElementById('og-dyn-sub').value,
+    dyn_name_keyword: document.getElementById('og-dyn-name-kw').value.trim(),
+    dyn_host_keyword: document.getElementById('og-dyn-host-kw').value.trim(),
+    dyn_update_trigger: document.getElementById('og-dyn-trigger').value,
+    dyn_trigger_sub_id: document.getElementById('og-dyn-trigger-sub').value,
+    schedule_mode: document.getElementById('og-sched-mode').value,
+    interval_secs: parseInt(document.getElementById('og-interval').value || '3600', 10),
+    daily_time: document.getElementById('og-daily').value || '04:00',
+    selected: existing ? existing.selected : null,
+    last_tested_unix: existing ? existing.last_tested_unix : 0
+  };
+  let list = [...(STATE.outbound_groups || [])];
+  if (orig) {
+    const idx = list.findIndex(x => x.name === orig);
+    if (idx >= 0) list[idx] = nextObj;
+    else list.push(nextObj);
   } else {
-    await applyImport('overwrite');
+    if (list.some(x => x.name === name)) return toast('组合名称已存在', 'err');
+    list.push(nextObj);
   }
+  try {
+    await api('/api/outbound-groups', {method:'POST', body: JSON.stringify({outbound_groups: list})});
+    closeModal('modal-og');
+    toast('节点组合已保存');
+    refreshStatus();
+  } catch (e) { toast(e.message, 'err'); }
 }
-async function applyImport(mode) {
-  const raw = document.getElementById('import-ta').value;
-  const r = await apiFetch('/api/nodes/import', {
-    method: 'POST',
-    headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({ raw, mode })
-  });
-  const d = await r.json();
-  if (!d.ok) { document.getElementById('import-err').textContent = d.error || '导入失败'; return; }
-  const s = d.summary;
-  closeImport();
-  toast(`导入完成：新增 ${s.added}，覆盖 ${s.overwritten}，跳过 ${s.skipped}`);
-  lastOgKey = ''; lastGroupsKey = '';
-  refresh();
+async function deleteOg(name) {
+  if (!confirm(`确定删除节点组合「${name}」？引用该组合的域名组将自动回退为直连。`)) return;
+  const list = (STATE.outbound_groups || []).filter(x => x.name !== name);
+  try {
+    await api('/api/outbound-groups', {method:'POST', body: JSON.stringify({outbound_groups: list})});
+    toast('节点组合已删除');
+    refreshStatus();
+  } catch (e) { toast(e.message, 'err'); }
+}
+async function testOutboundGroup(name) {
+  try {
+    await api('/api/outbound-groups/test', {method:'POST', body: JSON.stringify({name})});
+    toast('组合测速完成');
+    refreshStatus();
+  } catch (e) { toast(e.message, 'err'); }
 }
 
-const mixedEntryEl = document.getElementById('mixed-entry');
-if (mixedEntryEl) mixedEntryEl.textContent = (window.location.hostname || '192.168.0.1') + ':2334';
+// --- 代理域名 ---
+function buildOutboundOptions(selectedVal) {
+  let html = `<option value="__default__" ${selectedVal==='__default__'?'selected':''}>跟随默认节点</option>`;
+  html += `<option value="__direct__" ${selectedVal==='__direct__'?'selected':''}>直连 DIRECT（硬件高速出口）</option>`;
+  for (const g of (STATE.outbound_groups || [])) {
+    const v = 'group:' + g.name;
+    html += `<option value="${esc(v)}" ${selectedVal===v?'selected':''}>组合: ${esc(g.name)}</option>`;
+  }
+  for (const n of (STATE.nodes || []).filter(x => x.supported)) {
+    html += `<option value="${esc(n.tag)}" ${selectedVal===n.tag?'selected':''}>节点: ${esc(n.tag)}</option>`;
+  }
+  return html;
+}
+function renderDomainGroups(s) {
+  const groups = s.groups || [];
+  document.getElementById('dg-count-badge').textContent = groups.length;
+  const dupWarn = document.getElementById('dup-domain-warn');
+  if (s.duplicate_domains && s.duplicate_domains.length) {
+    dupWarn.style.display = 'flex';
+    dupWarn.textContent = `⚠️ 检测到 ${s.duplicate_domains.length} 个重复域名（如 ${s.duplicate_domains[0].domain}），将按从上到下的第一条规则生效。`;
+  } else {
+    dupWarn.style.display = 'none';
+  }
+  const box = document.getElementById('dg-list');
+  if (!groups.length) {
+    box.innerHTML = '<div class="muted">当前暂无代理域名分组，所有流量均走硬件直连；点击上方按钮可添加推荐分组或自定义组合。</div>';
+    return;
+  }
+  box.innerHTML = groups.map((g, idx) => `
+    <div class="domain-card">
+      <div class="domain-row">
+        <input type="text" value="${esc(g.name)}" onchange="updateDgField(${idx},'name',this.value)" placeholder="分组名称">
+        <select onchange="updateDgField(${idx},'outbound',this.value)">${buildOutboundOptions(g.outbound)}</select>
+        <div style="display:flex;gap:6px;">
+          <button class="sm sec" onclick="moveDg(${idx},-1)" ${idx===0?'disabled':''}>↑</button>
+          <button class="sm sec" onclick="moveDg(${idx},1)" ${idx===groups.length-1?'disabled':''}>↓</button>
+          <button class="sm danger" onclick="removeDg(${idx})">删除</button>
+        </div>
+      </div>
+      <textarea rows="3" onchange="updateDgDomains(${idx},this.value)" placeholder="每行一个二级域名，如 openai.com">${esc((g.domains||[]).join('\n'))}</textarea>
+    </div>
+  `).join('');
+}
+function updateDgField(idx, k, v) {
+  STATE.groups[idx][k] = v;
+  DOMAIN_GROUPS_DIRTY = true;
+}
+function updateDgDomains(idx, text) {
+  STATE.groups[idx].domains = text.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  DOMAIN_GROUPS_DIRTY = true;
+}
+function moveDg(idx, delta) {
+  const j = idx + delta;
+  if (j < 0 || j >= STATE.groups.length) return;
+  const tmp = STATE.groups[idx];
+  STATE.groups[idx] = STATE.groups[j];
+  STATE.groups[j] = tmp;
+  DOMAIN_GROUPS_DIRTY = true;
+  renderDomainGroups(STATE);
+}
+function removeDg(idx) {
+  STATE.groups.splice(idx, 1);
+  DOMAIN_GROUPS_DIRTY = true;
+  renderDomainGroups(STATE);
+}
+function addPreset(key) {
+  const p = DOMAIN_PRESETS[key];
+  if (!p) return;
+  STATE.groups = STATE.groups || [];
+  STATE.groups.push({name: p.name, outbound: p.outbound, domains: [...p.domains]});
+  DOMAIN_GROUPS_DIRTY = true;
+  renderDomainGroups(STATE);
+  toast(`已添加「${p.name}」，请记得点击「保存域名规则」`);
+}
+function addCustomDomainGroup() {
+  STATE.groups = STATE.groups || [];
+  STATE.groups.push({name: '自定义组合_' + fmtTs(), outbound: '__default__', domains: []});
+  DOMAIN_GROUPS_DIRTY = true;
+  renderDomainGroups(STATE);
+}
+async function saveDomainGroups() {
+  try {
+    await api('/api/groups', {method:'POST', body: JSON.stringify({groups: STATE.groups || []})});
+    DOMAIN_GROUPS_DIRTY = false;
+    toast('域名规则已保存并生效');
+    refreshStatus();
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+// 修改密码
+function openPwModal() {
+  document.getElementById('pw-old').value = '';
+  document.getElementById('pw-new').value = '';
+  openModal('modal-pw');
+}
+async function submitPwChange() {
+  try {
+    await api('/api/auth/password', {
+      method:'POST',
+      body: JSON.stringify({
+        old_password: document.getElementById('pw-old').value,
+        new_password: document.getElementById('pw-new').value
+      })
+    });
+    closeModal('modal-pw');
+    toast('密码修改成功');
+    refreshStatus();
+  } catch (e) { toast(e.message, 'err'); }
+}
+
 checkAuthAndBoot();
 </script>
 </body>

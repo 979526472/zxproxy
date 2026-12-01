@@ -31,6 +31,52 @@ fn default_daily_time() -> String {
     DEFAULT_URLTEST_DAILY_TIME.to_string()
 }
 
+fn default_dup_strategy() -> String {
+    "overwrite".to_string()
+}
+
+fn default_sub_schedule_mode() -> String {
+    "off".to_string()
+}
+
+fn default_sub_interval_secs() -> u64 {
+    86_400
+}
+
+fn default_group_mode() -> String {
+    "static".to_string()
+}
+
+fn default_dyn_update_trigger() -> String {
+    "any_sub".to_string()
+}
+
+/// Format a Unix timestamp (seconds) in CST+8 as `YYYY-MM-DD_HH:MM:SS`.
+pub fn format_local_timestamp(unix_secs: u64) -> String {
+    let cst = (unix_secs + 8 * 3600) as i64;
+    let days = cst.div_euclid(86_400);
+    let rem = cst.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+
+    // Howard Hinnant's civil-from-days algorithm
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!(
+        "{:04}-{:02}-{:02}_{:02}:{:02}:{:02}",
+        year, m, d, hour, min, sec
+    )
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProxyNode {
     /// "vless" | "http" | "socks" | "hysteria2"
@@ -71,6 +117,8 @@ pub struct ProxyNode {
     pub reality_short_id: [u8; 8],
     #[serde(default = "default_supported")]
     pub supported: bool,
+    #[serde(default)]
+    pub source_sub: Option<String>,
 }
 
 impl ProxyNode {
@@ -211,10 +259,83 @@ impl ProxyNode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Subscription {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    /// "overwrite" | "skip" | "coexist"
+    #[serde(default = "default_dup_strategy")]
+    pub dup_strategy: String,
+    /// "off" | "interval" | "daily"
+    #[serde(default = "default_sub_schedule_mode")]
+    pub schedule_mode: String,
+    /// Interval in seconds when schedule_mode == "interval" (3600 = 1h, 86400 = 1d, etc.)
+    #[serde(default = "default_sub_interval_secs")]
+    pub interval_secs: u64,
+    /// Daily execution time "HH:MM" (CST+8) when schedule_mode == "daily"
+    #[serde(default = "default_daily_time")]
+    pub daily_time: String,
+    #[serde(default)]
+    pub last_updated_unix: u64,
+    #[serde(default)]
+    pub last_status: String,
+    #[serde(default)]
+    pub last_error: String,
+    #[serde(default)]
+    pub node_count: usize,
+}
+
+pub fn normalize_subscription(mut s: Subscription) -> Subscription {
+    s.id = s.id.trim().to_string();
+    s.name = s.name.trim().to_string();
+    if s.name.is_empty() {
+        s.name = "未命名订阅".to_string();
+    }
+    s.url = s.url.trim().to_string();
+    s.dup_strategy = match s.dup_strategy.as_str() {
+        "skip" => "skip".to_string(),
+        "coexist" => "coexist".to_string(),
+        _ => "overwrite".to_string(),
+    };
+    s.schedule_mode = match s.schedule_mode.as_str() {
+        "interval" => "interval".to_string(),
+        "daily" => "daily".to_string(),
+        _ => "off".to_string(),
+    };
+    s.interval_secs = s.interval_secs.clamp(3600, 1000 * 86_400);
+    s.daily_time = match parse_daily_hm(&s.daily_time) {
+        Some((h, m)) => format!("{:02}:{:02}", h, m),
+        None => DEFAULT_URLTEST_DAILY_TIME.to_string(),
+    };
+    s
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutboundGroup {
     pub name: String,
     #[serde(default)]
     pub members: Vec<String>,
+    /// "static" | "dynamic"
+    #[serde(default = "default_group_mode")]
+    pub group_mode: String,
+    /// Embedded node snapshots for static groups so deleting global nodes does not break the group.
+    #[serde(default)]
+    pub static_nodes: Vec<ProxyNode>,
+    /// Dynamic match: optional subscription ID filter
+    #[serde(default)]
+    pub dyn_sub_id: String,
+    /// Dynamic match: optional case-insensitive node tag keyword
+    #[serde(default)]
+    pub dyn_name_keyword: String,
+    /// Dynamic match: optional case-insensitive server host keyword
+    #[serde(default)]
+    pub dyn_host_keyword: String,
+    /// Dynamic update trigger: "any_sub" | "specific_sub"
+    #[serde(default = "default_dyn_update_trigger")]
+    pub dyn_update_trigger: String,
+    /// Subscription ID when dyn_update_trigger == "specific_sub"
+    #[serde(default)]
+    pub dyn_trigger_sub_id: String,
     /// "interval" | "daily"
     #[serde(default = "default_schedule_mode")]
     pub schedule_mode: String,
@@ -230,6 +351,40 @@ pub struct OutboundGroup {
     /// Last urltest completion Unix timestamp (seconds).
     #[serde(default)]
     pub last_tested_unix: u64,
+}
+
+impl OutboundGroup {
+    pub fn matches_dynamic(&self, node: &ProxyNode) -> bool {
+        if !node.supported {
+            return false;
+        }
+        let sub_f = self.dyn_sub_id.trim();
+        let name_f = self.dyn_name_keyword.trim();
+        let host_f = self.dyn_host_keyword.trim();
+        if sub_f.is_empty() && name_f.is_empty() && host_f.is_empty() {
+            return false;
+        }
+        if !sub_f.is_empty() && node.source_sub.as_deref() != Some(sub_f) {
+            return false;
+        }
+        if !name_f.is_empty()
+            && !node
+                .tag
+                .to_ascii_lowercase()
+                .contains(&name_f.to_ascii_lowercase())
+        {
+            return false;
+        }
+        if !host_f.is_empty()
+            && !node
+                .server
+                .to_ascii_lowercase()
+                .contains(&host_f.to_ascii_lowercase())
+        {
+            return false;
+        }
+        true
+    }
 }
 
 pub fn parse_daily_hm(s: &str) -> Option<(u32, u32)> {
@@ -248,6 +403,21 @@ pub fn normalize_outbound_group(mut g: OutboundGroup) -> OutboundGroup {
     if g.name.is_empty() {
         g.name = "未命名出口组".to_string();
     }
+    g.group_mode = if g.group_mode == "dynamic" {
+        "dynamic".to_string()
+    } else {
+        "static".to_string()
+    };
+    g.dyn_sub_id = g.dyn_sub_id.trim().to_string();
+    g.dyn_name_keyword = g.dyn_name_keyword.trim().to_string();
+    g.dyn_host_keyword = g.dyn_host_keyword.trim().to_string();
+    g.dyn_update_trigger = if g.dyn_update_trigger == "specific_sub" {
+        "specific_sub".to_string()
+    } else {
+        "any_sub".to_string()
+    };
+    g.dyn_trigger_sub_id = g.dyn_trigger_sub_id.trim().to_string();
+
     let mut members: Vec<String> = Vec::new();
     for m in g.members {
         let t = m.trim().to_string();
@@ -256,6 +426,7 @@ pub fn normalize_outbound_group(mut g: OutboundGroup) -> OutboundGroup {
         }
     }
     g.members = members;
+    g.static_nodes.retain(|n| g.members.contains(&n.tag));
     g.schedule_mode = if g.schedule_mode == "daily" {
         "daily".to_string()
     } else {
@@ -336,6 +507,8 @@ pub struct SavedState {
     pub groups: Vec<DomainGroup>,
     #[serde(default)]
     pub outbound_groups: Vec<OutboundGroup>,
+    #[serde(default)]
+    pub subscriptions: Vec<Subscription>,
     #[serde(default)]
     pub admin_password_hash: String,
 }
@@ -462,7 +635,7 @@ pub fn parse_uuid(s: &str) -> Result<[u8; 16], String> {
     Ok(out)
 }
 
-fn parse_ws_early_data(path: &str) -> (String, usize) {
+pub fn parse_ws_early_data(path: &str) -> (String, usize) {
     if let Some(idx) = path.find("?ed=") {
         let base = path[..idx].to_string();
         let rest = &path[idx + 4..];
@@ -483,7 +656,7 @@ fn parse_ws_early_data(path: &str) -> (String, usize) {
     }
 }
 
-fn parse_reality_pubkey(s: &str) -> Option<[u8; 32]> {
+pub fn parse_reality_pubkey(s: &str) -> Option<[u8; 32]> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
         return None;
@@ -500,7 +673,7 @@ fn parse_reality_pubkey(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-fn parse_reality_short_id(s: &str) -> [u8; 8] {
+pub fn parse_reality_short_id(s: &str) -> [u8; 8] {
     let mut out = [0u8; 8];
     let hex = s.trim();
     let pairs = (hex.len() / 2).min(8);
@@ -583,6 +756,7 @@ fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
                 reality_public_key,
                 reality_short_id,
                 supported: reality_ok,
+                source_sub: None,
             })
         }
         "http" => Some(ProxyNode {
@@ -606,6 +780,7 @@ fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
             reality_public_key: [0u8; 32],
             reality_short_id: [0u8; 8],
             supported: true,
+            source_sub: None,
         }),
         "socks" | "socks5" => Some(ProxyNode {
             protocol: "socks".to_string(),
@@ -628,6 +803,7 @@ fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
             reality_public_key: [0u8; 32],
             reality_short_id: [0u8; 8],
             supported: true,
+            source_sub: None,
         }),
         "hysteria2" => Some(ProxyNode {
             protocol: "hysteria2".to_string(),
@@ -650,6 +826,7 @@ fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
             reality_public_key: [0u8; 32],
             reality_short_id: [0u8; 8],
             supported: true,
+            source_sub: None,
         }),
         _ => None,
     }
@@ -720,7 +897,7 @@ fn parse_hostport(hostport: &str, default_port: u16) -> Option<(String, u16)> {
     Some((trimmed.to_string(), default_port))
 }
 
-fn parse_share_uri(line: &str) -> Option<ProxyNode> {
+pub fn parse_share_uri(line: &str) -> Option<ProxyNode> {
     let trimmed = line.trim();
     if let Some(rest) = trimmed.strip_prefix("vless://") {
         let (authority, query, frag) = split_uri_parts(rest);
@@ -794,6 +971,7 @@ fn parse_share_uri(line: &str) -> Option<ProxyNode> {
             reality_public_key,
             reality_short_id,
             supported: reality_ok,
+            source_sub: None,
         });
     }
 
@@ -841,6 +1019,7 @@ fn parse_share_uri(line: &str) -> Option<ProxyNode> {
             reality_public_key: [0u8; 32],
             reality_short_id: [0u8; 8],
             supported: true,
+            source_sub: None,
         });
     }
 
@@ -908,6 +1087,7 @@ fn parse_share_uri(line: &str) -> Option<ProxyNode> {
             reality_public_key: [0u8; 32],
             reality_short_id: [0u8; 8],
             supported: true,
+            source_sub: None,
         });
     }
 
@@ -1039,10 +1219,16 @@ https://user:pass@proxy.example.com:443#TestHttps";
         assert!(nodes2[3].tls_enabled);
     }
 
+    fn read_test_import_json() -> String {
+        fs::read_to_string("import.json")
+            .or_else(|_| fs::read_to_string("../import.json"))
+            .expect("read import.json or ../import.json")
+    }
+
     #[test]
     fn test_parse_workspace_import_json() {
-        let raw = fs::read_to_string("../import.json").expect("read ../import.json");
-        let nodes = parse_nodes_import(&raw).expect("parse ../import.json");
+        let raw = read_test_import_json();
+        let nodes = parse_nodes_import(&raw).expect("parse import.json");
         assert!(nodes.iter().any(|n| n.protocol == "vless"));
         assert!(nodes.iter().any(|n| n.protocol == "http"));
         assert!(nodes.iter().any(|n| n.protocol == "socks"));
@@ -1050,10 +1236,24 @@ https://user:pass@proxy.example.com:443#TestHttps";
     }
 
     #[test]
+    fn test_load_workspace_singbox_config() {
+        let cfg = load_singbox_config("sing-box-config.json").expect("load sing-box-config.json");
+        assert!(!cfg.nodes.is_empty());
+        assert!(!cfg.dns_upstream.is_empty());
+    }
+
+    #[test]
     fn test_normalize_outbound_group_min_interval() {
         let g = normalize_outbound_group(OutboundGroup {
             name: "  香港优选 ".into(),
             members: vec!["A".into(), "B".into(), "A".into()],
+            group_mode: "static".into(),
+            static_nodes: vec![],
+            dyn_sub_id: String::new(),
+            dyn_name_keyword: String::new(),
+            dyn_host_keyword: String::new(),
+            dyn_update_trigger: "any_sub".into(),
+            dyn_trigger_sub_id: String::new(),
             schedule_mode: "interval".into(),
             interval_secs: 60, // below min 300
             daily_time: "25:99".into(),
@@ -1079,8 +1279,8 @@ https://user:pass@proxy.example.com:443#TestHttps";
 
     #[test]
     fn test_node_to_singbox_json_roundtrip() {
-        let raw = fs::read_to_string("../import.json").expect("read ../import.json");
-        let nodes = parse_nodes_import(&raw).expect("parse ../import.json");
+        let raw = read_test_import_json();
+        let nodes = parse_nodes_import(&raw).expect("parse import.json");
         for proto in ["vless", "http", "socks", "hysteria2"] {
             let n = nodes
                 .iter()

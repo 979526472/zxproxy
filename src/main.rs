@@ -5,14 +5,83 @@ mod hy2;
 mod outbound;
 mod proxy;
 mod reality;
+mod sub;
 mod sys;
 mod vless;
 mod web;
 
 use fakeip::{DomainRules, FakeIpPool};
 use proxy::AppState;
+use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use tokio::net::{TcpListener, UdpSocket};
+
+const MAX_PORT_BIND_RETRIES: u16 = 10;
+
+async fn bind_tcp_with_fallback(
+    name: &str,
+    addr: SocketAddr,
+) -> Result<(TcpListener, SocketAddr), String> {
+    let base_port = addr.port();
+    let mut last_port = base_port;
+    for offset in 0..=MAX_PORT_BIND_RETRIES {
+        let Some(port) = base_port.checked_add(offset) else {
+            break;
+        };
+        last_port = port;
+        let try_addr = SocketAddr::new(addr.ip(), port);
+        match TcpListener::bind(try_addr).await {
+            Ok(listener) => {
+                if offset > 0 {
+                    eprintln!(
+                        "[{}] port {} already in use, switched to {}",
+                        name, base_port, try_addr
+                    );
+                }
+                return Ok((listener, try_addr));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
+            Err(e) => return Err(format!("[{}] failed to bind {}: {}", name, try_addr, e)),
+        }
+    }
+    Err(format!(
+        "[{}] fatal: ports {}..={} are all in use, exiting",
+        name, base_port, last_port
+    ))
+}
+
+async fn bind_udp_with_fallback(
+    name: &str,
+    addr: SocketAddr,
+) -> Result<(UdpSocket, SocketAddr), String> {
+    let base_port = addr.port();
+    let mut last_port = base_port;
+    for offset in 0..=MAX_PORT_BIND_RETRIES {
+        let Some(port) = base_port.checked_add(offset) else {
+            break;
+        };
+        last_port = port;
+        let try_addr = SocketAddr::new(addr.ip(), port);
+        match UdpSocket::bind(try_addr).await {
+            Ok(sock) => {
+                if offset > 0 {
+                    eprintln!(
+                        "[{}] port {} already in use, switched to {}",
+                        name, base_port, try_addr
+                    );
+                }
+                return Ok((sock, try_addr));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
+            Err(e) => return Err(format!("[{}] failed to bind {}: {}", name, try_addr, e)),
+        }
+    }
+    Err(format!(
+        "[{}] fatal: ports {}..={} are all in use, exiting",
+        name, base_port, last_port
+    ))
+}
 
 fn parse_arg(args: &[String], flag: &str, default: &str) -> String {
     for i in 0..args.len() {
@@ -66,41 +135,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let loaded = config::load_singbox_config(&config_path)?;
-    let (nodes, groups, outbound_groups, saved_active, saved_pw_hash) =
-        if let Some(ref sp) = state_path {
-            if let Some(st) = config::load_saved_state(sp) {
-                eprintln!(
-                    "[state] restored {} nodes, {} outbound groups, {} domain groups from {}",
+    let (nodes, groups, outbound_groups, subscriptions, saved_active, saved_pw_hash) = if let Some(
+        ref sp,
+    ) =
+        state_path
+    {
+        if let Some(st) = config::load_saved_state(sp) {
+            eprintln!(
+                    "[state] restored {} nodes, {} outbound groups, {} subscriptions, {} domain groups from {}",
                     st.nodes.len(),
                     st.outbound_groups.len(),
+                    st.subscriptions.len(),
                     st.groups.len(),
                     sp
                 );
-                (
-                    st.nodes,
-                    st.groups,
-                    st.outbound_groups,
-                    Some(st.active_node_tag),
-                    st.admin_password_hash,
-                )
-            } else {
-                (
-                    loaded.nodes,
-                    loaded.domain_groups,
-                    Vec::new(),
-                    None,
-                    String::new(),
-                )
-            }
+            (
+                st.nodes,
+                st.groups,
+                st.outbound_groups,
+                st.subscriptions,
+                Some(st.active_node_tag),
+                st.admin_password_hash,
+            )
         } else {
             (
                 loaded.nodes,
                 loaded.domain_groups,
                 Vec::new(),
+                Vec::new(),
                 None,
                 String::new(),
             )
-        };
+        }
+    } else {
+        (
+            loaded.nodes,
+            loaded.domain_groups,
+            Vec::new(),
+            Vec::new(),
+            None,
+            String::new(),
+        )
+    };
 
     let lan_if = parse_arg(&args, "--lan-if", "br0");
     // Always ensure transparent proxy starts clean (OFF) on boot/restart
@@ -115,18 +191,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096));
     let rules = Arc::new(DomainRules::new(groups));
-    let state = Arc::new(AppState::new(
-        nodes,
-        outbound_groups,
-        saved_active,
-        saved_pw_hash,
-        Arc::clone(&pool),
-        Arc::clone(&rules),
-        lan_if.clone(),
-        dns_listen.port(),
-        tcp_listen.port(),
-        state_path,
-    ));
 
     // Pin Tokio worker threads to 2 (exact match for Dual Cortex-A53)
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -135,22 +199,68 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
 
     rt.block_on(async move {
+        let (dns_sock, dns_bound) = match bind_udp_with_fallback("dns", dns_listen).await {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("{}", e);
+                std::process::exit(1);
+            }
+        };
+        let (tproxy_listener, tproxy_bound) =
+            match bind_tcp_with_fallback("tproxy", tcp_listen).await {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("{}", e);
+                    std::process::exit(1);
+                }
+            };
+        let (mixed_listener, mixed_bound) =
+            match bind_tcp_with_fallback("mixed", mixed_listen).await {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("{}", e);
+                    std::process::exit(1);
+                }
+            };
+        let (web_listener, _web_bound) = match bind_tcp_with_fallback("web", web_listen).await {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("{}", e);
+                std::process::exit(1);
+            }
+        };
+
+        let state = Arc::new(AppState::new(
+            nodes,
+            outbound_groups,
+            subscriptions,
+            saved_active,
+            saved_pw_hash,
+            Arc::clone(&pool),
+            Arc::clone(&rules),
+            lan_if.clone(),
+            dns_bound.port(),
+            tproxy_bound.port(),
+            mixed_bound.port(),
+            state_path,
+        ));
+
         let dns_task = tokio::spawn(async move {
-            if let Err(e) = dns::run_dns_server(dns_listen, dns_upstream, pool, rules).await {
+            if let Err(e) = dns::run_dns_server(dns_sock, dns_upstream, pool, rules).await {
                 eprintln!("[dns] fatal: {}", e);
             }
         });
 
         let st_tproxy = Arc::clone(&state);
         let tproxy_task = tokio::spawn(async move {
-            if let Err(e) = proxy::run_transparent_proxy(tcp_listen, st_tproxy).await {
+            if let Err(e) = proxy::run_transparent_proxy(tproxy_listener, st_tproxy).await {
                 eprintln!("[tproxy] fatal: {}", e);
             }
         });
 
         let st_mixed = Arc::clone(&state);
         let mixed_task = tokio::spawn(async move {
-            if let Err(e) = proxy::run_mixed_proxy(mixed_listen, st_mixed).await {
+            if let Err(e) = proxy::run_mixed_proxy(mixed_listener, st_mixed).await {
                 eprintln!("[mixed] fatal: {}", e);
             }
         });
@@ -160,9 +270,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             proxy::run_urltest_scheduler(st_urltest).await;
         });
 
+        let st_sub = Arc::clone(&state);
+        let sub_task = tokio::spawn(async move {
+            proxy::run_subscription_scheduler(st_sub).await;
+        });
+
         let st_web = Arc::clone(&state);
         let web_task = tokio::spawn(async move {
-            if let Err(e) = web::run_web_server(web_listen, st_web).await {
+            if let Err(e) = web::run_web_server(web_listener, st_web).await {
                 eprintln!("[web] fatal: {}", e);
             }
         });
@@ -189,8 +304,57 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         tproxy_task.abort();
         mixed_task.abort();
         urltest_task.abort();
+        sub_task.abort();
         web_task.abort();
     });
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    #[tokio::test]
+    async fn test_port_bind_fallback_and_exhaustion() {
+        let holder = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p0 = holder.local_addr().unwrap().port();
+        let (_bound, bound_addr) = bind_tcp_with_fallback(
+            "test-tcp",
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p0),
+        )
+        .await
+        .expect("should fall back to next port");
+        assert!(bound_addr.port() > p0 && bound_addr.port() <= p0 + MAX_PORT_BIND_RETRIES);
+
+        // Bind a contiguous range of 11 UDP ports and verify exhaustion fails cleanly
+        let base_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let base_p = base_sock.local_addr().unwrap().port();
+        let mut guards = vec![base_sock];
+        let mut all_bound = true;
+        for off in 1..=MAX_PORT_BIND_RETRIES {
+            match UdpSocket::bind(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                base_p + off,
+            ))
+            .await
+            {
+                Ok(s) => guards.push(s),
+                Err(_) => {
+                    all_bound = false;
+                    break;
+                }
+            }
+        }
+        if all_bound {
+            let err = bind_udp_with_fallback(
+                "test-udp",
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_p),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("are all in use"));
+        }
+    }
 }

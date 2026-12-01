@@ -1,11 +1,11 @@
-use crate::config::{parse_nodes_import, DomainGroup, OutboundGroup};
+use crate::config::{parse_nodes_import, DomainGroup, OutboundGroup, Subscription};
 use crate::fakeip::{find_duplicate_domains, DuplicateDomain};
 use crate::outbound::test_node_latency;
 use crate::proxy::{run_urltest_for_group, AppState, ConnRecord};
+use crate::sub::{fetch_subscription_text, parse_subscription_content};
 use crate::sys::{disable_tproxy, enable_tproxy, is_lan_ipv4, is_tproxy_enabled};
 use serde::{Deserialize, Serialize};
 use std::io;
-use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -24,6 +24,7 @@ struct NodeView {
     supported: bool,
     active: bool,
     latency_ms: Option<i64>,
+    source_sub: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -43,9 +44,11 @@ struct StatusResponse {
     sys_mem_percent: f64,
     is_default_password: bool,
     tproxy_enabled: bool,
+    mixed_port: u16,
     active_node_tag: String,
     nodes: Vec<NodeView>,
     outbound_groups: Vec<OutboundGroup>,
+    subscriptions: Vec<Subscription>,
     groups: Vec<DomainGroup>,
     duplicate_domains: Vec<DuplicateDomain>,
     total_domains: usize,
@@ -78,7 +81,24 @@ struct UpdateNodeReq {
 struct ImportNodesReq {
     raw: String,
     #[serde(default = "default_check_mode")]
-    mode: String, // "check" | "overwrite" | "skip"
+    mode: String, // "check" | "overwrite" | "skip" | "coexist"
+}
+
+#[derive(Deserialize)]
+struct ImportSubUrlReq {
+    url: String,
+    #[serde(default = "default_check_mode")]
+    mode: String, // "check" | "overwrite" | "skip" | "coexist"
+}
+
+#[derive(Deserialize)]
+struct SaveSubscriptionReq {
+    subscription: Subscription,
+}
+
+#[derive(Deserialize)]
+struct SubIdReq {
+    id: String,
 }
 
 fn default_check_mode() -> String {
@@ -218,8 +238,8 @@ fn extract_session_cookie(req_head: &str) -> Option<String> {
     None
 }
 
-pub async fn run_web_server(listen_addr: SocketAddr, state: Arc<AppState>) -> io::Result<()> {
-    let listener = TcpListener::bind(listen_addr).await?;
+pub async fn run_web_server(listener: TcpListener, state: Arc<AppState>) -> io::Result<()> {
+    let listen_addr = listener.local_addr()?;
     eprintln!(
         "[web] dashboard listening on http://{} (LAN IPv4 only)",
         listen_addr
@@ -474,9 +494,11 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                     supported: n.supported,
                     active: n.tag == active_tag,
                     latency_ms: lats.get(&n.tag).copied(),
+                    source_sub: n.source_sub.clone(),
                 })
                 .collect();
             let outbound_groups = state.get_outbound_groups();
+            let subscriptions = state.get_subscriptions();
             let groups = state.rules.get_groups();
             let duplicate_domains = find_duplicate_domains(&groups);
             let total_domains = state.rules.total_domains();
@@ -504,9 +526,11 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                 sys_mem_percent,
                 is_default_password: state.is_default_password(),
                 tproxy_enabled: state.tproxy_enabled.load(Ordering::Relaxed),
+                mixed_port: state.mixed_port,
                 active_node_tag: active_tag,
                 nodes,
                 outbound_groups,
+                subscriptions,
                 groups,
                 duplicate_domains,
                 total_domains,
@@ -672,15 +696,16 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
             }
         },
         ("POST", "/api/nodes/import") => match serde_json::from_slice::<ImportNodesReq>(body) {
-            Ok(req) => match parse_nodes_import(&req.raw) {
+            Ok(req) => match parse_subscription_content(&req.raw) {
                 Ok(parsed) => {
                     let mode = match req.mode.as_str() {
                         "overwrite" => "overwrite",
                         "skip" => "skip",
+                        "coexist" => "coexist",
                         _ => "check",
                     };
                     let summary = state.import_nodes(parsed, mode);
-                    if mode == "overwrite" || mode == "skip" {
+                    if mode == "overwrite" || mode == "skip" || mode == "coexist" {
                         state.persist_state();
                     }
                     let j = serde_json::json!({
@@ -702,6 +727,202 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                     .await
                 }
             },
+            Err(e) => {
+                let j = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+                write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    j.as_bytes(),
+                )
+                .await
+            }
+        },
+        ("POST", "/api/nodes/import-sub") => {
+            match serde_json::from_slice::<ImportSubUrlReq>(body) {
+                Ok(req) => {
+                    let mode = match req.mode.as_str() {
+                        "overwrite" => "overwrite",
+                        "skip" => "skip",
+                        "coexist" => "coexist",
+                        _ => "check",
+                    };
+                    match fetch_subscription_text(&req.url).await {
+                        Ok(raw) => match parse_subscription_content(&raw) {
+                            Ok(parsed) => {
+                                let summary = state.import_nodes(parsed, mode);
+                                if mode == "overwrite" || mode == "skip" || mode == "coexist" {
+                                    state.persist_state();
+                                }
+                                let j = serde_json::json!({
+                                    "ok": true,
+                                    "mode": mode,
+                                    "summary": summary
+                                })
+                                .to_string();
+                                write_response(
+                                    &mut stream,
+                                    "200 OK",
+                                    "application/json",
+                                    j.as_bytes(),
+                                )
+                                .await
+                            }
+                            Err(msg) => {
+                                let j = serde_json::json!({"ok": false, "error": msg}).to_string();
+                                write_response(
+                                    &mut stream,
+                                    "400 Bad Request",
+                                    "application/json",
+                                    j.as_bytes(),
+                                )
+                                .await
+                            }
+                        },
+                        Err(msg) => {
+                            let j = serde_json::json!({"ok": false, "error": msg}).to_string();
+                            write_response(
+                                &mut stream,
+                                "400 Bad Request",
+                                "application/json",
+                                j.as_bytes(),
+                            )
+                            .await
+                        }
+                    }
+                }
+                Err(e) => {
+                    let j = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+                    write_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        j.as_bytes(),
+                    )
+                    .await
+                }
+            }
+        }
+        ("GET", "/api/subscriptions") => {
+            let subscriptions = state.get_subscriptions();
+            let j = serde_json::json!({"subscriptions": subscriptions}).to_string();
+            write_response(&mut stream, "200 OK", "application/json", j.as_bytes()).await
+        }
+        ("POST", "/api/subscriptions/save") => {
+            match serde_json::from_slice::<SaveSubscriptionReq>(body) {
+                Ok(req) => {
+                    if req.subscription.url.trim().is_empty() {
+                        let j = serde_json::json!({"ok": false, "error": "订阅地址不能为空"})
+                            .to_string();
+                        return write_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            "application/json",
+                            j.as_bytes(),
+                        )
+                        .await;
+                    }
+                    let saved = state.upsert_subscription(req.subscription);
+                    state.persist_state();
+                    let subscriptions = state.get_subscriptions();
+                    let j = serde_json::json!({
+                        "ok": true,
+                        "subscription": saved,
+                        "subscriptions": subscriptions
+                    })
+                    .to_string();
+                    write_response(&mut stream, "200 OK", "application/json", j.as_bytes()).await
+                }
+                Err(e) => {
+                    let j = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+                    write_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        j.as_bytes(),
+                    )
+                    .await
+                }
+            }
+        }
+        ("POST", "/api/subscriptions/delete") => match serde_json::from_slice::<SubIdReq>(body) {
+            Ok(req) => {
+                state.delete_subscription(&req.id);
+                state.persist_state();
+                let subscriptions = state.get_subscriptions();
+                let j = serde_json::json!({"ok": true, "subscriptions": subscriptions}).to_string();
+                write_response(&mut stream, "200 OK", "application/json", j.as_bytes()).await
+            }
+            Err(e) => {
+                let j = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+                write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    j.as_bytes(),
+                )
+                .await
+            }
+        },
+        ("POST", "/api/subscriptions/update") => match serde_json::from_slice::<SubIdReq>(body) {
+            Ok(req) => {
+                let sub_url = {
+                    let subs = state.subscriptions.read().unwrap();
+                    subs.iter().find(|s| s.id == req.id).map(|s| s.url.clone())
+                };
+                match sub_url {
+                    Some(url) => {
+                        let fetched = match fetch_subscription_text(&url).await {
+                            Ok(raw) => parse_subscription_content(&raw),
+                            Err(e) => Err(e),
+                        };
+                        match state.apply_subscription_result(&req.id, fetched) {
+                            Ok(summary) => {
+                                let subscriptions = state.get_subscriptions();
+                                let j = serde_json::json!({
+                                    "ok": true,
+                                    "summary": summary,
+                                    "subscriptions": subscriptions
+                                })
+                                .to_string();
+                                write_response(
+                                    &mut stream,
+                                    "200 OK",
+                                    "application/json",
+                                    j.as_bytes(),
+                                )
+                                .await
+                            }
+                            Err(msg) => {
+                                let subscriptions = state.get_subscriptions();
+                                let j = serde_json::json!({
+                                    "ok": false,
+                                    "error": msg,
+                                    "subscriptions": subscriptions
+                                })
+                                .to_string();
+                                write_response(
+                                    &mut stream,
+                                    "400 Bad Request",
+                                    "application/json",
+                                    j.as_bytes(),
+                                )
+                                .await
+                            }
+                        }
+                    }
+                    None => {
+                        let j = serde_json::json!({"ok": false, "error": "未找到订阅"}).to_string();
+                        write_response(
+                            &mut stream,
+                            "404 Not Found",
+                            "application/json",
+                            j.as_bytes(),
+                        )
+                        .await
+                    }
+                }
+            }
             Err(e) => {
                 let j = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
                 write_response(
