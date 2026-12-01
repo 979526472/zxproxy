@@ -380,6 +380,7 @@ impl AppState {
     pub fn set_outbound_groups(&self, incoming: Vec<OutboundGroup>) {
         let existing = self.outbound_groups.read().unwrap().clone();
         let global_nodes = self.nodes.read().unwrap().clone();
+        let lats = self.latencies_ms.read().unwrap().clone();
         let mut next = Vec::with_capacity(incoming.len());
         for raw in incoming {
             let mut g = normalize_outbound_group(raw);
@@ -393,6 +394,10 @@ impl AppState {
                     .map(|n| n.tag.clone())
                     .collect();
             } else {
+                if g.auto_prune_deleted {
+                    g.members
+                        .retain(|m| global_nodes.iter().any(|n| n.tag == *m));
+                }
                 // Static group: snapshot ProxyNode definitions so deleting global nodes does not break this group.
                 let mut snaps = Vec::with_capacity(g.members.len());
                 for m in &g.members {
@@ -426,6 +431,9 @@ impl AppState {
                 if !g.members.contains(sel) {
                     g.selected = None;
                 }
+            }
+            if g.selected.is_none() {
+                g.selected = pick_best_member_from_latencies(&g.members, &lats);
             }
             if !next.iter().any(|x: &OutboundGroup| x.name == g.name) {
                 next.push(g);
@@ -497,13 +505,15 @@ impl AppState {
             }
         }
         {
+            let lats = self.latencies_ms.read().unwrap().clone();
             let mut og = self.outbound_groups.write().unwrap();
             for g in og.iter_mut() {
-                // Static groups keep their own embedded node snapshots even if global node is deleted.
-                if g.group_mode == "dynamic" {
+                // Static groups keep embedded snapshots unless auto_prune_deleted is enabled.
+                if g.group_mode == "dynamic" || g.auto_prune_deleted {
                     g.members.retain(|m| m != tag);
+                    g.static_nodes.retain(|n| n.tag != tag);
                     if g.selected.as_deref() == Some(tag) {
-                        g.selected = None;
+                        g.selected = pick_best_member_from_latencies(&g.members, &lats);
                     }
                 }
             }
@@ -515,32 +525,40 @@ impl AppState {
 
     /// Reconcile domain groups after node/outbound-group updates:
     /// if a domain group's bound node no longer exists or its bound outbound group is missing/empty,
-    /// fall back its outbound to "__direct__" (hardware high-speed direct).
+    /// fall back its outbound according to `dg.fallback` ("default" -> "__default__", otherwise "__direct__").
+    /// If no supported global nodes remain at all, "__default__" also falls back to "__direct__".
     pub fn reconcile_domain_groups(&self) -> usize {
         let nodes = self.nodes.read().unwrap().clone();
         let ogs = self.outbound_groups.read().unwrap().clone();
+        let has_any_supported = nodes.iter().any(|n| n.supported);
         let mut dgs = self.rules.get_groups();
         let mut changed = 0usize;
         for dg in dgs.iter_mut() {
-            if dg.outbound == "__direct__" || dg.outbound == "__default__" {
+            if dg.outbound == "__direct__" {
                 continue;
             }
-            if let Some(og_name) = dg.outbound.strip_prefix(OUTBOUND_GROUP_PREFIX) {
-                let valid = ogs
-                    .iter()
+            if dg.outbound == "__default__" {
+                if !has_any_supported {
+                    dg.outbound = "__direct__".to_string();
+                    changed += 1;
+                }
+                continue;
+            }
+            let valid = if let Some(og_name) = dg.outbound.strip_prefix(OUTBOUND_GROUP_PREFIX) {
+                ogs.iter()
                     .find(|g| g.name == og_name)
                     .map(|g| !g.members.is_empty())
-                    .unwrap_or(false);
-                if !valid {
-                    dg.outbound = "__direct__".to_string();
-                    changed += 1;
-                }
+                    .unwrap_or(false)
             } else {
-                let valid = nodes.iter().any(|n| n.tag == dg.outbound && n.supported);
-                if !valid {
-                    dg.outbound = "__direct__".to_string();
-                    changed += 1;
-                }
+                nodes.iter().any(|n| n.tag == dg.outbound && n.supported)
+            };
+            if !valid {
+                dg.outbound = if dg.fallback == "default" && has_any_supported {
+                    "__default__".to_string()
+                } else {
+                    "__direct__".to_string()
+                };
+                changed += 1;
             }
         }
         if changed > 0 {
@@ -554,6 +572,7 @@ impl AppState {
     /// if None, all dynamic groups are refreshed.
     pub fn refresh_dynamic_groups(&self, updated_sub_id: Option<&str>) {
         let global_nodes = self.nodes.read().unwrap().clone();
+        let lats = self.latencies_ms.read().unwrap().clone();
         let mut ogs = self.outbound_groups.write().unwrap();
         for g in ogs.iter_mut() {
             if g.group_mode != "dynamic" {
@@ -569,12 +588,13 @@ impl AppState {
                 .filter(|n| g.matches_dynamic(n))
                 .map(|n| n.tag.clone())
                 .collect();
-            if let Some(ref sel) = g.selected {
-                if !g.members.contains(sel) {
-                    g.selected = g.members.first().cloned();
-                }
-            } else {
-                g.selected = g.members.first().cloned();
+            let valid_sel = g
+                .selected
+                .as_ref()
+                .map(|sel| g.members.contains(sel))
+                .unwrap_or(false);
+            if !valid_sel {
+                g.selected = pick_best_member_from_latencies(&g.members, &lats);
             }
         }
     }
@@ -769,10 +789,10 @@ impl AppState {
                             return Ok(RouteDecision::Proxy(Box::new(node), group_name));
                         }
                     }
-                    let node = self
-                        .current_default_node()
-                        .ok_or_else(|| "没有可用的代理节点".to_string())?;
-                    return Ok(RouteDecision::Proxy(Box::new(node), group_name));
+                    match self.current_default_node() {
+                        Some(node) => return Ok(RouteDecision::Proxy(Box::new(node), group_name)),
+                        None => return Ok(RouteDecision::Direct(group_name)),
+                    }
                 }
                 Ok(RouteDecision::Direct("默认直连".to_string()))
             }
@@ -878,6 +898,26 @@ impl AppState {
             status,
         });
     }
+}
+
+/// Pick the fastest remaining member using cached latency test results (ignoring timeouts < 0);
+/// falls back to the first member if no valid latency measurement exists.
+fn pick_best_member_from_latencies(
+    members: &[String],
+    latencies: &HashMap<String, i64>,
+) -> Option<String> {
+    members
+        .iter()
+        .filter_map(|m| {
+            latencies
+                .get(m)
+                .copied()
+                .filter(|&ms| ms >= 0)
+                .map(|ms| (ms, m))
+        })
+        .min_by_key(|(ms, _)| *ms)
+        .map(|(_, m)| m.clone())
+        .or_else(|| members.first().cloned())
 }
 
 pub fn normalize_check_domain(raw: &str) -> Option<String> {
@@ -1501,6 +1541,7 @@ mod tests {
             members: vec!["HK-1".into(), "JP-1".into()],
             group_mode: "static".into(),
             static_nodes: vec![],
+            auto_prune_deleted: false,
             dyn_sub_id: String::new(),
             dyn_name_keyword: String::new(),
             dyn_host_keyword: String::new(),
@@ -1517,11 +1558,13 @@ mod tests {
                 name: "直连白名单".into(),
                 outbound: "__direct__".into(),
                 domains: vec!["baidu.com".into()],
+                fallback: "direct".into(),
             },
             DomainGroup {
                 name: "AI 服务".into(),
                 outbound: "group:高速优选".into(),
                 domains: vec!["openai.com".into()],
+                fallback: "direct".into(),
             },
         ]));
         let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096));
@@ -1561,11 +1604,13 @@ mod tests {
                 name: "组A".into(),
                 outbound: "__default__".into(),
                 domains: vec!["openai.com".into(), "google.com".into()],
+                fallback: "direct".into(),
             },
             DomainGroup {
                 name: "组B".into(),
                 outbound: "__default__".into(),
                 domains: vec![".OpenAI.com.".into(), "github.com".into()],
+                fallback: "direct".into(),
             },
         ]);
         assert_eq!(dups.len(), 1);
@@ -1580,6 +1625,7 @@ mod tests {
             members: vec!["n1".into()],
             group_mode: "static".into(),
             static_nodes: vec![],
+            auto_prune_deleted: false,
             dyn_sub_id: String::new(),
             dyn_name_keyword: String::new(),
             dyn_host_keyword: String::new(),
@@ -1611,16 +1657,19 @@ mod tests {
                 name: "DirectNodeBind".into(),
                 outbound: "HK-1".into(),
                 domains: vec!["openai.com".into()],
+                fallback: "direct".into(),
             },
             DomainGroup {
                 name: "DynGroupBind".into(),
                 outbound: "group:动态日本".into(),
                 domains: vec!["youtube.com".into()],
+                fallback: "direct".into(),
             },
             DomainGroup {
                 name: "StaticGroupBind".into(),
                 outbound: "group:静态香港".into(),
                 domains: vec!["google.com".into()],
+                fallback: "direct".into(),
             },
         ]));
         let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096));
@@ -1645,6 +1694,7 @@ mod tests {
                 members: vec!["HK-1".into()],
                 group_mode: "static".into(),
                 static_nodes: vec![],
+                auto_prune_deleted: false,
                 dyn_sub_id: String::new(),
                 dyn_name_keyword: String::new(),
                 dyn_host_keyword: String::new(),
@@ -1661,6 +1711,7 @@ mod tests {
                 members: vec![],
                 group_mode: "dynamic".into(),
                 static_nodes: vec![],
+                auto_prune_deleted: false,
                 dyn_sub_id: "sub_b".into(),
                 dyn_name_keyword: "JP".into(),
                 dyn_host_keyword: "jp1".into(),
@@ -1702,5 +1753,157 @@ mod tests {
         assert_eq!(sum2.duplicate_tags, vec!["SG-1"]);
         assert!(sum2.new_tags[0].starts_with("SG-1"));
         assert!(sum2.new_tags[0].len() > "SG-1".len());
+    }
+
+    #[test]
+    fn test_fallback_to_default_and_auto_prune_static_group() {
+        let rules = Arc::new(DomainRules::new(vec![
+            DomainGroup {
+                name: "FallbackDefault".into(),
+                outbound: "group:自动清理静态".into(),
+                domains: vec!["openai.com".into()],
+                fallback: "default".into(),
+            },
+            DomainGroup {
+                name: "FallbackDirect".into(),
+                outbound: "HK-1".into(),
+                domains: vec!["google.com".into()],
+                fallback: "direct".into(),
+            },
+        ]));
+        let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096));
+        let st = AppState::new(
+            vec![dummy_node("HK-1"), dummy_node("US-1")],
+            vec![],
+            vec![],
+            Some("US-1".into()),
+            String::new(),
+            pool,
+            rules,
+            "br0".into(),
+            15353,
+            12345,
+            2334,
+            None,
+        );
+
+        st.set_outbound_groups(vec![OutboundGroup {
+            name: "自动清理静态".into(),
+            members: vec!["HK-1".into()],
+            group_mode: "static".into(),
+            static_nodes: vec![],
+            auto_prune_deleted: true,
+            dyn_sub_id: String::new(),
+            dyn_name_keyword: String::new(),
+            dyn_host_keyword: String::new(),
+            dyn_update_trigger: "any_sub".into(),
+            dyn_trigger_sub_id: String::new(),
+            schedule_mode: "interval".into(),
+            interval_secs: 3600,
+            daily_time: "04:00".into(),
+            selected: None,
+            last_tested_unix: 0,
+        }]);
+
+        // Deleting HK-1 prunes the static group to empty, so FallbackDefault -> __default__ and FallbackDirect -> __direct__
+        st.delete_node_by_tag("HK-1").unwrap();
+        let ogs = st.get_outbound_groups();
+        assert!(ogs[0].members.is_empty());
+        assert!(ogs[0].static_nodes.is_empty());
+
+        let dgs = st.rules.get_groups();
+        assert_eq!(dgs[0].outbound, "__default__");
+        assert_eq!(dgs[1].outbound, "__direct__");
+
+        // Deleting the last remaining global node US-1 forces __default__ -> __direct__ as well
+        st.delete_node_by_tag("US-1").unwrap();
+        let dgs_after = st.rules.get_groups();
+        assert_eq!(dgs_after[0].outbound, "__direct__");
+    }
+
+    #[test]
+    fn test_static_group_reselects_fastest_or_first_when_selected_removed() {
+        let rules = Arc::new(DomainRules::new(vec![]));
+        let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096));
+        let st = AppState::new(
+            vec![dummy_node("N1"), dummy_node("N2"), dummy_node("N3")],
+            vec![],
+            vec![],
+            Some("N1".into()),
+            String::new(),
+            pool,
+            rules,
+            "br0".into(),
+            15353,
+            12345,
+            2334,
+            None,
+        );
+
+        {
+            let mut lats = st.latencies_ms.write().unwrap();
+            lats.insert("N1".into(), 30);
+            lats.insert("N2".into(), 180);
+            lats.insert("N3".into(), 55);
+        }
+
+        st.set_outbound_groups(vec![OutboundGroup {
+            name: "静态优选".into(),
+            members: vec!["N1".into(), "N2".into(), "N3".into()],
+            group_mode: "static".into(),
+            static_nodes: vec![],
+            auto_prune_deleted: false,
+            dyn_sub_id: String::new(),
+            dyn_name_keyword: String::new(),
+            dyn_host_keyword: String::new(),
+            dyn_update_trigger: "any_sub".into(),
+            dyn_trigger_sub_id: String::new(),
+            schedule_mode: "interval".into(),
+            interval_secs: 3600,
+            daily_time: "04:00".into(),
+            selected: Some("N1".into()),
+            last_tested_unix: 100,
+        }]);
+
+        // User removes N1 from the static group via edit -> should immediately select N3 (55 ms < 180 ms)
+        st.set_outbound_groups(vec![OutboundGroup {
+            name: "静态优选".into(),
+            members: vec!["N2".into(), "N3".into()],
+            group_mode: "static".into(),
+            static_nodes: vec![],
+            auto_prune_deleted: false,
+            dyn_sub_id: String::new(),
+            dyn_name_keyword: String::new(),
+            dyn_host_keyword: String::new(),
+            dyn_update_trigger: "any_sub".into(),
+            dyn_trigger_sub_id: String::new(),
+            schedule_mode: "interval".into(),
+            interval_secs: 3600,
+            daily_time: "04:00".into(),
+            selected: Some("N1".into()),
+            last_tested_unix: 100,
+        }]);
+        assert_eq!(st.get_outbound_groups()[0].selected.as_deref(), Some("N3"));
+
+        // If remaining members have no latency data, pick the first remaining member
+        st.latencies_ms.write().unwrap().clear();
+        st.set_outbound_groups(vec![OutboundGroup {
+            name: "静态优选".into(),
+            members: vec!["N2".into(), "N1".into()],
+            group_mode: "static".into(),
+            static_nodes: vec![],
+            auto_prune_deleted: false,
+            dyn_sub_id: String::new(),
+            dyn_name_keyword: String::new(),
+            dyn_host_keyword: String::new(),
+            dyn_update_trigger: "any_sub".into(),
+            dyn_trigger_sub_id: String::new(),
+            schedule_mode: "interval".into(),
+            interval_secs: 3600,
+            daily_time: "04:00".into(),
+            selected: Some("N3".into()),
+            last_tested_unix: 100,
+        }]);
+        assert_eq!(st.get_outbound_groups()[0].selected.as_deref(), Some("N2"));
     }
 }

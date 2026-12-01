@@ -4,93 +4,161 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <title>zxproxy 路由代理控制台</title>
+<script>
+(function(){
+  try {
+    var t = localStorage.getItem('zxproxy_theme') || 'light';
+    if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+  } catch (e) {}
+})();
+</script>
 <style>
 :root{
-  --bg:#0b1120;--bg2:#111827;--card:#151f32;--card2:#1a263d;--border:#26354d;
+  color-scheme:light;
+  --bg:#f1f5f9;--bg2:#ffffff;--card:#ffffff;--card2:#f8fafc;--input-bg:#ffffff;
+  --topbar-bg:rgba(255,255,255,.88);--hover-bg:rgba(15,23,42,.04);--mask-bg:rgba(15,23,42,.45);
+  --border:#e2e8f0;--border-strong:#cbd5e1;
+  --text:#0f172a;--muted:#64748b;--accent:#2563eb;--accent2:#1d4ed8;
+  --focus-ring:rgba(37,99,235,.18);
+  --ok:#10b981;--warn:#f59e0b;--err:#ef4444;--info:#0284c7;
+  --ok-bg:rgba(16,185,129,.12);--ok-border:rgba(16,185,129,.32);--ok-text:#047857;
+  --warn-bg:rgba(245,158,11,.12);--warn-border:rgba(245,158,11,.35);--warn-text:#b45309;
+  --err-bg:rgba(239,68,68,.10);--err-border:rgba(239,68,68,.30);--err-text:#b91c1c;
+  --pri-bg:rgba(37,99,235,.10);--pri-border:rgba(37,99,235,.30);--pri-text:#1d4ed8;
+  --info-bg:rgba(2,132,199,.10);--info-border:rgba(2,132,199,.30);--info-text:#0369a1;
+  --radius:12px;--shadow:0 1px 3px rgba(15,23,42,.06),0 6px 20px rgba(15,23,42,.04);
+  --modal-shadow:0 20px 50px rgba(15,23,42,.22);
+}
+[data-theme="dark"]{
+  color-scheme:dark;
+  --bg:#0b1120;--bg2:#111827;--card:#151f32;--card2:#1a263d;--input-bg:#0d1526;
+  --topbar-bg:rgba(11,17,32,.88);--hover-bg:rgba(255,255,255,.04);--mask-bg:rgba(0,0,0,.68);
+  --border:#26354d;--border-strong:#334766;
   --text:#e5edf7;--muted:#94a3b8;--accent:#3b82f6;--accent2:#2563eb;
+  --focus-ring:rgba(59,130,246,.28);
   --ok:#10b981;--warn:#f59e0b;--err:#ef4444;--info:#06b6d4;
-  --radius:12px;--shadow:0 8px 24px rgba(0,0,0,.28);
+  --ok-bg:rgba(16,185,129,.16);--ok-border:rgba(16,185,129,.35);--ok-text:#34d399;
+  --warn-bg:rgba(245,158,11,.14);--warn-border:rgba(245,158,11,.35);--warn-text:#fcd34d;
+  --err-bg:rgba(239,68,68,.14);--err-border:rgba(239,68,68,.35);--err-text:#fca5a5;
+  --pri-bg:rgba(59,130,246,.16);--pri-border:rgba(59,130,246,.40);--pri-text:#60a5fa;
+  --info-bg:rgba(59,130,246,.14);--info-border:rgba(59,130,246,.35);--info-text:#93c5fd;
+  --shadow:0 8px 24px rgba(0,0,0,.28);
+  --modal-shadow:0 20px 50px rgba(0,0,0,.55);
 }
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent;}
-html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;font-size:14px;line-height:1.5;}
+html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;font-size:14px;line-height:1.5;transition:background-color .2s ease,color .2s ease;}
 a{color:var(--accent);text-decoration:none;}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;background:var(--card2);border:1px solid var(--border);padding:1px 6px;border-radius:5px;color:var(--text);}
 button,input,select,textarea{font-family:inherit;font-size:13px;color:var(--text);}
 button{cursor:pointer;border:none;border-radius:8px;padding:8px 14px;font-weight:500;transition:all .15s ease;display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap;}
 button:disabled{opacity:.5;cursor:not-allowed;}
 button.pri{background:var(--accent);color:#fff;}button.pri:hover:not(:disabled){background:var(--accent2);}
-button.sec{background:var(--card2);color:var(--text);border:1px solid var(--border);}button.sec:hover:not(:disabled){border-color:var(--accent);color:#fff;}
-button.ok{background:rgba(16,185,129,.16);color:#34d399;border:1px solid rgba(16,185,129,.35);}
-button.danger{background:rgba(239,68,68,.14);color:#f87171;border:1px solid rgba(239,68,68,.35);}button.danger:hover:not(:disabled){background:rgba(239,68,68,.24);}
+button.sec{background:var(--card2);color:var(--text);border:1px solid var(--border);}button.sec:hover:not(:disabled){border-color:var(--accent);color:var(--accent);}
+button.ok{background:var(--ok-bg);color:var(--ok-text);border:1px solid var(--ok-border);}button.ok:hover:not(:disabled){filter:brightness(.96);}
+button.danger{background:var(--err-bg);color:var(--err-text);border:1px solid var(--err-border);}button.danger:hover:not(:disabled){filter:brightness(.95);}
 button.sm{padding:5px 10px;font-size:12px;border-radius:6px;}
+a.btn-link{display:inline-flex;align-items:center;justify-content:center;gap:5px;padding:5px 10px;font-size:12px;font-weight:500;border-radius:6px;background:var(--card2);color:var(--text);border:1px solid var(--border);transition:all .15s ease;white-space:nowrap;}
+a.btn-link:hover{border-color:var(--accent);color:var(--accent);}
+.app-footer{text-align:center;font-size:12px;color:var(--muted);padding:6px 0 14px;display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap;}
+.app-footer a{display:inline-flex;align-items:center;gap:5px;color:var(--muted);}
+.app-footer a:hover{color:var(--accent);}
 input[type=text],input[type=password],input[type=number],input[type=time],select,textarea{
-  background:#0d1526;border:1px solid var(--border);border-radius:8px;padding:8px 10px;width:100%;outline:none;transition:border-color .15s;
+  background:var(--input-bg);border:1px solid var(--border);border-radius:8px;padding:8px 10px;width:100%;outline:none;transition:border-color .15s,box-shadow .15s;
 }
-input:focus,select:focus,textarea:focus{border-color:var(--accent);}
+input:focus,select:focus,textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--focus-ring);}
 textarea{resize:vertical;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.5;}
 
-.topbar{position:sticky;top:0;z-index:40;background:rgba(11,17,32,.88);backdrop-filter:blur(12px);border-bottom:1px solid var(--border);}
+.header-sticky{position:sticky;top:0;z-index:40;}
+.topbar{background:var(--topbar-bg);backdrop-filter:blur(12px);border-bottom:1px solid var(--border);}
 .topbar-inner{max-width:1280px;margin:0 auto;padding:10px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;}
 .brand{display:flex;align-items:center;gap:10px;}
-.brand-logo{width:32px;height:32px;border-radius:9px;background:linear-gradient(135deg,#3b82f6,#06b6d4);display:flex;align-items:center;justify-content:center;font-weight:700;color:#fff;font-size:15px;}
-.brand-title{font-size:16px;font-weight:700;letter-spacing:.3px;}
+.brand-logo{width:32px;height:32px;border-radius:9px;background:linear-gradient(135deg,#3b82f6,#06b6d4);display:flex;align-items:center;justify-content:center;font-weight:700;color:#fff;font-size:15px;flex-shrink:0;}
+.brand-title{font-size:16px;font-weight:700;letter-spacing:.3px;line-height:1.2;}
 .brand-sub{font-size:11px;color:var(--muted);}
 .top-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
-.pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:12px;background:var(--card2);border:1px solid var(--border);}
-.dot{width:8px;height:8px;border-radius:50%;background:var(--muted);}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:12px;background:var(--card2);border:1px solid var(--border);color:var(--text);}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--muted);flex-shrink:0;}
 .dot.on{background:var(--ok);box-shadow:0 0 8px var(--ok);}
 .dot.off{background:var(--warn);}
 
-.nav-wrap{background:var(--bg2);border-bottom:1px solid var(--border);position:sticky;top:53px;z-index:35;}
+.nav-wrap{background:var(--bg2);border-bottom:1px solid var(--border);}
 .nav{max-width:1280px;margin:0 auto;padding:0 16px;display:flex;gap:4px;overflow-x:auto;scrollbar-width:none;}
 .nav::-webkit-scrollbar{display:none;}
-.nav-btn{background:transparent;color:var(--muted);border-radius:0;padding:12px 16px;border-bottom:2px solid transparent;font-weight:500;}
+.nav-btn{background:transparent;color:var(--muted);border-radius:0;padding:11px 16px;border-bottom:2px solid transparent;font-weight:500;}
 .nav-btn:hover{color:var(--text);}
-.nav-btn.active{color:#fff;border-bottom-color:var(--accent);}
+.nav-btn.active{color:var(--accent);border-bottom-color:var(--accent);font-weight:600;}
 
 .container{max-width:1280px;margin:0 auto;padding:16px;}
 .view{display:none;}.view.active{display:block;}
 .banner{padding:10px 14px;border-radius:10px;margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:13px;}
-.banner.warn{background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.35);color:#fcd34d;}
-.banner.err{background:rgba(239,68,68,.12);border:1px solid rgba(239,68,68,.35);color:#fca5a5;}
-.banner.info{background:rgba(59,130,246,.12);border:1px solid rgba(59,130,246,.35);color:#93c5fd;}
+.banner.warn{background:var(--warn-bg);border:1px solid var(--warn-border);color:var(--warn-text);}
+.banner.err{background:var(--err-bg);border:1px solid var(--err-border);color:var(--err-text);}
+.banner.info{background:var(--info-bg);border:1px solid var(--info-border);color:var(--info-text);}
 
 .grid-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:16px;}
-.stat-card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:14px;}
+.stat-card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:14px;box-shadow:var(--shadow);}
 .stat-label{font-size:12px;color:var(--muted);margin-bottom:4px;}
-.stat-val{font-size:20px;font-weight:700;letter-spacing:-.2px;}
-.stat-sub{font-size:11px;color:var(--muted);margin-top:4px;}
+.stat-val{font-size:20px;font-weight:700;letter-spacing:-.2px;font-variant-numeric:tabular-nums;}
+.stat-sub{font-size:11px;color:var(--muted);margin-top:4px;font-variant-numeric:tabular-nums;}
 
 .card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:16px;margin-bottom:16px;box-shadow:var(--shadow);}
 .card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px;}
 .card-title{font-size:15px;font-weight:600;display:flex;align-items:center;gap:8px;}
 .muted{color:var(--muted);}
-.badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:500;background:var(--card2);border:1px solid var(--border);color:var(--muted);}
-.badge.ok{background:rgba(16,185,129,.14);border-color:rgba(16,185,129,.35);color:#34d399;}
-.badge.warn{background:rgba(245,158,11,.14);border-color:rgba(245,158,11,.35);color:#fbbf24;}
-.badge.err{background:rgba(239,68,68,.14);border-color:rgba(239,68,68,.35);color:#f87171;}
-.badge.pri{background:rgba(59,130,246,.15);border-color:rgba(59,130,246,.4);color:#60a5fa;}
+.err-text{color:var(--err-text);}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;}
+.badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:500;background:var(--card2);border:1px solid var(--border);color:var(--muted);white-space:nowrap;flex-shrink:0;font-variant-numeric:tabular-nums;}
+.badge.ok{background:var(--ok-bg);border-color:var(--ok-border);color:var(--ok-text);}
+.badge.warn{background:var(--warn-bg);border-color:var(--warn-border);color:var(--warn-text);}
+.badge.err{background:var(--err-bg);border-color:var(--err-border);color:var(--err-text);}
+.badge.pri{background:var(--pri-bg);border-color:var(--pri-border);color:var(--pri-text);}
 
 .table-wrap{overflow-x:auto;}
 table{width:100%;border-collapse:collapse;font-size:13px;}
 th,td{text-align:left;padding:10px 8px;border-bottom:1px solid var(--border);vertical-align:middle;}
 th{color:var(--muted);font-weight:500;font-size:12px;white-space:nowrap;}
+tbody tr:hover{background:var(--hover-bg);}
 tr:last-child td{border-bottom:none;}
+.td-num{font-variant-numeric:tabular-nums;white-space:nowrap;}
+.td-ellipsis{max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 
-.list-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:12px;}
-.item-card{background:var(--card2);border:1px solid var(--border);border-radius:10px;padding:14px;display:flex;flex-direction:column;gap:10px;}
-.item-card.active-item{border-color:var(--accent);box-shadow:0 0 0 1px rgba(59,130,246,.35);}
-.item-top{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;}
-.item-name{font-weight:600;font-size:14px;word-break:break-all;}
-.item-meta{font-size:12px;color:var(--muted);word-break:break-all;}
-.item-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:auto;}
+.list-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,310px),1fr));gap:12px;}
+.item-card{background:var(--card2);border:1px solid var(--border);border-radius:10px;padding:14px;display:flex;flex-direction:column;gap:10px;min-width:0;transition:border-color .15s ease,box-shadow .15s ease;}
+.item-card:hover{border-color:var(--border-strong);}
+.item-card.active-item{border-color:var(--accent);box-shadow:0 0 0 1px var(--focus-ring);}
+.item-top{display:flex;align-items:center;justify-content:space-between;gap:10px;min-width:0;}
+.item-head-main{min-width:0;flex:1;}
+.item-badges{display:flex;align-items:center;gap:6px;flex-shrink:0;white-space:nowrap;}
+.item-name{font-weight:600;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.item-meta{font-size:12px;color:var(--muted);min-width:0;}
+.item-url{font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;}
+.item-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:auto;padding-top:2px;}
+
+.node-info{display:flex;flex-direction:column;gap:6px;min-width:0;}
+.node-line{display:flex;align-items:center;gap:8px;min-width:0;font-size:12px;}
+.node-key{color:var(--muted);font-size:11px;flex-shrink:0;min-width:26px;}
+.node-tags{display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:wrap;}
+.node-host{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;}
+
+.chart-head-meta{display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--muted);}
+.legend-item{display:inline-flex;align-items:center;gap:5px;font-variant-numeric:tabular-nums;}
+.legend-swatch{width:10px;height:3px;border-radius:2px;display:inline-block;}
+.chart-box{position:relative;width:100%;height:196px;background:var(--card2);border:1px solid var(--border);border-radius:10px;padding:8px 10px 6px;overflow:hidden;}
+.chart-svg{width:100%;height:100%;display:block;}
+.chart-empty{height:100%;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:12px;}
+.chart-tip{position:absolute;top:8px;left:12px;background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:4px 8px;font-size:11px;color:var(--text);box-shadow:var(--shadow);pointer-events:none;display:none;font-variant-numeric:tabular-nums;}
+
+.dg-chips{display:flex;flex-wrap:wrap;gap:5px;min-width:0;}
+.dg-chip{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;padding:2px 7px;border-radius:6px;background:var(--bg2);border:1px solid var(--border);color:var(--text);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.dg-chip.more{color:var(--muted);font-family:inherit;}
 
 .domain-card{background:var(--card2);border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:12px;}
 .domain-row{display:grid;grid-template-columns:1fr 1fr auto;gap:10px;align-items:center;margin-bottom:10px;}
 @media(max-width:700px){.domain-row{grid-template-columns:1fr;}}
 
-.modal-mask{position:fixed;inset:0;background:rgba(0,0,0,.68);backdrop-filter:blur(4px);z-index:100;display:none;align-items:center;justify-content:center;padding:14px;}
+.modal-mask{position:fixed;inset:0;background:var(--mask-bg);backdrop-filter:blur(4px);z-index:100;display:none;align-items:center;justify-content:center;padding:14px;}
 .modal-mask.show{display:flex;}
-.modal{background:var(--bg2);border:1px solid var(--border);border-radius:14px;width:100%;max-width:640px;max-height:90vh;display:flex;flex-direction:column;box-shadow:0 20px 50px rgba(0,0,0,.5);}
+.modal{background:var(--bg2);border:1px solid var(--border);border-radius:14px;width:100%;max-width:640px;max-height:90vh;display:flex;flex-direction:column;box-shadow:var(--modal-shadow);}
 .modal-head{padding:14px 18px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;font-weight:600;font-size:15px;}
 .modal-body{padding:16px 18px;overflow-y:auto;display:flex;flex-direction:column;gap:12px;}
 .modal-foot{padding:12px 18px;border-top:1px solid var(--border);display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;}
@@ -99,24 +167,35 @@ tr:last-child td{border-bottom:none;}
 .row2{display:grid;grid-template-columns:1fr 1fr;gap:10px;}
 @media(max-width:600px){.row2{grid-template-columns:1fr;}}
 
-.check-list{max-height:220px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;padding:8px;background:#0d1526;display:flex;flex-direction:column;gap:6px;}
+.check-list{max-height:220px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;padding:8px;background:var(--input-bg);display:flex;flex-direction:column;gap:6px;}
 .check-item{display:flex;align-items:center;gap:8px;font-size:13px;padding:4px 6px;border-radius:6px;}
-.check-item:hover{background:rgba(255,255,255,.04);}
+.check-item:hover{background:var(--hover-bg);}
 .check-item input{width:auto;}
+.preview-box{font-size:12px;background:var(--input-bg);border:1px solid var(--border);border-radius:8px;padding:8px;max-height:110px;overflow-y:auto;}
 
-.login-wrap{min-height:100vh;display:none;align-items:center;justify-content:center;padding:16px;}
+.login-wrap{min-height:100vh;display:none;align-items:center;justify-content:center;padding:16px;position:relative;}
 .login-wrap.show{display:flex;}
+.login-theme-btn{position:fixed;top:16px;right:16px;}
 .login-box{background:var(--card);border:1px solid var(--border);border-radius:16px;padding:28px;width:100%;max-width:380px;box-shadow:var(--shadow);}
 
-.toast{position:fixed;bottom:20px;right:20px;z-index:200;background:var(--card2);border:1px solid var(--border);color:#fff;padding:10px 16px;border-radius:10px;box-shadow:var(--shadow);display:none;max-width:90vw;}
+.toast{position:fixed;bottom:20px;right:20px;z-index:200;background:var(--card);border:1px solid var(--border);color:var(--text);padding:10px 16px;border-radius:10px;box-shadow:var(--modal-shadow);display:none;max-width:90vw;font-weight:500;}
 .toast.show{display:block;}
-.toast.ok{border-color:var(--ok);color:#6ee7b7;}
-.toast.err{border-color:var(--err);color:#fca5a5;}
+.toast.ok{border-color:var(--ok-border);background:var(--card);color:var(--ok-text);}
+.toast.err{border-color:var(--err-border);background:var(--card);color:var(--err-text);}
+
+@media(max-width:640px){
+  .topbar-inner{padding:8px 12px;gap:8px;}
+  .container{padding:12px;}
+  .card{padding:14px;}
+  .nav{padding:0 10px;}
+  .nav-btn{padding:10px 12px;font-size:13px;}
+}
 </style>
 </head>
 <body>
 
 <div id="login-wrap" class="login-wrap">
+  <button class="sm sec login-theme-btn" data-theme-toggle onclick="toggleTheme()">🌙 暗色</button>
   <div class="login-box">
     <div style="display:flex;align-items:center;gap:10px;margin-bottom:18px;">
       <div class="brand-logo">ZX</div>
@@ -130,37 +209,44 @@ tr:last-child td{border-bottom:none;}
       <input type="password" id="login-pw" placeholder="请输入密码" onkeydown="if(event.key==='Enter')doLogin()">
     </div>
     <button class="pri" style="width:100%;" onclick="doLogin()">登录</button>
-    <div id="login-err" class="muted" style="color:#f87171;font-size:12px;margin-top:10px;"></div>
+    <div id="login-err" class="err-text" style="font-size:12px;margin-top:10px;"></div>
   </div>
 </div>
 
 <div id="app" style="display:none;">
-  <header class="topbar">
-    <div class="topbar-inner">
-      <div class="brand">
-        <div class="brand-logo">ZX</div>
-        <div>
-          <div class="brand-title">zxproxy</div>
-          <div class="brand-sub">HTTP/SOCKS5: <span id="mixed-entry"></span></div>
+  <div class="header-sticky">
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <div class="brand-logo">ZX</div>
+          <div>
+            <div class="brand-title">zxproxy</div>
+            <div class="brand-sub">HTTP/SOCKS5: <span id="mixed-entry"></span></div>
+          </div>
+        </div>
+        <div class="top-actions">
+          <span class="pill"><span id="tp-dot" class="dot off"></span><span id="tp-label">透明代理: 关闭</span></span>
+          <button id="tp-btn" class="sm sec" onclick="toggleTproxy()">开启透明代理</button>
+          <button class="sm sec" data-theme-toggle onclick="toggleTheme()" title="切换亮色/暗色主题">🌙 暗色</button>
+          <a class="btn-link" href="https://github.com/geekdex/zxproxy" target="_blank" rel="noopener noreferrer" title="GitHub 开源仓库">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+            <span>GitHub</span>
+          </a>
+          <button class="sm sec" onclick="openPwModal()">🔑 改密码</button>
+          <button class="sm sec" onclick="doLogout()">退出</button>
         </div>
       </div>
-      <div class="top-actions">
-        <span class="pill"><span id="tp-dot" class="dot off"></span><span id="tp-label">透明代理: 关闭</span></span>
-        <button id="tp-btn" class="sm sec" onclick="toggleTproxy()">开启透明代理</button>
-        <button class="sm sec" onclick="openPwModal()">🔑 改密码</button>
-        <button class="sm sec" onclick="doLogout()">退出</button>
-      </div>
-    </div>
-  </header>
+    </header>
 
-  <div class="nav-wrap">
-    <nav class="nav">
-      <button class="nav-btn active" data-tab="dashboard" onclick="switchTab('dashboard')">控制面板</button>
-      <button class="nav-btn" data-tab="subscriptions" onclick="switchTab('subscriptions')">订阅</button>
-      <button class="nav-btn" data-tab="nodes" onclick="switchTab('nodes')">节点</button>
-      <button class="nav-btn" data-tab="outbound-groups" onclick="switchTab('outbound-groups')">节点组合</button>
-      <button class="nav-btn" data-tab="domain-groups" onclick="switchTab('domain-groups')">代理域名</button>
-    </nav>
+    <div class="nav-wrap">
+      <nav class="nav">
+        <button class="nav-btn active" data-tab="dashboard" onclick="switchTab('dashboard')">控制面板</button>
+        <button class="nav-btn" data-tab="subscriptions" onclick="switchTab('subscriptions')">订阅</button>
+        <button class="nav-btn" data-tab="nodes" onclick="switchTab('nodes')">节点</button>
+        <button class="nav-btn" data-tab="outbound-groups" onclick="switchTab('outbound-groups')">节点组合</button>
+        <button class="nav-btn" data-tab="domain-groups" onclick="switchTab('domain-groups')">代理域名</button>
+      </nav>
+    </div>
   </div>
 
   <main class="container">
@@ -196,14 +282,23 @@ tr:last-child td{border-bottom:none;}
 
       <div class="card">
         <div class="card-head">
-          <div class="card-title">🔍 域名分流诊断</div>
-          <span class="muted" style="font-size:12px;">检查域名是否命中代理规则及实际走线</span>
+          <div class="card-title">📈 系统资源趋势 <span class="badge">最近 5 分钟</span></div>
+          <div class="chart-head-meta">
+            <span class="legend-item"><span class="legend-swatch" style="background:var(--accent);"></span>CPU <b id="ch-cpu-now">-</b></span>
+            <span class="legend-item"><span class="legend-swatch" style="background:var(--ok);"></span>内存 <b id="ch-mem-now">-</b></span>
+            <span class="muted" id="ch-samples">浏览器本地采样</span>
+            <select id="poll-interval-sel" onchange="onPollIntervalChange(this.value)" title="面板自动刷新间隔（页面切到后台时自动暂停）" style="width:auto;padding:3px 8px;font-size:12px;border-radius:6px;">
+              <option value="1000">1秒刷新</option>
+              <option value="2000">2秒刷新</option>
+              <option value="5000" selected>5秒刷新</option>
+              <option value="10000">10秒刷新</option>
+            </select>
+          </div>
         </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <input type="text" id="chk-domain" placeholder="输入域名或 URL，如 chatgpt.com 或 https://www.baidu.com" style="flex:1;min-width:220px;" onkeydown="if(event.key==='Enter')checkDomain()">
-          <button class="pri" onclick="checkDomain()">诊断</button>
+        <div class="chart-box" id="res-chart-box">
+          <div id="res-chart-tip" class="chart-tip"></div>
+          <div id="res-chart-wrap" class="chart-empty">正在采集第 1 个采样点，5 秒后生成动态曲线...</div>
         </div>
-        <div id="chk-result" style="margin-top:10px;display:none;" class="banner info"></div>
       </div>
 
       <div class="card">
@@ -279,25 +374,51 @@ tr:last-child td{border-bottom:none;}
     <section id="tab-domain-groups" class="view">
       <div class="card">
         <div class="card-head">
+          <div class="card-title">🔍 域名分流诊断 <span class="badge">仅支持域名</span></div>
+          <span class="muted" style="font-size:12px;">支持透明代理 TCP 全协议（HTTP/HTTPS 等）及手动代理 :2334（HTTP/SOCKS5）；暂不支持纯 IP</span>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <input type="text" id="chk-domain" placeholder="输入域名或 URL，如 chatgpt.com 或 https://www.baidu.com" style="flex:1;min-width:220px;" onkeydown="if(event.key==='Enter')checkDomain()">
+          <button class="pri" onclick="checkDomain()">诊断</button>
+        </div>
+        <div id="chk-result" style="margin-top:10px;display:none;" class="banner info"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
           <div class="card-title">🛡 代理域名配置 <span class="badge" id="dg-count-badge">0</span></div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <button class="pri" onclick="saveDomainGroups()">💾 保存域名规则</button>
+            <button class="sec" onclick="addCustomDomainGroup()">+ 新建分组</button>
+            <button id="btn-save-dg" class="pri" onclick="saveDomainGroups()">💾 保存域名规则</button>
           </div>
         </div>
+        <div id="dg-dirty-warn" class="banner warn" style="display:none;">
+          <span>⚠️ 当前有未保存的域名规则修改，点击「保存域名规则」后生效。</span>
+          <button class="sm pri" onclick="saveDomainGroups()">立即保存</button>
+        </div>
         <div id="dup-domain-warn" class="banner warn" style="display:none;"></div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;align-items:center;">
+          <span class="muted" style="font-size:12px;">快速预设：</span>
           <button class="sec sm" onclick="addPreset('google')">+ Google全家桶</button>
           <button class="sec sm" onclick="addPreset('openai')">+ Openai</button>
           <button class="sec sm" onclick="addPreset('meta')">+ Meta</button>
           <button class="sec sm" onclick="addPreset('x')">+ X</button>
-          <button class="sec sm" onclick="addCustomDomainGroup()">+ 自定义组合</button>
         </div>
         <div class="muted" style="font-size:12px;margin-bottom:12px;">
-          按从上到下顺序后缀匹配（仅需填写二级域名如 <code>openai.com</code>）。若绑定节点或组合被删除/清空，将自动回退为直连（硬件高速出口）。
+          按序号从上到下后缀匹配（仅需填写二级域名如 <code>openai.com</code>，不支持 IP/CIDR）。命中后代理其 TCP 流量（HTTP/HTTPS/WebSocket 等，UDP/443 QUIC 自动回落 TCP）；未命中或设为直连的流量 100% 走原厂硬件高速通道。
         </div>
-        <div id="dg-list"></div>
+        <div id="dg-list" class="list-cards"></div>
       </div>
     </section>
+
+    <footer class="app-footer">
+      <span>zxproxy · 路由器轻量透明代理</span>
+      <span>·</span>
+      <a href="https://github.com/geekdex/zxproxy" target="_blank" rel="noopener noreferrer">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+        <span>github.com/geekdex/zxproxy</span>
+      </a>
+    </footer>
   </main>
 </div>
 
@@ -449,7 +570,17 @@ tr:last-child td{border-bottom:none;}
       </div>
 
       <div id="og-static-box" class="field">
-        <label>选择成员节点（静态快照）</label>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <label>选择成员节点（静态快照）</label>
+          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:var(--text);">
+            <input type="checkbox" id="og-auto-prune" style="width:auto;">
+            <span>自动清空已删除节点</span>
+          </label>
+        </div>
+        <div id="og-deleted-bar" class="banner warn" style="display:none;margin-bottom:4px;padding:7px 10px;font-size:12px;">
+          <span>检测到 <b id="og-deleted-cnt">0</b> 个全局已删除节点快照</span>
+          <button type="button" class="sm danger" onclick="clearDeletedOgMembers()">🧹 一键清空已删除节点</button>
+        </div>
         <div id="og-static-members" class="check-list"></div>
       </div>
 
@@ -483,7 +614,7 @@ tr:last-child td{border-bottom:none;}
         </div>
         <div class="field">
           <label>当前匹配预览（<span id="og-dyn-preview-cnt">0</span> 个节点）</label>
-          <div id="og-dyn-preview" class="muted" style="font-size:12px;background:#0d1526;border:1px solid var(--border);border-radius:8px;padding:8px;max-height:110px;overflow-y:auto;"></div>
+          <div id="og-dyn-preview" class="muted preview-box"></div>
         </div>
       </div>
 
@@ -526,6 +657,47 @@ tr:last-child td{border-bottom:none;}
     <div class="modal-foot">
       <button class="sec" onclick="closeModal('modal-node-edit')">取消</button>
       <button class="pri" onclick="saveNodeEdit()">保存修改</button>
+    </div>
+  </div>
+</div>
+
+<!-- 代理域名分组编辑模态框 -->
+<div id="modal-dg" class="modal-mask">
+  <div class="modal">
+    <div class="modal-head">
+      <span id="modal-dg-title">编辑域名分组</span>
+      <button class="sm sec" onclick="closeModal('modal-dg')">✕</button>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="dg-edit-idx">
+      <div class="row2">
+        <div class="field">
+          <label>分组名称</label>
+          <input type="text" id="dg-edit-name" placeholder="例如：AI 服务">
+        </div>
+        <div class="field">
+          <label>出站方式</label>
+          <select id="dg-edit-outbound"></select>
+        </div>
+      </div>
+      <div class="field">
+        <label>节点被删除或组合为空时的回退策略</label>
+        <select id="dg-edit-fallback">
+          <option value="direct">自动回退为直连（硬件高速出口）</option>
+          <option value="default">自动切换为默认节点（若全部节点已删仍自动直连）</option>
+        </select>
+      </div>
+      <div class="field">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <label>域名列表（每行一个二级域名，如 openai.com）</label>
+          <span class="muted" id="dg-edit-cnt" style="font-size:11px;">0 个域名</span>
+        </div>
+        <textarea id="dg-edit-domains" rows="10" placeholder="openai.com&#10;chatgpt.com" oninput="updateDgEditCount()"></textarea>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="sec" onclick="closeModal('modal-dg')">取消</button>
+      <button class="pri" onclick="saveDgModal()">确定</button>
     </div>
   </div>
 </div>
@@ -661,21 +833,74 @@ async function api(url, opts = {}) {
   return data;
 }
 
+const VALID_TABS = ['dashboard', 'subscriptions', 'nodes', 'outbound-groups', 'domain-groups'];
+const VALID_POLL_MS = [1000, 2000, 5000, 10000];
+let CURRENT_TAB = 'dashboard';
+let POLL_MS = 5000;
+let APP_BOOTED = false;
+
+function getPollMs() {
+  try {
+    const v = parseInt(localStorage.getItem('zxproxy_poll_ms') || '5000', 10);
+    return VALID_POLL_MS.includes(v) ? v : 5000;
+  } catch { return 5000; }
+}
+function syncPollSelect() {
+  const sel = document.getElementById('poll-interval-sel');
+  if (sel) sel.value = String(POLL_MS);
+}
+function onPollIntervalChange(val) {
+  const v = parseInt(val, 10);
+  POLL_MS = VALID_POLL_MS.includes(v) ? v : 5000;
+  try { localStorage.setItem('zxproxy_poll_ms', String(POLL_MS)); } catch {}
+  scheduleNextPoll();
+}
+function stopPolling() {
+  if (POLL_TIMER) { clearTimeout(POLL_TIMER); POLL_TIMER = null; }
+}
+function scheduleNextPoll() {
+  stopPolling();
+  if (!APP_BOOTED || document.hidden) return;
+  POLL_TIMER = setTimeout(async () => {
+    if (!DOMAIN_GROUPS_DIRTY && !document.hidden) {
+      await refreshStatus();
+    }
+    scheduleNextPoll();
+  }, POLL_MS);
+}
+document.addEventListener('visibilitychange', () => {
+  if (!APP_BOOTED) return;
+  if (document.hidden) {
+    stopPolling();
+  } else {
+    if (!DOMAIN_GROUPS_DIRTY) refreshStatus();
+    scheduleNextPoll();
+  }
+});
+
+function parseTabFromHash() {
+  const raw = (window.location.hash || '').replace(/^#\/?/, '').split('?')[0].trim();
+  return VALID_TABS.includes(raw) ? raw : 'dashboard';
+}
+
 function showLogin() {
+  APP_BOOTED = false;
+  stopPolling();
   document.getElementById('app').style.display = 'none';
   document.getElementById('login-wrap').classList.add('show');
-  if (POLL_TIMER) clearInterval(POLL_TIMER);
 }
 function showApp() {
+  APP_BOOTED = true;
+  POLL_MS = getPollMs();
+  syncPollSelect();
+  loadMetricsHistory();
   document.getElementById('login-wrap').classList.remove('show');
   document.getElementById('app').style.display = 'block';
   const host = window.location.hostname || '192.168.0.1';
   document.getElementById('mixed-entry').textContent = host + ':2334';
-  refreshStatus();
-  if (POLL_TIMER) clearInterval(POLL_TIMER);
-  POLL_TIMER = setInterval(() => {
-    if (!DOMAIN_GROUPS_DIRTY) refreshStatus();
-  }, 5000);
+  switchTab(parseTabFromHash(), false);
+  renderResourceChart();
+  refreshStatus().finally(scheduleNextPoll);
 }
 
 async function checkAuthAndBoot() {
@@ -702,13 +927,73 @@ async function doLogout() {
   showLogin();
 }
 
-function switchTab(tab) {
-  document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
-  document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === 'tab-' + tab));
+function switchTab(tab, updateHash = true) {
+  const target = VALID_TABS.includes(tab) ? tab : 'dashboard';
+  CURRENT_TAB = target;
+  document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === target));
+  document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === 'tab-' + target));
+  if (updateHash && parseTabFromHash() !== target) {
+    window.location.hash = '#/' + target;
+  }
+  renderTabContent(STATE, target);
+  if (target === 'dashboard') {
+    renderResourceChart();
+  }
+}
+window.addEventListener('hashchange', () => {
+  if (document.getElementById('app').style.display !== 'none') {
+    switchTab(parseTabFromHash(), false);
+  }
+});
+
+function getTheme() {
+  try { return localStorage.getItem('zxproxy_theme') === 'dark' ? 'dark' : 'light'; }
+  catch { return 'light'; }
+}
+function applyTheme(t) {
+  const isDark = t === 'dark';
+  if (isDark) document.documentElement.setAttribute('data-theme', 'dark');
+  else document.documentElement.removeAttribute('data-theme');
+  try { localStorage.setItem('zxproxy_theme', isDark ? 'dark' : 'light'); } catch {}
+  document.querySelectorAll('[data-theme-toggle]').forEach(btn => {
+    btn.textContent = isDark ? '☀️ 亮色' : '🌙 暗色';
+  });
+}
+function toggleTheme() {
+  applyTheme(getTheme() === 'dark' ? 'light' : 'dark');
+}
+function isInteractingInside(el) {
+  if (!el) return false;
+  const active = document.activeElement;
+  if (!active || !el.contains(active)) return false;
+  const tag = active.tagName;
+  return tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA';
 }
 
 function openModal(id) { document.getElementById(id).classList.add('show'); }
 function closeModal(id) { document.getElementById(id).classList.remove('show'); }
+document.addEventListener('click', e => {
+  if (e.target && e.target.classList && e.target.classList.contains('modal-mask')) {
+    e.target.classList.remove('show');
+  }
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') {
+    const open = document.querySelectorAll('.modal-mask.show');
+    if (open.length) open[open.length - 1].classList.remove('show');
+  }
+});
+
+function renderTabContent(s, tab) {
+  if (!s) return;
+  if (tab === 'subscriptions') renderSubscriptions(s);
+  else if (tab === 'nodes') renderNodes(s);
+  else if (tab === 'outbound-groups') renderOutboundGroups(s);
+  else if (tab === 'domain-groups') {
+    const dgBox = document.getElementById('dg-list');
+    if (!DOMAIN_GROUPS_DIRTY && !isInteractingInside(dgBox)) renderDomainGroups(s);
+  }
+}
 
 async function refreshStatus() {
   try {
@@ -716,10 +1001,7 @@ async function refreshStatus() {
     STATE = s;
     renderHeader(s);
     renderDashboard(s);
-    renderSubscriptions(s);
-    renderNodes(s);
-    renderOutboundGroups(s);
-    if (!DOMAIN_GROUPS_DIRTY) renderDomainGroups(s);
+    renderTabContent(s, CURRENT_TAB);
   } catch (e) {
     // handled by api()
   }
@@ -754,6 +1036,220 @@ async function toggleTproxy() {
   } catch (e) { toast(e.message, 'err'); }
 }
 
+const METRICS_WINDOW_MS = 5 * 60 * 1000;
+const METRICS_STORAGE_KEY = 'zxproxy_metrics_v1';
+let METRICS_HISTORY = [];
+
+function pruneMetrics(arr, now = Date.now()) {
+  const cutoff = now - METRICS_WINDOW_MS;
+  const valid = (Array.isArray(arr) ? arr : []).filter(p =>
+    p && typeof p.ts === 'number' && p.ts >= cutoff && p.ts <= now + 5000 &&
+    typeof p.cpu === 'number' && typeof p.mem === 'number'
+  );
+  return valid.length > 360 ? valid.slice(-360) : valid;
+}
+function loadMetricsHistory() {
+  try {
+    const raw = localStorage.getItem(METRICS_STORAGE_KEY);
+    METRICS_HISTORY = raw ? pruneMetrics(JSON.parse(raw)) : [];
+  } catch {
+    METRICS_HISTORY = [];
+  }
+}
+function saveMetricsHistory() {
+  try {
+    if (METRICS_HISTORY.length) {
+      localStorage.setItem(METRICS_STORAGE_KEY, JSON.stringify(METRICS_HISTORY));
+    } else {
+      localStorage.removeItem(METRICS_STORAGE_KEY);
+    }
+  } catch {}
+}
+
+function fmtClock(ts) {
+  const d = new Date(ts);
+  const p = n => String(n).padStart(2, '0');
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+function recordMetrics(s) {
+  const now = Date.now();
+  const cpu = s.sys_cpu_percent != null ? Math.max(0, Math.min(100, Number(s.sys_cpu_percent))) : 0;
+  const mem = s.sys_mem_percent != null ? Math.max(0, Math.min(100, Number(s.sys_mem_percent))) : 0;
+  METRICS_HISTORY.push({
+    ts: now,
+    cpu,
+    mem,
+    rssMb: Number(((s.rss_kb || 0) / 1024).toFixed(1)),
+    conns: s.active_conns || 0
+  });
+  METRICS_HISTORY = pruneMetrics(METRICS_HISTORY, now);
+  saveMetricsHistory();
+  renderResourceChart();
+}
+function renderResourceChart() {
+  const wrap = document.getElementById('res-chart-wrap');
+  if (!wrap) return;
+  const n = METRICS_HISTORY.length;
+  const latest = n ? METRICS_HISTORY[n - 1] : null;
+  document.getElementById('ch-cpu-now').textContent = latest ? latest.cpu.toFixed(1) + '%' : '-';
+  document.getElementById('ch-mem-now').textContent = latest ? latest.mem.toFixed(0) + '%' : '-';
+  if (n > 1) {
+    const spanSec = Math.max(1, Math.round((latest.ts - METRICS_HISTORY[0].ts) / 1000));
+    const spanTxt = spanSec >= 60 ? `${Math.floor(spanSec/60)}分${spanSec%60}秒` : `${spanSec}秒`;
+    document.getElementById('ch-samples').textContent = `${n} 点 · ${spanTxt}`;
+  } else {
+    document.getElementById('ch-samples').textContent = '浏览器本地采样';
+  }
+  if (n < 2) {
+    wrap.className = 'chart-empty';
+    wrap.textContent = '正在采集第 1 个采样点，即将生成动态曲线...';
+    return;
+  }
+  if (CURRENT_TAB !== 'dashboard' || wrap.clientWidth <= 0) {
+    return;
+  }
+  wrap.className = '';
+  wrap.style.height = '100%';
+  const W = wrap.clientWidth;
+  const H = Math.max(160, wrap.clientHeight || 180);
+  const padL = 38, padR = 12, padT = 12, padB = 22;
+  const plotW = W - padL - padR, plotH = H - padT - padB;
+  const tMin = METRICS_HISTORY[0].ts;
+  const tSpan = Math.max(1000, latest.ts - tMin);
+
+  let maxVal = 0;
+  for (const p of METRICS_HISTORY) {
+    if (p.cpu > maxVal) maxVal = p.cpu;
+    if (p.mem > maxVal) maxVal = p.mem;
+  }
+  const yMax = maxVal <= 16 ? 20 : maxVal <= 32 ? 40 : maxVal <= 48 ? 60 : maxVal <= 68 ? 80 : 100;
+  const xAt = ts => padL + ((ts - tMin) / tSpan) * plotW;
+  const yAt = v => padT + (1 - Math.max(0, Math.min(yMax, v)) / yMax) * plotH;
+
+  let grid = '';
+  for (let i = 0; i <= 4; i++) {
+    const val = Math.round((yMax * i) / 4);
+    const y = yAt(val).toFixed(1);
+    grid += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--border)" stroke-width="1" stroke-dasharray="${i === 0 ? '' : '3 3'}"/>`;
+    grid += `<text x="${padL - 6}" y="${Number(y) + 3.5}" text-anchor="end" fill="var(--muted)" font-size="11">${val}%</text>`;
+  }
+  const midTs = tMin + tSpan / 2;
+  grid += `<text x="${padL}" y="${H - 4}" text-anchor="start" fill="var(--muted)" font-size="11">${fmtClock(tMin)}</text>`;
+  grid += `<text x="${(padL + W - padR) / 2}" y="${H - 4}" text-anchor="middle" fill="var(--muted)" font-size="11">${fmtClock(midTs)}</text>`;
+  grid += `<text x="${W - padR}" y="${H - 4}" text-anchor="end" fill="var(--muted)" font-size="11">${fmtClock(latest.ts)}</text>`;
+
+  // Break lines across gaps (e.g. browser closed > max(8s, 3 * POLL_MS)) instead of drawing misleading straight bridges.
+  const gapThreshold = Math.max(8000, POLL_MS * 3);
+  const segments = [];
+  let curSeg = [];
+  for (let i = 0; i < METRICS_HISTORY.length; i++) {
+    const p = METRICS_HISTORY[i];
+    if (curSeg.length > 0 && p.ts - curSeg[curSeg.length - 1].ts > gapThreshold) {
+      segments.push(curSeg);
+      curSeg = [];
+    }
+    curSeg.push(p);
+  }
+  if (curSeg.length > 0) segments.push(curSeg);
+
+  const baseY = yAt(0).toFixed(1);
+  let cpuPathD = '';
+  let memPathD = '';
+  let cpuAreaD = '';
+  let singleDots = '';
+  for (const seg of segments) {
+    if (seg.length === 1) {
+      const sx = xAt(seg[0].ts).toFixed(1);
+      singleDots += `<circle cx="${sx}" cy="${yAt(seg[0].mem).toFixed(1)}" r="2.5" fill="var(--ok)"/>`;
+      singleDots += `<circle cx="${sx}" cy="${yAt(seg[0].cpu).toFixed(1)}" r="2.5" fill="var(--accent)"/>`;
+      continue;
+    }
+    cpuPathD += seg.map((p, i) => `${i === 0 ? 'M' : 'L'}${xAt(p.ts).toFixed(1)},${yAt(p.cpu).toFixed(1)}`).join(' ') + ' ';
+    memPathD += seg.map((p, i) => `${i === 0 ? 'M' : 'L'}${xAt(p.ts).toFixed(1)},${yAt(p.mem).toFixed(1)}`).join(' ') + ' ';
+    const xStart = xAt(seg[0].ts).toFixed(1);
+    const xEnd = xAt(seg[seg.length - 1].ts).toFixed(1);
+    cpuAreaD += `M${xStart},${baseY} ` + seg.map(p => `L${xAt(p.ts).toFixed(1)},${yAt(p.cpu).toFixed(1)}`).join(' ') + ` L${xEnd},${baseY} Z `;
+  }
+  const lx = xAt(latest.ts).toFixed(1);
+  window._CHART_META = {W, H, padL, padR, padT, padB, tMin, tSpan, yMax};
+
+  wrap.innerHTML = `
+    <svg id="res-chart-svg" class="chart-svg" viewBox="0 0 ${W} ${H}" style="touch-action:pan-y;" onmousemove="onChartHover(event)" onmouseleave="hideChartTip()" ontouchstart="onChartHover(event)" ontouchmove="onChartHover(event)" ontouchend="hideChartTip()">
+      <defs>
+        <linearGradient id="cpuGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.28"/>
+          <stop offset="100%" stop-color="var(--accent)" stop-opacity="0.02"/>
+        </linearGradient>
+      </defs>
+      ${grid}
+      ${cpuAreaD ? `<path d="${cpuAreaD}" fill="url(#cpuGrad)"/>` : ''}
+      ${memPathD ? `<path d="${memPathD}" fill="none" stroke="var(--ok)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>` : ''}
+      ${cpuPathD ? `<path d="${cpuPathD}" fill="none" stroke="var(--accent)" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>` : ''}
+      ${singleDots}
+      <line id="res-crosshair" x1="0" y1="${padT}" x2="0" y2="${H - padB}" stroke="var(--muted)" stroke-width="1" stroke-dasharray="3 3" visibility="hidden"/>
+      <circle cx="${lx}" cy="${yAt(latest.mem).toFixed(1)}" r="3.5" fill="var(--ok)"/>
+      <circle cx="${lx}" cy="${yAt(latest.cpu).toFixed(1)}" r="3.5" fill="var(--accent)"/>
+      <circle id="res-hover-mem" cx="0" cy="0" r="4.5" fill="var(--ok)" stroke="var(--card)" stroke-width="1.5" visibility="hidden"/>
+      <circle id="res-hover-cpu" cx="0" cy="0" r="4.5" fill="var(--accent)" stroke="var(--card)" stroke-width="1.5" visibility="hidden"/>
+    </svg>`;
+  if (CHART_HOVER.active) {
+    applyChartHover();
+  }
+}
+let CHART_HOVER = {active: false, clientX: 0};
+window.addEventListener('resize', () => {
+  if (CURRENT_TAB === 'dashboard' && METRICS_HISTORY.length >= 2) renderResourceChart();
+});
+function onChartHover(e) {
+  const clientX = (e.touches && e.touches.length) ? e.touches[0].clientX : e.clientX;
+  if (clientX == null) return;
+  CHART_HOVER.active = true;
+  CHART_HOVER.clientX = clientX;
+  applyChartHover();
+}
+function applyChartHover() {
+  const m = window._CHART_META;
+  const svg = document.getElementById('res-chart-svg');
+  if (!CHART_HOVER.active || !m || !svg || METRICS_HISTORY.length < 2) return;
+  const rect = svg.getBoundingClientRect();
+  if (rect.width <= 0) return;
+  const svgX = ((CHART_HOVER.clientX - rect.left) / rect.width) * m.W;
+  const plotW = m.W - m.padL - m.padR;
+  const ratio = Math.max(0, Math.min(1, (svgX - m.padL) / Math.max(1, plotW)));
+  const targetTs = m.tMin + ratio * m.tSpan;
+  let bestIdx = 0;
+  let bestDist = Infinity;
+  for (let i = 0; i < METRICS_HISTORY.length; i++) {
+    const d = Math.abs(METRICS_HISTORY[i].ts - targetTs);
+    if (d < bestDist) { bestDist = d; bestIdx = i; }
+  }
+  const p = METRICS_HISTORY[bestIdx];
+  const plotH = m.H - m.padT - m.padB;
+  const px = (m.padL + ((p.ts - m.tMin) / m.tSpan) * plotW).toFixed(1);
+  const pyCpu = (m.padT + (1 - Math.max(0, Math.min(m.yMax, p.cpu)) / m.yMax) * plotH).toFixed(1);
+  const pyMem = (m.padT + (1 - Math.max(0, Math.min(m.yMax, p.mem)) / m.yMax) * plotH).toFixed(1);
+
+  const line = document.getElementById('res-crosshair');
+  const dCpu = document.getElementById('res-hover-cpu');
+  const dMem = document.getElementById('res-hover-mem');
+  if (line) { line.setAttribute('x1', px); line.setAttribute('x2', px); line.setAttribute('visibility', 'visible'); }
+  if (dCpu) { dCpu.setAttribute('cx', px); dCpu.setAttribute('cy', pyCpu); dCpu.setAttribute('visibility', 'visible'); }
+  if (dMem) { dMem.setAttribute('cx', px); dMem.setAttribute('cy', pyMem); dMem.setAttribute('visibility', 'visible'); }
+
+  const tip = document.getElementById('res-chart-tip');
+  tip.style.display = 'block';
+  tip.textContent = `${fmtClock(p.ts)} · CPU ${p.cpu.toFixed(1)}% · 内存 ${p.mem.toFixed(0)}% · 进程 ${p.rssMb.toFixed(1)} MB · 活跃 ${p.conns}`;
+}
+function hideChartTip() {
+  CHART_HOVER.active = false;
+  const tip = document.getElementById('res-chart-tip');
+  if (tip) tip.style.display = 'none';
+  ['res-crosshair', 'res-hover-cpu', 'res-hover-mem'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.setAttribute('visibility', 'hidden');
+  });
+}
+
 function renderDashboard(s) {
   document.getElementById('st-active-node').textContent = s.active_node_tag || '无可用节点';
   document.getElementById('st-uptime').textContent = '运行时长: ' + fmtDur(s.uptime_secs);
@@ -765,6 +1261,7 @@ function renderDashboard(s) {
   document.getElementById('st-cpu').textContent = s.sys_cpu_percent != null ? `CPU ${s.sys_cpu_percent.toFixed(1)}%` : 'CPU -';
   document.getElementById('st-mem').textContent = `${s.sys_mem_percent.toFixed(0)}%`;
   document.getElementById('st-rss').textContent = `${(s.rss_kb/1024).toFixed(1)} MB`;
+  recordMetrics(s);
 
   const tb = document.getElementById('recent-conns-body');
   if (!s.recent_conns || !s.recent_conns.length) {
@@ -773,10 +1270,10 @@ function renderDashboard(s) {
   }
   tb.innerHTML = s.recent_conns.slice(0, 20).map(c => `
     <tr>
-      <td class="muted">${esc(fmtUnix(c.ts_unix).slice(11))}</td>
+      <td class="muted td-num">${esc(fmtUnix(c.ts_unix).slice(11))}</td>
       <td><span class="badge">${esc(c.mode)}</span></td>
-      <td class="muted">${esc(c.peer)}</td>
-      <td style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(c.target)}</td>
+      <td class="muted td-num">${esc(c.peer)}</td>
+      <td class="td-ellipsis" title="${esc(c.target)}">${esc(c.target)}</td>
       <td>${esc(c.group)}</td>
       <td>${esc(c.node)}</td>
       <td><span class="badge ${c.status==='ok'?'ok':'err'}">${esc(c.status)}</span></td>
@@ -785,14 +1282,36 @@ function renderDashboard(s) {
 }
 
 async function checkDomain() {
-  const dom = document.getElementById('chk-domain').value.trim();
-  if (!dom) return;
+  const raw = document.getElementById('chk-domain').value.trim();
+  if (!raw) return toast('请输入要诊断的域名或 URL', 'err');
   const box = document.getElementById('chk-result');
-  try {
-    const r = await api('/api/check-domain', {method:'POST', body: JSON.stringify({domain: dom})});
+  const cleaned = raw.replace(/^https?:\/\//i, '').split('/')[0].split('?')[0].split(':')[0].trim();
+  const isIp = /^(\d{1,3}\.){3}\d{1,3}$/.test(cleaned) || (/^[0-9a-fA-F:]+$/.test(cleaned) && cleaned.includes(':'));
+  if (isIp) {
+    box.className = 'banner warn';
     box.style.display = 'block';
-    box.innerHTML = `<div><b>${esc(r.domain)}</b> · ${esc(r.dns_behavior)}</div><div style="margin-top:4px;">${esc(r.summary)}</div>`;
+    box.innerHTML = `<div><b>${esc(cleaned)}</b> · 检测到纯 IP 地址</div><div style="margin-top:4px;">当前版本仅做<b>域名分流</b>（暂不支持 IP/CIDR 规则），纯 IP 请求将直接走原厂硬件直连通道。</div>`;
+    return;
+  }
+  try {
+    const r = await api('/api/check-domain', {method:'POST', body: JSON.stringify({domain: raw})});
+    const notices = [];
+    if (!STATE.tproxy_enabled) {
+      notices.push('⚠️ 当前全局透明代理<b>未开启</b>：以下为规则预演，当前仅手动代理 (:2334) 生效；开启顶部「透明代理」后局域网设备才会自动按此分流。');
+    }
+    if (DOMAIN_GROUPS_DIRTY) {
+      notices.push('💡 检测到未保存的域名规则修改，当前诊断基于已保存规则，请先点击下方「💾 保存域名规则」。');
+    }
+    box.className = STATE.tproxy_enabled ? 'banner info' : 'banner warn';
+    box.style.display = 'block';
+    box.innerHTML = `
+      ${notices.length ? `<div style="margin-bottom:6px;line-height:1.5;">${notices.join('<br>')}</div>` : ''}
+      <div><b>${esc(r.domain)}</b> · ${esc(r.dns_behavior)}</div>
+      <div style="margin-top:4px;">${esc(r.summary)}</div>
+      <div class="muted" style="margin-top:4px;font-size:12px;">实际走线：${esc(r.traffic_path)}</div>
+    `;
   } catch (e) {
+    box.className = 'banner err';
     box.style.display = 'block';
     box.innerHTML = esc(e.message);
   }
@@ -829,16 +1348,16 @@ function renderSubscriptions(s) {
     return `
     <div class="item-card">
       <div class="item-top">
-        <div>
-          <div class="item-name">${esc(sub.name)}</div>
-          <div class="item-meta">${esc(sub.url)}</div>
+        <div class="item-head-main">
+          <div class="item-name" title="${esc(sub.name)}">${esc(sub.name)}</div>
         </div>
-        ${stBadge}
+        <div class="item-badges">${stBadge}</div>
       </div>
+      <div class="item-url" title="${esc(sub.url)}">${esc(sub.url)}</div>
       <div class="item-meta">
         重名策略: <b>${dupLabel(sub.dup_strategy)}</b> · 自动更新: <b>${subSchedLabel(sub)}</b><br>
         上次更新: ${fmtUnix(sub.last_updated_unix)}
-        ${sub.last_error ? `<div style="color:#f87171;margin-top:4px;">${esc(sub.last_error)}</div>` : ''}
+        ${sub.last_error ? `<div class="err-text" style="margin-top:4px;word-break:break-word;">${esc(sub.last_error)}</div>` : ''}
       </div>
       <div class="item-actions">
         <button class="sm pri" onclick="updateSubNow('${esc(sub.id)}', this)">🔄 立即更新</button>
@@ -933,19 +1452,32 @@ function renderNodes(s) {
   box.innerHTML = nodes.map(n => {
     const lat = n.latency_ms == null ? '' : (n.latency_ms < 0 ? '<span class="badge err">超时</span>' : `<span class="badge ok">${n.latency_ms} ms</span>`);
     const subTag = n.source_sub ? `<span class="badge">${esc(subNameById(n.source_sub))}</span>` : '';
+    const hostPort = `${n.server}:${n.port}`;
     return `
     <div class="item-card ${n.active ? 'active-item' : ''}">
       <div class="item-top">
-        <div>
-          <div class="item-name">${esc(n.tag)}</div>
-          <div class="item-meta">${esc(n.transport)} · ${esc(n.server)}:${n.port}</div>
+        <div class="item-head-main">
+          <div class="item-name" title="${esc(n.tag)}">${esc(n.tag)}</div>
         </div>
-        <div style="display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end;">
+        <div class="item-badges">
           ${n.active ? '<span class="badge pri">默认</span>' : ''}
           ${lat}
         </div>
       </div>
-      <div style="display:flex;gap:6px;flex-wrap:wrap;">${subTag}${n.supported ? '' : '<span class="badge err">配置不完整</span>'}</div>
+      <div class="node-info">
+        <div class="node-line">
+          <span class="node-key">类型</span>
+          <div class="node-tags">
+            <span class="badge mono">${esc(n.transport)}</span>
+            ${subTag}
+            ${n.supported ? '' : '<span class="badge err">配置不完整</span>'}
+          </div>
+        </div>
+        <div class="node-line">
+          <span class="node-key">地址</span>
+          <span class="node-host" title="${esc(hostPort)}">${esc(hostPort)}</span>
+        </div>
+      </div>
       <div class="item-actions">
         ${n.active ? '' : `<button class="sm pri" onclick="selectNode('${esc(n.tag)}')" ${n.supported?'':'disabled'}>设为默认</button>`}
         <button class="sm sec" onclick="openNodeEdit('${esc(n.tag)}')">编辑</button>
@@ -1059,22 +1591,28 @@ function renderOutboundGroups(s) {
     box.innerHTML = '<div class="muted">暂无节点组合，点击右上角「+ 新建节点组合」创建静态或动态组合。</div>';
     return;
   }
+  const globalTags = new Set((STATE.nodes || []).map(n => n.tag));
   box.innerHTML = list.map(g => {
     const modeBadge = g.group_mode === 'dynamic'
       ? '<span class="badge pri">动态组合</span>'
       : '<span class="badge">静态组合</span>';
+    const deletedCnt = g.group_mode === 'static'
+      ? (g.members || []).filter(m => !globalTags.has(m)).length
+      : 0;
+    const extraBadges = (g.group_mode === 'static' && g.auto_prune_deleted ? '<span class="badge">自动清理</span>' : '')
+      + (deletedCnt > 0 ? `<span class="badge warn">含 ${deletedCnt} 个已删快照</span>` : '');
     const desc = g.group_mode === 'dynamic'
       ? `匹配: ${g.dyn_sub_id ? '订阅['+esc(subNameById(g.dyn_sub_id))+'] ' : ''}${g.dyn_name_keyword ? '名称['+esc(g.dyn_name_keyword)+'] ' : ''}${g.dyn_host_keyword ? 'Host['+esc(g.dyn_host_keyword)+']' : ''}`
       : `包含 ${g.members.length} 个独立快照节点`;
     return `
     <div class="item-card">
       <div class="item-top">
-        <div>
-          <div class="item-name">${esc(g.name)}</div>
-          <div class="item-meta">${desc}</div>
+        <div class="item-head-main">
+          <div class="item-name" title="${esc(g.name)}">${esc(g.name)}</div>
         </div>
-        ${modeBadge}
+        <div class="item-badges">${extraBadges}${modeBadge}</div>
       </div>
+      <div class="item-meta" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${desc}">${desc}</div>
       <div class="item-meta">
         当前优选: <b>${esc(g.selected || '未选定')}</b> · 成员数: ${g.members.length}
       </div>
@@ -1143,28 +1681,44 @@ function openOgModal(name) {
 
   const selectedSet = new Set(og ? (og.members || []) : []);
   const globalTags = new Set((STATE.nodes || []).map(n => n.tag));
+  document.getElementById('og-auto-prune').checked = og ? !!og.auto_prune_deleted : false;
   let itemsHtml = (STATE.nodes || []).filter(n => n.supported).map(n => `
     <label class="check-item">
       <input type="checkbox" class="og-member-cb" value="${esc(n.tag)}" ${selectedSet.has(n.tag)?'checked':''}>
       <span>${esc(n.tag)}</span> <span class="muted" style="font-size:11px;">(${esc(n.server)})</span>
     </label>`).join('');
+  let deletedCnt = 0;
   if (og && og.group_mode === 'static') {
     for (const m of (og.members || [])) {
       if (!globalTags.has(m)) {
+        deletedCnt++;
         itemsHtml += `
-        <label class="check-item">
+        <label class="check-item og-deleted-item">
           <input type="checkbox" class="og-member-cb" value="${esc(m)}" checked>
           <span>${esc(m)}</span> <span class="badge warn">已从全局删除·保留快照</span>
         </label>`;
       }
     }
   }
+  document.getElementById('og-deleted-cnt').textContent = String(deletedCnt);
+  document.getElementById('og-deleted-bar').style.display = deletedCnt > 0 ? 'flex' : 'none';
   document.getElementById('og-static-members').innerHTML = itemsHtml || '<div class="muted">暂无可用节点</div>';
 
   onOgModeChange();
   onOgDynTriggerChange();
   onOgSchedChange();
   openModal('modal-og');
+}
+function clearDeletedOgMembers() {
+  const items = document.querySelectorAll('#og-static-members .og-deleted-item');
+  const cnt = items.length;
+  items.forEach(el => el.remove());
+  document.getElementById('og-deleted-bar').style.display = 'none';
+  document.getElementById('og-deleted-cnt').textContent = '0';
+  if (!document.querySelector('#og-static-members .check-item')) {
+    document.getElementById('og-static-members').innerHTML = '<div class="muted">暂无可用节点</div>';
+  }
+  if (cnt > 0) toast(`已清空 ${cnt} 个已删除节点，点击「保存组合」后生效`);
 }
 async function saveOg() {
   const orig = document.getElementById('og-orig-name').value;
@@ -1180,6 +1734,7 @@ async function saveOg() {
     members,
     group_mode,
     static_nodes: (group_mode === 'static' && existing) ? (existing.static_nodes || []) : [],
+    auto_prune_deleted: group_mode === 'static' ? document.getElementById('og-auto-prune').checked : false,
     dyn_sub_id: document.getElementById('og-dyn-sub').value,
     dyn_name_keyword: document.getElementById('og-dyn-name-kw').value.trim(),
     dyn_host_keyword: document.getElementById('og-dyn-host-kw').value.trim(),
@@ -1237,43 +1792,113 @@ function buildOutboundOptions(selectedVal) {
   }
   return html;
 }
+function describeOutbound(val) {
+  if (!val || val === '__direct__') return {label: '直连 DIRECT（硬件高速）', cls: 'ok'};
+  if (val === '__default__') return {label: '跟随默认节点', cls: 'pri'};
+  if (val.startsWith('group:')) {
+    const gName = val.slice(6);
+    const exists = (STATE.outbound_groups || []).some(g => g.name === gName);
+    return exists ? {label: '组合: ' + gName, cls: 'pri'} : {label: '组合已失效 · 回退直连', cls: 'warn'};
+  }
+  const exists = (STATE.nodes || []).some(n => n.tag === val && n.supported);
+  return exists ? {label: '节点: ' + val, cls: 'pri'} : {label: '节点已失效 · 回退直连', cls: 'warn'};
+}
+function updateDgDirtyUI() {
+  const warn = document.getElementById('dg-dirty-warn');
+  const btn = document.getElementById('btn-save-dg');
+  if (warn) warn.style.display = DOMAIN_GROUPS_DIRTY ? 'flex' : 'none';
+  if (btn) btn.textContent = DOMAIN_GROUPS_DIRTY ? '💾 保存域名规则 *' : '💾 保存域名规则';
+}
 function renderDomainGroups(s) {
   const groups = s.groups || [];
   document.getElementById('dg-count-badge').textContent = groups.length;
+  updateDgDirtyUI();
   const dupWarn = document.getElementById('dup-domain-warn');
   if (s.duplicate_domains && s.duplicate_domains.length) {
     dupWarn.style.display = 'flex';
-    dupWarn.textContent = `⚠️ 检测到 ${s.duplicate_domains.length} 个重复域名（如 ${s.duplicate_domains[0].domain}），将按从上到下的第一条规则生效。`;
+    dupWarn.textContent = `⚠️ 检测到 ${s.duplicate_domains.length} 个重复域名（如 ${s.duplicate_domains[0].domain}），将按序号从上到下的第一条规则生效。`;
   } else {
     dupWarn.style.display = 'none';
   }
   const box = document.getElementById('dg-list');
   if (!groups.length) {
-    box.innerHTML = '<div class="muted">当前暂无代理域名分组，所有流量均走硬件直连；点击上方按钮可添加推荐分组或自定义组合。</div>';
+    box.innerHTML = '<div class="muted">当前暂无代理域名分组，所有流量均走硬件直连；可点击上方「+ 新建分组」或快速预设。</div>';
     return;
   }
-  box.innerHTML = groups.map((g, idx) => `
-    <div class="domain-card">
-      <div class="domain-row">
-        <input type="text" value="${esc(g.name)}" onchange="updateDgField(${idx},'name',this.value)" placeholder="分组名称">
-        <select onchange="updateDgField(${idx},'outbound',this.value)">${buildOutboundOptions(g.outbound)}</select>
-        <div style="display:flex;gap:6px;">
-          <button class="sm sec" onclick="moveDg(${idx},-1)" ${idx===0?'disabled':''}>↑</button>
-          <button class="sm sec" onclick="moveDg(${idx},1)" ${idx===groups.length-1?'disabled':''}>↓</button>
-          <button class="sm danger" onclick="removeDg(${idx})">删除</button>
+  box.innerHTML = groups.map((g, idx) => {
+    const doms = g.domains || [];
+    const ob = describeOutbound(g.outbound);
+    const previewLimit = 6;
+    const chips = doms.slice(0, previewLimit).map(d => `<span class="dg-chip" title="${esc(d)}">${esc(d)}</span>`).join('');
+    const moreChip = doms.length > previewLimit ? `<span class="dg-chip more">+${doms.length - previewLimit} 个</span>` : '';
+    return `
+    <div class="item-card">
+      <div class="item-top">
+        <div class="item-head-main" style="display:flex;align-items:center;gap:6px;">
+          <span class="badge">#${idx + 1}</span>
+          <div class="item-name" title="${esc(g.name)}">${esc(g.name)}</div>
+        </div>
+        <div class="item-badges">
+          <span class="badge">${doms.length} 域名</span>
         </div>
       </div>
-      <textarea rows="3" onchange="updateDgDomains(${idx},this.value)" placeholder="每行一个二级域名，如 openai.com">${esc((g.domains||[]).join('\n'))}</textarea>
-    </div>
-  `).join('');
+      <div class="node-info">
+        <div class="node-line">
+          <span class="node-key">出站</span>
+          <span class="badge ${ob.cls}" style="max-width:100%;overflow:hidden;text-overflow:ellipsis;">${esc(ob.label)}</span>
+        </div>
+        <div class="node-line">
+          <span class="node-key">回退</span>
+          <span class="badge">${g.fallback === 'default' ? '默认节点' : '直连'}</span>
+        </div>
+        <div class="dg-chips">
+          ${doms.length ? chips + moreChip : '<span class="muted" style="font-size:12px;">暂无域名，点击「编辑」添加</span>'}
+        </div>
+      </div>
+      <div class="item-actions">
+        <button class="sm sec" onclick="moveDg(${idx},-1)" ${idx===0?'disabled':''} title="提高优先级">↑ 上移</button>
+        <button class="sm sec" onclick="moveDg(${idx},1)" ${idx===groups.length-1?'disabled':''} title="降低优先级">↓ 下移</button>
+        <button class="sm pri" onclick="openDgModal(${idx})">编辑</button>
+        <button class="sm danger" onclick="removeDg(${idx})">删除</button>
+      </div>
+    </div>`;
+  }).join('');
 }
-function updateDgField(idx, k, v) {
-  STATE.groups[idx][k] = v;
-  DOMAIN_GROUPS_DIRTY = true;
+function updateDgEditCount() {
+  const lines = document.getElementById('dg-edit-domains').value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  document.getElementById('dg-edit-cnt').textContent = `${lines.length} 个域名`;
 }
-function updateDgDomains(idx, text) {
-  STATE.groups[idx].domains = text.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+function openDgModal(idx) {
+  const isNew = idx == null || idx < 0;
+  const g = isNew ? {name: '', outbound: '__default__', domains: [], fallback: 'direct'} : STATE.groups[idx];
+  document.getElementById('modal-dg-title').textContent = isNew ? '新建域名分组' : '编辑域名分组';
+  document.getElementById('dg-edit-idx').value = isNew ? '-1' : String(idx);
+  document.getElementById('dg-edit-name').value = g.name || '';
+  const sel = document.getElementById('dg-edit-outbound');
+  sel.innerHTML = buildOutboundOptions(g.outbound || '__default__');
+  sel.value = g.outbound || '__default__';
+  document.getElementById('dg-edit-fallback').value = g.fallback === 'default' ? 'default' : 'direct';
+  document.getElementById('dg-edit-domains').value = (g.domains || []).join('\n');
+  updateDgEditCount();
+  openModal('modal-dg');
+}
+function saveDgModal() {
+  const idx = parseInt(document.getElementById('dg-edit-idx').value, 10);
+  const name = document.getElementById('dg-edit-name').value.trim();
+  if (!name) return toast('请输入分组名称', 'err');
+  const outbound = document.getElementById('dg-edit-outbound').value;
+  const fallback = document.getElementById('dg-edit-fallback').value === 'default' ? 'default' : 'direct';
+  const domains = document.getElementById('dg-edit-domains').value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  STATE.groups = STATE.groups || [];
+  if (idx < 0 || idx >= STATE.groups.length) {
+    STATE.groups.push({name, outbound, domains, fallback});
+  } else {
+    STATE.groups[idx] = {name, outbound, domains, fallback};
+  }
   DOMAIN_GROUPS_DIRTY = true;
+  closeModal('modal-dg');
+  renderDomainGroups(STATE);
+  toast('已暂存修改，请点击「保存域名规则」使其生效');
 }
 function moveDg(idx, delta) {
   const j = idx + delta;
@@ -1285,6 +1910,8 @@ function moveDg(idx, delta) {
   renderDomainGroups(STATE);
 }
 function removeDg(idx) {
+  const name = STATE.groups[idx]?.name || '';
+  if (!confirm(`确定删除域名分组「${name}」？`)) return;
   STATE.groups.splice(idx, 1);
   DOMAIN_GROUPS_DIRTY = true;
   renderDomainGroups(STATE);
@@ -1293,16 +1920,13 @@ function addPreset(key) {
   const p = DOMAIN_PRESETS[key];
   if (!p) return;
   STATE.groups = STATE.groups || [];
-  STATE.groups.push({name: p.name, outbound: p.outbound, domains: [...p.domains]});
+  STATE.groups.push({name: p.name, outbound: p.outbound, domains: [...p.domains], fallback: 'direct'});
   DOMAIN_GROUPS_DIRTY = true;
   renderDomainGroups(STATE);
   toast(`已添加「${p.name}」，请记得点击「保存域名规则」`);
 }
 function addCustomDomainGroup() {
-  STATE.groups = STATE.groups || [];
-  STATE.groups.push({name: '自定义组合_' + fmtTs(), outbound: '__default__', domains: []});
-  DOMAIN_GROUPS_DIRTY = true;
-  renderDomainGroups(STATE);
+  openDgModal(-1);
 }
 async function saveDomainGroups() {
   try {
@@ -1334,6 +1958,7 @@ async function submitPwChange() {
   } catch (e) { toast(e.message, 'err'); }
 }
 
+applyTheme(getTheme());
 checkAuthAndBoot();
 </script>
 </body>

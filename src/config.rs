@@ -321,6 +321,9 @@ pub struct OutboundGroup {
     /// Embedded node snapshots for static groups so deleting global nodes does not break the group.
     #[serde(default)]
     pub static_nodes: Vec<ProxyNode>,
+    /// For static groups: whether deleting a global node automatically removes it from this group.
+    #[serde(default)]
+    pub auto_prune_deleted: bool,
     /// Dynamic match: optional subscription ID filter
     #[serde(default)]
     pub dyn_sub_id: String,
@@ -408,6 +411,9 @@ pub fn normalize_outbound_group(mut g: OutboundGroup) -> OutboundGroup {
     } else {
         "static".to_string()
     };
+    if g.group_mode != "static" {
+        g.auto_prune_deleted = false;
+    }
     g.dyn_sub_id = g.dyn_sub_id.trim().to_string();
     g.dyn_name_keyword = g.dyn_name_keyword.trim().to_string();
     g.dyn_host_keyword = g.dyn_host_keyword.trim().to_string();
@@ -527,12 +533,20 @@ pub fn save_state_atomic<P: AsRef<Path>>(path: P, state: &SavedState) -> Result<
     Ok(())
 }
 
+fn default_dg_fallback() -> String {
+    "direct".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DomainGroup {
     pub name: String,
     /// "__default__", "__direct__", "group:<outbound_group_name>", or a specific node tag
     pub outbound: String,
     pub domains: Vec<String>,
+    /// Fallback when bound node is deleted or bound outbound group is empty/missing:
+    /// "direct" (default) | "default"
+    #[serde(default = "default_dg_fallback")]
+    pub fallback: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1249,6 +1263,7 @@ https://user:pass@proxy.example.com:443#TestHttps";
             members: vec!["A".into(), "B".into(), "A".into()],
             group_mode: "static".into(),
             static_nodes: vec![],
+            auto_prune_deleted: false,
             dyn_sub_id: String::new(),
             dyn_name_keyword: String::new(),
             dyn_host_keyword: String::new(),

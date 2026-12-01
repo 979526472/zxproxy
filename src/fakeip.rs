@@ -123,6 +123,11 @@ fn normalize_group(mut g: DomainGroup) -> DomainGroup {
     if g.outbound.is_empty() {
         g.outbound = "__default__".to_string();
     }
+    g.fallback = if g.fallback == "default" {
+        "default".to_string()
+    } else {
+        "direct".to_string()
+    };
     let mut d: Vec<String> = g
         .domains
         .into_iter()
@@ -223,16 +228,19 @@ mod tests {
                 name: "国内直连".into(),
                 outbound: "__direct__".into(),
                 domains: vec!["cn".into(), "zte.home".into()],
+                fallback: "direct".into(),
             },
             DomainGroup {
                 name: "AI".into(),
                 outbound: "JP-01".into(),
                 domains: vec!["openai.com".into(), "claude.ai".into()],
+                fallback: "direct".into(),
             },
             DomainGroup {
                 name: "Google".into(),
                 outbound: "__default__".into(),
                 domains: vec!["google.com".into()],
+                fallback: "direct".into(),
             },
         ]);
         assert_eq!(
