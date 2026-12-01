@@ -4,6 +4,72 @@
 
 > 理论上兼容其他可进入 Linux 后台的中兴系列路由器，目前仅验证过 **问天 BE7200 Pro+（ZXSLC SR7410）**。
 
+## 流量接管原理（最小入侵设计）
+
+> **使用建议**：日常使用建议在面板开启**全局透明代理**，未命中规则的直连流量可直接走路由器 **NPU / FFE 硬件加速**；若手动指向 `:2334` 端口，所有流量（含直连）均需由路由器 CPU 中转。
+
+- **透明代理（推荐）**：仅劫持 DNS（`:15353`）和 Fake-IP（`:12345`）。规则按分组**从上到下以域名后缀匹配**（如把 `dl.google.com` 放直连分组、`google.com` 放代理分组即可实现下载直连）：命中代理返回 Fake-IP（`198.19.240.0/20`），仅这部分 TCP 流量进入 `:12345` 还原域名后出站（UDP/443 QUIC 拦截回落 TCP）；未命中返回真实 IP，后续连接**不进规则，直走原厂硬件加速**（DNS 本就跑在 CPU 上，额外的后缀判断开销可忽略）。
+- **手动代理（`:2334`）**：常驻开启的 SOCKS5 / HTTP 入口，不走防火墙劫持，按同样域名规则分流，但命中与直连流量均经 CPU 用户态转发。
+
+```mermaid
+flowchart TD
+    LAN["局域网设备 (br0)"]
+
+    subgraph M["手动代理链路（常驻开启，不依赖透明代理开关）"]
+        MIXED["Mixed 端口 (:2334)\nSOCKS5 / HTTP CONNECT"]
+        MIXED_RULE{"域名后缀规则判断\n(从上到下匹配)"}
+        MIXED_DIRECT["zxproxy 用户态直连\n(CPU 中转，不走 FFE 硬件)"]
+
+        MIXED --> MIXED_RULE
+        MIXED_RULE -->|"未命中 / 直连分组"| MIXED_DIRECT
+    end
+
+    subgraph D["DNS 解析链路（UDP 53）"]
+        DNS_SW{"透明代理开关"}
+        STOCK_DNS["原厂 dnsmasq\n返回真实 IP"]
+        IPT_DNS["iptables ZXPROXY 链\nREDIRECT 至 :15353"]
+        ZX_DNS["zxproxy DNS (:15353)"]
+        DNS_HIT["返回 Fake-IP (198.19.240.x)\nAAAA 返回空记录"]
+        DNS_MISS["透传上游 DNS\n返回真实 IP"]
+
+        DNS_SW -->|"未开启 (默认)"| STOCK_DNS
+        DNS_SW -->|"已开启"| IPT_DNS --> ZX_DNS
+        ZX_DNS -->|"命中代理域名"| DNS_HIT
+        ZX_DNS -->|"未命中 / 直连域名"| DNS_MISS
+    end
+
+    subgraph T["实际网络请求链路（仅劫持 Fake-IP，其余不拦截）"]
+        CONN{"目标 IP 是否为 Fake-IP\n(198.19.240.0/20)"}
+        FFE["原厂内核转发 / FFE 硬件加速\n(0% CPU 损耗直连)"]
+        IPT_TCP["iptables ZXPROXY 链\nREDIRECT 至 :12345"]
+        TPROXY["zxproxy 透明代理 (:12345)\nSO_ORIGINAL_DST 还原域名"]
+        QUIC["FORWARD 链 REJECT\n迫使浏览器回落 TCP/443"]
+
+        CONN -->|"否：真实 IP\n(或透明代理未开启，不拦截)"| FFE
+        CONN -->|"是：Fake-IP TCP 流量"| IPT_TCP --> TPROXY
+        CONN -->|"是：Fake-IP UDP/443 (QUIC)"| QUIC
+    end
+
+    OUT["代理出站\n(VLESS / Hysteria2 / SOCKS5 / HTTP)"]
+
+    LAN -->|"手动配置代理"| MIXED
+    MIXED_RULE -->|"命中代理域名"| OUT
+    LAN -->|"发起 DNS 查询"| DNS_SW
+    LAN -->|"发起实际连接"| CONN
+    TPROXY --> OUT
+```
+
+### 最小入侵原则
+
+- **不刷机、不改根分区**：文件全部落在 `/Plugin/zxproxy/`，支持一行命令彻底卸载还原。
+- **不接管全局路由**：不改路由表、不开全局 TUN，仅在 `nat PREROUTING` 插入独立链，只接管命中域名的 TCP 流量。
+- **默认关闭 + 断网自愈**：开机默认关闭透明代理；进程异常退出时 `<0.1s` 自动清理防火墙规则恢复直连。
+
+### 适合人群
+
+- 使用中兴原厂固件（如 BE7200 Pro+），希望保留原厂无线与 FFE/NPU 硬件加速满速转发、不想刷机的用户。
+- 仅需按域名分流（日常国内直连、特定域名走代理），且追求低内存（~2 MB RSS）与零磁盘日志的轻量家庭场景。
+
 ## 核心特点
 
 - **不伤原厂硬件加速（NPU / FFE 零损耗）**：不刷机、不改只读根分区；未命中代理规则的流量与直连域名 **100% 走路由器原厂 FFE / NPU 硬件高速转发（0% CPU）**，日常国内上网与满速下载不受任何影响。
