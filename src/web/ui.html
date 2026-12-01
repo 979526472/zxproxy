@@ -570,11 +570,11 @@ tr:last-child td{border-bottom:none;}
     </div>
     <div class="modal-body">
       <div class="field">
-        <div style="display:flex;justify-content:space-between;align-items:center;">
-          <label>Sing-box JSON 内容（支持单个对象、数组或 { "outbounds": [...] }）</label>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <label>节点配置内容（支持 Sing-box JSON、Clash YAML / JSON、分享链接或 Base64）</label>
           <button type="button" class="sm sec" onclick="fillJsonExample()">填入示例</button>
         </div>
-        <textarea id="json-import-raw" rows="10" placeholder="粘贴 sing-box JSON..."></textarea>
+        <textarea id="json-import-raw" rows="10" placeholder="粘贴 Sing-box JSON（单个/数组/outbounds）、Clash YAML/JSON（proxies）、vless:// / hy2:// / http:// / socks5:// 链接或 Base64 内容..."></textarea>
       </div>
       <div class="field">
         <label>同名节点处理策略</label>
@@ -1944,7 +1944,7 @@ async function saveNodeEdit() {
 // JSON 导入
 function openJsonImportModal() {
   document.getElementById('json-import-raw').value = '';
-  document.getElementById('json-import-preview').textContent = '提示：可点击右上角「填入示例」查看无真值的 Sing-box JSON 格式。';
+  document.getElementById('json-import-preview').textContent = '提示：支持 Sing-box JSON、Clash YAML/JSON、分享链接或 Base64；可点击右上角「填入示例」查看无真值示例。';
   openModal('modal-json-import');
 }
 function fillJsonExample() {
@@ -1952,7 +1952,7 @@ function fillJsonExample() {
 }
 async function runJsonImport(overrideMode) {
   const raw = document.getElementById('json-import-raw').value.trim();
-  if (!raw) return toast('请先粘贴 JSON 内容', 'err');
+  if (!raw) return toast('请先粘贴节点配置或分享链接', 'err');
   const mode = overrideMode || document.getElementById('json-import-mode').value;
   try {
     const r = await api('/api/nodes/import', {method:'POST', body: JSON.stringify({raw, mode})});
