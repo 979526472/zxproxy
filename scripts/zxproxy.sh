@@ -91,6 +91,26 @@ case "$1" in
             echo "tproxy: disabled"
         fi
         ;;
+    autostart)
+        if [ ! -f "$HOOK_FILE" ]; then
+            echo "hook file not found: $HOOK_FILE" >&2
+            exit 1
+        fi
+        if grep -q "zxproxy-autostart" "$HOOK_FILE" 2>/dev/null; then
+            echo "zxproxy autostart already configured"
+            exit 0
+        fi
+        if ! grep -q "while true" "$HOOK_FILE" 2>/dev/null; then
+            echo "cannot find 'while true' in $HOOK_FILE; please add autostart manually" >&2
+            exit 1
+        fi
+        awk '!done && /while true/ { print "[ -x /Plugin/zxproxy/zxproxy.sh ] && /Plugin/zxproxy/zxproxy.sh start & # zxproxy-autostart"; done=1 } { print }' "$HOOK_FILE" > "${HOOK_FILE}.tmp" \
+            && grep -q "zxproxy-autostart" "${HOOK_FILE}.tmp" \
+            && mv "${HOOK_FILE}.tmp" "$HOOK_FILE" \
+            && chmod +x "$HOOK_FILE" \
+            || { rm -f "${HOOK_FILE}.tmp"; echo "failed to update $HOOK_FILE" >&2; exit 1; }
+        echo "zxproxy autostart configured in $HOOK_FILE"
+        ;;
     reset-password)
         "$BIN" --reset-password --state "$STATE" || exit 1
         if is_wd_running; then
@@ -107,7 +127,7 @@ case "$1" in
         echo "zxproxy completely uninstalled (stock router state restored)"
         ;;
     *)
-        echo "Usage: $0 {start|stop|restart|status|reset-password|uninstall}"
+        echo "Usage: $0 {start|stop|restart|status|autostart|reset-password|uninstall}"
         exit 1
         ;;
 esac

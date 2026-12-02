@@ -1,0 +1,171 @@
+name: Build and Release
+
+# 仅在 GitHub 发布 Release 时触发
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TARGET: aarch64-unknown-linux-musl
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-release:
+    name: Build (${{ env.TARGET }}) and Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install cross-compilation toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.TARGET }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        env:
+          CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_musl: aarch64-linux-gnu-ar
+        run: cargo build --release --locked --target "${{ env.TARGET }}"
+
+      - name: Package release archive
+        id: package
+        run: |
+          TAG="${{ github.event.release.tag_name }}"
+          ARCHIVE="zxproxy-${TAG}-${{ env.TARGET }}.tar.gz"
+
+          mkdir -p dist/stage
+          cp "target/${{ env.TARGET }}/release/zxproxy" dist/stage/zxproxy
+          cp scripts/zxproxy.sh dist/stage/zxproxy.sh
+          cp sing-box-config.json dist/stage/sing-box-config.json
+          chmod +x dist/stage/zxproxy dist/stage/zxproxy.sh
+
+          tar -czf "dist/${ARCHIVE}" -C dist/stage zxproxy zxproxy.sh sing-box-config.json
+          (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
+
+          ls -lh dist/
+          echo "archive=${ARCHIVE}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.event.release.tag_name }}"
+          ARCHIVE="${{ steps.package.outputs.archive }}"
+          gh release upload "${TAG}" \
+            "dist/${ARCHIVE}" \
+            "dist/${ARCHIVE}.sha256" \
+            --clobber
+
+      - name: Update release notes with install guide
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.event.release.tag_name }}"
+          ARCHIVE="${{ steps.package.outputs.archive }}"
+          EXISTING_BODY="dist/existing_body.md"
+          FINAL_NOTES="dist/release_notes.md"
+
+          gh release view "${TAG}" --json body --jq '.body // ""' > "${EXISTING_BODY}"
+
+          # 若支持重复运行，移除此前自动插入的安装说明区块，避免重复拼接
+          python3 - "${EXISTING_BODY}" <<'PY'
+          import re, sys
+          path = sys.argv[1]
+          text = open(path, "r", encoding="utf-8").read()
+          text = re.sub(
+              r"<!-- zxproxy-install-start -->.*?<!-- zxproxy-install-end -->\s*",
+              "",
+              text,
+              flags=re.DOTALL,
+          ).lstrip()
+          open(path, "w", encoding="utf-8").write(text)
+          PY
+
+          # 若发布时未填写/未生成变更记录，自动通过 GitHub API 生成
+          if [ ! -s "${EXISTING_BODY}" ]; then
+            gh api "repos/${{ github.repository }}/releases/generate-notes" \
+              -f tag_name="${TAG}" \
+              --jq '.body // ""' > "${EXISTING_BODY}" || true
+          fi
+
+          cat > "${FINAL_NOTES}" <<EOF
+          <!-- zxproxy-install-start -->
+          ## 安装与升级（\`${{ env.TARGET }}\`）
+
+          > **前置条件**：请先为路由器开启持久化 SSH 登录，参见 [ZTE-WenTian-SR7410-telnet-ssh](https://github.com/geekdex/ZTE-WenTian-SR7410-telnet-ssh)。
+
+          下载附件 \`${ARCHIVE}\` 并解压（内含 \`zxproxy\`、\`zxproxy.sh\`、\`sing-box-config.json\`）：
+
+          \`\`\`bash
+          # 解压发布包到当前目录
+          tar -xzf ${ARCHIVE}
+          \`\`\`
+
+          ### 首次安装
+
+          \`\`\`bash
+          # 创建目录并上传 zxproxy 二进制文件
+          ssh sr7410 'mkdir -p /Plugin/zxproxy && cat > /Plugin/zxproxy/zxproxy && chmod +x /Plugin/zxproxy/zxproxy' < zxproxy
+
+          # 上传默认配置文件
+          ssh sr7410 'cat > /Plugin/zxproxy/sing-box-config.json' < sing-box-config.json
+
+          # 上传守护脚本并赋予执行权限
+          ssh sr7410 'cat > /Plugin/zxproxy/zxproxy.sh && chmod +x /Plugin/zxproxy/zxproxy.sh' < zxproxy.sh
+
+          # 启动服务并配置开机自启（已配置会自动跳过）
+          ssh sr7410 '/Plugin/zxproxy/zxproxy.sh start && /Plugin/zxproxy/zxproxy.sh autostart'
+          \`\`\`
+
+          > 管理后台：\`http://192.168.0.1:9090\`（默认密码 \`admin\`）。
+
+          ### 升级更新（保留已有配置）
+
+          \`\`\`bash
+          # 停止当前运行中的服务（自动清理 iptables 规则）
+          ssh sr7410 '/Plugin/zxproxy/zxproxy.sh stop'
+
+          # 原子替换二进制文件（避免 Text file busy）
+          ssh sr7410 'cat > /Plugin/zxproxy/zxproxy.new && chmod +x /Plugin/zxproxy/zxproxy.new && mv /Plugin/zxproxy/zxproxy.new /Plugin/zxproxy/zxproxy' < zxproxy
+
+          # 同步更新守护脚本
+          ssh sr7410 'cat > /Plugin/zxproxy/zxproxy.sh && chmod +x /Plugin/zxproxy/zxproxy.sh' < zxproxy.sh
+
+          # 重新启动并查看运行状态（升级无需重复配置开机自启）
+          ssh sr7410 '/Plugin/zxproxy/zxproxy.sh start && /Plugin/zxproxy/zxproxy.sh status'
+          \`\`\`
+
+          ### 单独检测 / 配置开机自启
+
+          \`\`\`bash
+          # 自动检测并写入开机自启（已配置会提示并跳过，升级无需执行）
+          ssh sr7410 '/Plugin/zxproxy/zxproxy.sh autostart'
+          \`\`\`
+
+          ---
+          <!-- zxproxy-install-end -->
+          EOF
+
+          if [ -s "${EXISTING_BODY}" ]; then
+            printf '\n' >> "${FINAL_NOTES}"
+            cat "${EXISTING_BODY}" >> "${FINAL_NOTES}"
+          fi
+
+          gh release edit "${TAG}" --notes-file "${FINAL_NOTES}"

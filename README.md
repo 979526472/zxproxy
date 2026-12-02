@@ -127,10 +127,17 @@ cargo build --release --target aarch64-unknown-linux-musl
 ### 4.2 首次持久化安装到 `/Plugin/zxproxy/`
 
 ```bash
+# 创建目录并上传 zxproxy 二进制文件
 ssh sr7410 'mkdir -p /Plugin/zxproxy && cat > /Plugin/zxproxy/zxproxy && chmod +x /Plugin/zxproxy/zxproxy' < target/aarch64-unknown-linux-musl/release/zxproxy
+
+# 上传默认配置文件
 ssh sr7410 'cat > /Plugin/zxproxy/sing-box-config.json' < sing-box-config.json
+
+# 上传守护脚本并赋予执行权限
 ssh sr7410 'cat > /Plugin/zxproxy/zxproxy.sh && chmod +x /Plugin/zxproxy/zxproxy.sh' < scripts/zxproxy.sh
-ssh sr7410 '/Plugin/zxproxy/zxproxy.sh start'
+
+# 启动服务并配置开机自启
+ssh sr7410 '/Plugin/zxproxy/zxproxy.sh start && /Plugin/zxproxy/zxproxy.sh autostart'
 ```
 
 打开 `http://192.168.0.1:9090`（手机或电脑浏览器均可，默认密码 `admin`，登录后建议修改）：
@@ -158,18 +165,18 @@ ssh sr7410 '/Plugin/zxproxy/zxproxy.sh start && /Plugin/zxproxy/zxproxy.sh statu
 
 ### 4.4 开机自启（仅首次安装执行）
 
-先检查是否已经添加过开机自启，避免重复写入：
+守护脚本内置了幂等的 `autostart` 命令（已配置过会自动跳过，**升级更新时无需再次执行**）：
 
 ```bash
-ssh sr7410 'grep "zxproxy-autostart" /Plugin/dlspeed_rt/dlspeed_monitor.sh || echo "未配置开机自启"'
+# 自动检测并写入开机自启（已配置则自动跳过）
+ssh sr7410 '/Plugin/zxproxy/zxproxy.sh autostart'
 ```
 
-- 如果已有输出，说明已经配置过，**升级更新时无需再次执行**；
-- 如果提示 `未配置开机自启`，在 `/Plugin/dlspeed_rt/dlspeed_monitor.sh` 的 `while true` 之前插入一行即可：
-
-```sh
-[ -x /Plugin/zxproxy/zxproxy.sh ] && /Plugin/zxproxy/zxproxy.sh start & # zxproxy-autostart
-```
+> 该命令会在 `/Plugin/dlspeed_rt/dlspeed_monitor.sh` 的 `while true` 前插入一行自启钩子（执行 `uninstall` 时会自动清理）：
+>
+> ```sh
+> [ -x /Plugin/zxproxy/zxproxy.sh ] && /Plugin/zxproxy/zxproxy.sh start & # zxproxy-autostart
+> ```
 
 ### 4.5 常用运维命令
 
@@ -181,6 +188,9 @@ ssh sr7410 'grep "zxproxy-autostart" /Plugin/dlspeed_rt/dlspeed_monitor.sh || ec
 /Plugin/zxproxy/zxproxy.sh start
 /Plugin/zxproxy/zxproxy.sh stop
 /Plugin/zxproxy/zxproxy.sh restart
+
+# 配置开机自启（幂等，已配置会自动跳过）
+/Plugin/zxproxy/zxproxy.sh autostart
 
 # 忘记后台密码时重置为默认密码 admin
 /Plugin/zxproxy/zxproxy.sh reset-password
