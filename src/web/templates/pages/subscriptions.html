@@ -1,0 +1,86 @@
+{% extends "base.html" %}
+{% block title %}订阅管理 - zxproxy 路由代理控制台{% endblock %}
+
+{% block content %}
+<section id="tab-subscriptions" class="view active">
+  <div class="card">
+    <div class="card-head">
+      <div class="card-title">📡 订阅管理 <span class="badge" id="sub-count-badge">0</span></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="pri" onclick="openSubModal(null)">+ 添加订阅</button>
+      </div>
+    </div>
+    <div class="muted" style="font-size:12px;margin-bottom:12px;">
+      支持 Sing-box JSON、Clash YAML/JSON、Base64、分享链接等自适应格式；支持配置同名节点处理策略与自动更新计划。
+    </div>
+    <div id="sub-list" class="list-cards"></div>
+  </div>
+</section>
+{% endblock %}
+
+{% block modals %}
+<!-- 订阅编辑模态框 -->
+<div id="modal-sub" class="modal-mask">
+  <div class="modal">
+    <div class="modal-head">
+      <span id="modal-sub-title">添加订阅</span>
+      <button class="sm sec" onclick="closeModal('modal-sub')">✕</button>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="sub-id">
+      <div class="field">
+        <label>订阅名称</label>
+        <input type="text" id="sub-name" placeholder="例如：机场主用订阅">
+      </div>
+      <div class="field">
+        <label>订阅地址 (URL)</label>
+        <input type="text" id="sub-url" placeholder="https://example.com/sub?token=...">
+      </div>
+      <div class="field">
+        <label>同名节点处理策略</label>
+        <select id="sub-dup">
+          <option value="overwrite">覆盖（使用新节点覆盖同名旧节点）</option>
+          <option value="skip">跳过（保留已有同名节点）</option>
+          <option value="coexist">共存（新节点名称追加时间戳后缀，如 香港家宽2026-12-01_15:11:00）</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>自动更新策略</label>
+        <select id="sub-sched-mode" onchange="onSubSchedModeChange()">
+          <option value="off">关闭自动更新（默认）</option>
+          <option value="interval">固定时间间隔（按最后更新时间计算）</option>
+          <option value="daily">固定每天时间点更新</option>
+        </select>
+      </div>
+      <div id="sub-sched-interval-box" class="field" style="display:none;">
+        <label>更新间隔</label>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+          <button type="button" class="sm sec" onclick="setSubIntervalPreset('hour',1)">1 小时</button>
+          <button type="button" class="sm sec" onclick="setSubIntervalPreset('day',1)">1 天</button>
+          <button type="button" class="sm sec" onclick="setSubIntervalPreset('day',7)">7 天</button>
+          <button type="button" class="sm sec" onclick="setSubIntervalPreset('day',30)">1 个月(30天)</button>
+        </div>
+        <div class="row2">
+          <select id="sub-interval-unit">
+            <option value="day">按天（1 ~ 1000 天）</option>
+            <option value="hour">按小时（1 小时）</option>
+          </select>
+          <input type="number" id="sub-interval-val" min="1" max="1000" value="1">
+        </div>
+      </div>
+      <div id="sub-sched-daily-box" class="field" style="display:none;">
+        <label>每天更新时间（北京时间）</label>
+        <input type="time" id="sub-daily-time" value="04:00">
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="sec" onclick="closeModal('modal-sub')">取消</button>
+      <button class="pri" onclick="saveSub()">保存订阅</button>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="/assets/pages/subscriptions.js?v={{ asset_version }}"></script>
+{% endblock %}

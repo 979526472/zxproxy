@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>{% block title %}zxproxy 路由代理控制台{% endblock %}</title>
+<script>
+(function(){
+  try {
+    var t = localStorage.getItem('zxproxy_theme') || 'light';
+    if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+  } catch (e) {}
+})();
+</script>
+<link rel="stylesheet" href="/assets/app.css?v={{ asset_version }}">
+</head>
+<body>
+<div id="app">
+  <div class="header-sticky">
+    {% include "partials/header.html" %}
+    {% include "partials/nav.html" %}
+  </div>
+
+  <main class="container">
+    <div id="pw-warn" class="banner warn" style="display:none;">
+      <span>⚠️ 当前正在使用初始默认密码 <b>admin</b>，建议点击右上角「🔑 改密码」修改。</span>
+      <button class="sm sec" onclick="openPwModal()">立即修改</button>
+    </div>
+
+    {% block content %}{% endblock %}
+
+    {% include "partials/footer.html" %}
+  </main>
+</div>
+
+{% include "partials/modal_password.html" %}
+{% block modals %}{% endblock %}
+
+<div id="toast" class="toast"></div>
+
+<script src="/assets/common.js?v={{ asset_version }}"></script>
+{% block scripts %}{% endblock %}
+</body>
+</html>

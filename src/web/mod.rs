@@ -1,3 +1,5 @@
+mod templates;
+
 use crate::config::{DomainGroup, IpPreference, OutboundGroup, Subscription};
 use crate::parser::{fetch_subscription_text, parse_nodes_import, parse_subscription_content};
 use crate::protocol::{normalize_speedtest_target, test_node_latency_with_target_and_pref};
@@ -11,7 +13,6 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-const UI_HTML: &str = include_str!("ui.html");
 const SESSION_COOKIE_NAME: &str = "zxproxy_sid";
 
 #[derive(Serialize)]
@@ -300,6 +301,15 @@ async fn write_response(
     write_response_with_cookie(stream, status, content_type, body, None).await
 }
 
+async fn write_redirect(stream: &mut TcpStream, location: &str) -> io::Result<()> {
+    let hdr = format!(
+        "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
+        location
+    );
+    stream.write_all(hdr.as_bytes()).await?;
+    stream.flush().await
+}
+
 async fn write_response_with_cookie(
     stream: &mut TcpStream,
     status: &str,
@@ -374,17 +384,43 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
         .map(|t| state.validate_session(t))
         .unwrap_or(false);
 
-    // Public endpoints (UI shell + login/auth status)
-    match (method, path) {
-        ("GET", "/") | ("GET", "/index.html") => {
-            return write_response(
-                &mut stream,
-                "200 OK",
-                "text/html; charset=utf-8",
-                UI_HTML.as_bytes(),
-            )
-            .await;
+    // Public endpoints (static assets, login, auth status) and authenticated UI pages
+    if method == "GET" {
+        if let Some((content_type, asset_bytes)) = templates::lookup_asset(path) {
+            return write_response(&mut stream, "200 OK", content_type, asset_bytes).await;
         }
+        if path == "/login" {
+            if authed {
+                return write_redirect(&mut stream, "/").await;
+            }
+            if let Some(html) = templates::render_page("/login") {
+                return write_response(
+                    &mut stream,
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    html.as_bytes(),
+                )
+                .await;
+            }
+        }
+        if templates::is_page_route(path) {
+            if !authed {
+                let loc = templates::build_login_redirect(raw_path);
+                return write_redirect(&mut stream, &loc).await;
+            }
+            if let Some(html) = templates::render_page(path) {
+                return write_response(
+                    &mut stream,
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    html.as_bytes(),
+                )
+                .await;
+            }
+        }
+    }
+
+    match (method, path) {
         ("GET", "/api/auth/status") => {
             let j = serde_json::json!({
                 "authenticated": authed,
@@ -1353,11 +1389,121 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::routing::{DomainRules, FakeIpPool};
+
+    fn make_test_state() -> Arc<AppState> {
+        let pool = Arc::new(FakeIpPool::new(
+            std::net::Ipv4Addr::new(198, 19, 240, 0),
+            4096,
+        ));
+        let rules = Arc::new(DomainRules::new(vec![]));
+        Arc::new(AppState::new(
+            vec![],
+            vec![],
+            vec![],
+            None,
+            "hash".to_string(),
+            pool,
+            rules,
+            "br0".to_string(),
+            15353,
+            12345,
+            2334,
+            None,
+        ))
+    }
+
+    async fn send_raw_http(state: Arc<AppState>, req: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_http(stream, state).await.unwrap();
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        server.await.unwrap();
+        String::from_utf8_lossy(&resp).to_string()
+    }
 
     #[test]
     fn test_extract_session_cookie() {
         let headers = "GET / HTTP/1.1\r\nHost: localhost\r\nCookie: foo=bar; zxproxy_sid=tok123; baz=1\r\n\r\n";
         assert_eq!(extract_session_cookie(headers).as_deref(), Some("tok123"));
         assert_eq!(extract_session_cookie("GET / HTTP/1.1\r\n\r\n"), None);
+    }
+
+    #[tokio::test]
+    async fn test_http_routing_and_auth_redirects() {
+        let state = make_test_state();
+
+        let resp_root = send_raw_http(
+            Arc::clone(&state),
+            "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(resp_root.starts_with("HTTP/1.1 302 Found\r\n"));
+        assert!(resp_root.contains("Location: /login\r\n"));
+
+        let resp_nodes = send_raw_http(
+            Arc::clone(&state),
+            "GET /nodes HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(resp_nodes.starts_with("HTTP/1.1 302 Found\r\n"));
+        assert!(resp_nodes.contains("Location: /login?next=/nodes\r\n"));
+
+        let resp_login = send_raw_http(
+            Arc::clone(&state),
+            "GET /login HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(resp_login.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp_login.contains("Content-Type: text/html; charset=utf-8\r\n"));
+        assert!(resp_login.contains("id=\"login-pw\""));
+
+        let resp_css = send_raw_http(
+            Arc::clone(&state),
+            "GET /assets/app.css HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(resp_css.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp_css.contains("Content-Type: text/css; charset=utf-8\r\n"));
+
+        let sid = state.create_session();
+        let resp_authed_nodes = send_raw_http(
+            Arc::clone(&state),
+            &format!(
+                "GET /nodes HTTP/1.1\r\nHost: localhost\r\nCookie: {}={}\r\n\r\n",
+                SESSION_COOKIE_NAME, sid
+            ),
+        )
+        .await;
+        assert!(resp_authed_nodes.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp_authed_nodes.contains("id=\"tab-nodes\""));
+
+        let resp_authed_login = send_raw_http(
+            Arc::clone(&state),
+            &format!(
+                "GET /login HTTP/1.1\r\nHost: localhost\r\nCookie: {}={}\r\n\r\n",
+                SESSION_COOKIE_NAME, sid
+            ),
+        )
+        .await;
+        assert!(resp_authed_login.starts_with("HTTP/1.1 302 Found\r\n"));
+        assert!(resp_authed_login.contains("Location: /\r\n"));
+
+        let resp_404 = send_raw_http(
+            Arc::clone(&state),
+            &format!(
+                "GET /nonexistent HTTP/1.1\r\nHost: localhost\r\nCookie: {}={}\r\n\r\n",
+                SESSION_COOKIE_NAME, sid
+            ),
+        )
+        .await;
+        assert!(resp_404.starts_with("HTTP/1.1 404 Not Found\r\n"));
     }
 }

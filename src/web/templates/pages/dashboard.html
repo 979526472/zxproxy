@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+{% block title %}控制面板 - zxproxy 路由代理控制台{% endblock %}
+
+{% block content %}
+<section id="tab-dashboard" class="view active">
+  <div class="grid-stats">
+    <div class="stat-card">
+      <div class="stat-label">默认出站节点</div>
+      <div class="stat-val" id="st-active-node" style="font-size:15px;word-break:break-all;">-</div>
+      <div class="stat-sub" id="st-uptime">运行时长: -</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">连接统计</div>
+      <div class="stat-val"><span id="st-active-conns">0</span> <span class="muted" style="font-size:13px;">活跃</span></div>
+      <div class="stat-sub">总计 <span id="st-total-conns">0</span> · 失败 <span id="st-failed-conns">0</span></div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">累计流量</div>
+      <div class="stat-val" id="st-traffic" style="font-size:16px;">↑ 0 B / ↓ 0 B</div>
+      <div class="stat-sub">Fake-IP 池: <span id="st-fakeip">0</span></div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">系统资源</div>
+      <div class="stat-val" id="st-cpu" style="font-size:16px;">CPU -</div>
+      <div class="stat-sub">内存 <span id="st-mem">-</span> · 进程 <span id="st-rss">-</span></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <div class="card-title">📈 系统资源趋势 <span class="badge">最近 5 分钟</span></div>
+      <div class="chart-head-meta">
+        <span class="legend-item"><span class="legend-swatch" style="background:var(--accent);"></span>CPU <b id="ch-cpu-now">-</b></span>
+        <span class="legend-item"><span class="legend-swatch" style="background:var(--ok);"></span>内存 <b id="ch-mem-now">-</b></span>
+        <span class="muted" id="ch-samples">浏览器本地采样</span>
+        <select id="poll-interval-sel" onchange="onPollIntervalChange(this.value)" title="面板自动刷新间隔（页面切到后台时自动暂停）" style="width:auto;padding:3px 8px;font-size:12px;border-radius:6px;">
+          <option value="1000">1秒刷新</option>
+          <option value="2000">2秒刷新</option>
+          <option value="5000" selected>5秒刷新</option>
+          <option value="10000">10秒刷新</option>
+        </select>
+      </div>
+    </div>
+    <div class="chart-box" id="res-chart-box">
+      <div id="res-chart-tip" class="chart-tip"></div>
+      <div id="res-chart-wrap" class="chart-empty">正在采集第 1 个采样点，5 秒后生成动态曲线...</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <div class="card-title">📜 近期连接日志</div>
+      <button class="sm sec" onclick="refreshStatus()">刷新</button>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>时间</th><th>模式</th><th>来源</th><th>目标</th><th>命中分组</th><th>出站节点</th><th>状态</th></tr>
+        </thead>
+        <tbody id="recent-conns-body">
+          <tr><td colspan="7" class="muted">暂无连接记录</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script src="/assets/pages/dashboard.js?v={{ asset_version }}"></script>
+{% endblock %}

@@ -1,0 +1,91 @@
+{% extends "base.html" %}
+{% block title %}代理域名 - zxproxy 路由代理控制台{% endblock %}
+
+{% block content %}
+<section id="tab-domain-groups" class="view active">
+  <div class="card">
+    <div class="card-head">
+      <div class="card-title">🔍 域名分流诊断 <span class="badge">仅支持域名</span></div>
+      <span class="muted" style="font-size:12px;">支持透明代理 TCP 全协议（HTTP/HTTPS 等）及手动代理 :2334（HTTP/SOCKS5）；暂不支持纯 IP</span>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <input type="text" id="chk-domain" placeholder="输入域名或 URL，如 chatgpt.com 或 https://www.baidu.com" style="flex:1;min-width:220px;" onkeydown="if(event.key==='Enter')checkDomain()">
+      <button class="pri" onclick="checkDomain()">诊断</button>
+    </div>
+    <div id="chk-result" style="margin-top:10px;display:none;" class="banner info"></div>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <div class="card-title">🛡 代理域名配置 <span class="badge" id="dg-count-badge">0</span></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="sec" onclick="addCustomDomainGroup()">+ 新建分组</button>
+        <button id="btn-save-dg" class="pri" onclick="saveDomainGroups()">💾 保存域名规则</button>
+      </div>
+    </div>
+    <div id="dg-dirty-warn" class="banner warn" style="display:none;">
+      <span>⚠️ 当前有未保存的域名规则修改，点击「保存域名规则」后生效。</span>
+      <button class="sm pri" onclick="saveDomainGroups()">立即保存</button>
+    </div>
+    <div id="dup-domain-warn" class="banner warn" style="display:none;"></div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;align-items:center;">
+      <span class="muted" style="font-size:12px;">快速预设：</span>
+      <button class="sec sm" onclick="addPreset('google')">+ Google全家桶</button>
+      <button class="sec sm" onclick="addPreset('openai')">+ Openai</button>
+      <button class="sec sm" onclick="addPreset('meta')">+ Meta</button>
+      <button class="sec sm" onclick="addPreset('x')">+ X</button>
+    </div>
+    <div class="muted" style="font-size:12px;margin-bottom:12px;">
+      按序号从上到下后缀匹配（仅需填写二级域名如 <code>openai.com</code>，不支持 IP/CIDR）。命中后代理其 TCP 流量（HTTP/HTTPS/WebSocket 等，UDP/443 QUIC 自动回落 TCP）；未命中或设为直连的流量 100% 走原厂硬件高速通道。
+    </div>
+    <div id="dg-list" class="list-cards"></div>
+  </div>
+</section>
+{% endblock %}
+
+{% block modals %}
+<!-- 代理域名分组编辑模态框 -->
+<div id="modal-dg" class="modal-mask">
+  <div class="modal">
+    <div class="modal-head">
+      <span id="modal-dg-title">编辑域名分组</span>
+      <button class="sm sec" onclick="closeModal('modal-dg')">✕</button>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="dg-edit-idx">
+      <div class="row2">
+        <div class="field">
+          <label>分组名称</label>
+          <input type="text" id="dg-edit-name" placeholder="例如：AI 服务">
+        </div>
+        <div class="field">
+          <label>出站方式</label>
+          <select id="dg-edit-outbound"></select>
+        </div>
+      </div>
+      <div class="field">
+        <label>节点被删除或组合为空时的回退策略</label>
+        <select id="dg-edit-fallback">
+          <option value="direct">自动回退为直连（硬件高速出口）</option>
+          <option value="default">自动切换为默认节点（若全部节点已删仍自动直连）</option>
+        </select>
+      </div>
+      <div class="field">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <label>域名列表（每行一个二级域名，如 openai.com）</label>
+          <span class="muted" id="dg-edit-cnt" style="font-size:11px;">0 个域名</span>
+        </div>
+        <textarea id="dg-edit-domains" rows="10" placeholder="openai.com&#10;chatgpt.com" oninput="updateDgEditCount()"></textarea>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="sec" onclick="closeModal('modal-dg')">取消</button>
+      <button class="pri" onclick="saveDgModal()">确定</button>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="/assets/pages/domain_groups.js?v={{ asset_version }}"></script>
+{% endblock %}

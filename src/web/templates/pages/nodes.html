@@ -1,0 +1,161 @@
+{% extends "base.html" %}
+{% block title %}节点管理 - zxproxy 路由代理控制台{% endblock %}
+
+{% block content %}
+<section id="tab-nodes" class="view active">
+  <div class="card">
+    <div class="card-head">
+      <div class="card-title">🌐 出口节点管理 <span class="badge" id="node-count-badge">0</span></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <select id="ip-preference-sel" onchange="onIpPreferenceChange(this.value)" title="全局 IP 栈偏好（Happy Eyeballs 自动竞速 / 优先 IPv4 / 优先 IPv6）" style="width:auto;padding:6px 10px;font-size:12px;">
+          <option value="prefer_v4">IP: 优先 IPv4</option>
+          <option value="auto">IP: 自动竞速 (Happy Eyeballs)</option>
+          <option value="prefer_v6">IP: 优先 IPv6</option>
+        </select>
+        <select id="speedtest-target-sel" onchange="onSpeedtestTargetChange(this.value)" title="选择延迟测速目标站" style="width:auto;padding:6px 10px;font-size:12px;">
+          <option value="google">测速源: Google</option>
+          <option value="cloudflare">测速源: Cloudflare</option>
+        </select>
+        <button class="sec" onclick="testAllNodes()" id="btn-test-all">⚡ 全部测速</button>
+        <button class="pri" onclick="openJsonImportModal()">📄 JSON 导入</button>
+        <button class="pri" onclick="openSubUrlImportModal()">🔗 订阅地址导入</button>
+      </div>
+    </div>
+    <div class="toolbar">
+      <input type="text" id="node-filter-kw" class="toolbar-search" placeholder="搜索节点名称 / Host / 协议..." oninput="renderNodes(STATE)">
+      <select id="node-filter-sub" class="toolbar-select" onchange="renderNodes(STATE)">
+        <option value="">全部来源</option>
+      </select>
+      <select id="node-sort-mode" class="toolbar-select" onchange="setNodeSortMode(this.value)" title="排序方式">
+        <option value="default">默认排序</option>
+        <option value="lat_asc">延迟: 低 → 高</option>
+        <option value="lat_desc">延迟: 高 → 低</option>
+      </select>
+      <div class="seg-group" role="group" aria-label="视图切换">
+        <button type="button" class="seg-btn active" id="node-view-card-btn" onclick="setNodeViewMode('card')">卡片</button>
+        <button type="button" class="seg-btn" id="node-view-list-btn" onclick="setNodeViewMode('list')">列表</button>
+      </div>
+    </div>
+    <div class="progress-card" id="node-speedtest-progress" aria-live="polite">
+      <div class="progress-head">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <strong id="st-prog-title">⚡ 正在测速...</strong>
+          <span class="badge pri" id="st-prog-pct">0%</span>
+          <span class="muted" id="st-prog-current"></span>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <span class="badge ok" id="st-prog-ok">成功 0</span>
+          <span class="badge err" id="st-prog-fail">超时 0</span>
+          <span class="muted" id="st-prog-count">0 / 0</span>
+        </div>
+      </div>
+      <div class="progress-track"><div class="progress-fill" id="st-prog-fill"></div></div>
+    </div>
+    <div class="batch-bar" id="node-batch-bar">
+      <div class="batch-bar-left">
+        <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;user-select:none;font-weight:500;">
+          <input type="checkbox" id="node-select-all-chk" class="node-chk" onchange="toggleSelectAllNodes(this.checked)">
+          <span>全选当前</span>
+        </label>
+        <span class="badge" id="node-selected-badge">已选 0</span>
+      </div>
+      <div class="batch-bar-right">
+        <button type="button" class="sm sec" id="btn-select-timeout" onclick="selectTimeoutNodes()">⏱ 选中超时 (0)</button>
+        <button type="button" class="sm sec" id="btn-clear-selection" onclick="clearNodeSelection()" style="display:none;">取消选择</button>
+        <button type="button" class="sm danger" id="btn-delete-selected" onclick="deleteSelectedNodes()" disabled>🗑 删除选中</button>
+      </div>
+    </div>
+    <div class="muted" style="font-size:12px;margin-bottom:12px;">
+      节点以名称作为唯一标识。支持 VLESS / Trojan / Hysteria2 / SOCKS5 / HTTP。
+    </div>
+    <div id="node-list" class="list-cards"></div>
+  </div>
+</section>
+{% endblock %}
+
+{% block modals %}
+<!-- JSON 导入模态框 -->
+<div id="modal-json-import" class="modal-mask">
+  <div class="modal">
+    <div class="modal-head">
+      <span>📄 JSON 导入节点</span>
+      <button class="sm sec" onclick="closeModal('modal-json-import')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="field">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <label>节点配置内容（支持 Sing-box JSON、Clash YAML / JSON、分享链接或 Base64）</label>
+          <button type="button" class="sm sec" onclick="fillJsonExample()">填入示例</button>
+        </div>
+        <textarea id="json-import-raw" rows="10" placeholder="粘贴 Sing-box JSON（单个/数组/outbounds）、Clash YAML/JSON（proxies）、vless:// / hy2:// / trojan:// / http:// / socks5:// 链接或 Base64 内容..."></textarea>
+      </div>
+      <div class="field">
+        <label>同名节点处理策略</label>
+        <select id="json-import-mode">
+          <option value="overwrite">覆盖同名节点</option>
+          <option value="skip">跳过同名节点</option>
+          <option value="coexist">共存（重名追加时间戳后缀）</option>
+        </select>
+      </div>
+      <div id="json-import-preview" class="muted" style="font-size:12px;"></div>
+    </div>
+    <div class="modal-foot">
+      <button class="sec" onclick="closeModal('modal-json-import')">取消</button>
+      <button class="sec" onclick="runJsonImport('check')">校验预览</button>
+      <button class="pri" onclick="runJsonImport(null)">确认导入</button>
+    </div>
+  </div>
+</div>
+
+<!-- 订阅地址一次性导入模态框 -->
+<div id="modal-suburl-import" class="modal-mask">
+  <div class="modal">
+    <div class="modal-head">
+      <span>🔗 订阅地址导入（不保存订阅）</span>
+      <button class="sm sec" onclick="closeModal('modal-suburl-import')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="field">
+        <label>订阅地址 (URL)</label>
+        <input type="text" id="suburl-import-url" placeholder="https://example.com/sub?token=...">
+      </div>
+      <div class="field">
+        <label>同名节点处理策略</label>
+        <select id="suburl-import-mode">
+          <option value="overwrite">覆盖同名节点</option>
+          <option value="skip">跳过同名节点</option>
+          <option value="coexist">共存（重名追加时间戳后缀）</option>
+        </select>
+      </div>
+      <div id="suburl-import-preview" class="muted" style="font-size:12px;"></div>
+    </div>
+    <div class="modal-foot">
+      <button class="sec" onclick="closeModal('modal-suburl-import')">取消</button>
+      <button class="sec" onclick="runSubUrlImport('check')">拉取预览</button>
+      <button class="pri" onclick="runSubUrlImport(null)">确认导入</button>
+    </div>
+  </div>
+</div>
+
+<!-- 节点编辑 JSON 模态框 -->
+<div id="modal-node-edit" class="modal-mask">
+  <div class="modal">
+    <div class="modal-head">
+      <span>编辑节点 JSON</span>
+      <button class="sm sec" onclick="closeModal('modal-node-edit')">✕</button>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="edit-node-orig">
+      <textarea id="edit-node-json" rows="12"></textarea>
+    </div>
+    <div class="modal-foot">
+      <button class="sec" onclick="closeModal('modal-node-edit')">取消</button>
+      <button class="pri" onclick="saveNodeEdit()">保存修改</button>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="/assets/pages/nodes.js?v={{ asset_version }}"></script>
+{% endblock %}
