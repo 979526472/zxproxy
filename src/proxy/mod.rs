@@ -7,8 +7,8 @@ use crate::protocol::vless::dial_tcp_with_pref;
 use crate::protocol::{
     normalize_speedtest_target, test_node_latency_with_target_and_pref, ProxyStream, TargetAddr,
 };
-use crate::routing::{DomainRules, FakeIpPool};
-use crate::sys::{get_original_dst_v4, is_lan_ipv4};
+use crate::routing::{DomainRules, FakeIpPool, IpRules};
+use crate::sys::{get_original_dst_v4, get_original_dst_v6, is_lan_ipv4};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -123,6 +123,18 @@ pub struct DomainCheckResult {
     pub summary: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct IpCheckResult {
+    pub ip: String,
+    /// "direct_group" | "proxy" | "private_direct" | "unmatched_direct"
+    pub action: String,
+    pub matched_group: Option<String>,
+    pub configured_outbound: String,
+    pub resolved_node: Option<String>,
+    pub traffic_path: String,
+    pub summary: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SpeedtestProgress {
     pub running: bool,
@@ -152,6 +164,7 @@ pub struct AppState {
     pub lan_if: String,
     pub dns_port: u16,
     pub tcp_port: u16,
+    pub tcp_v6_port: Option<u16>,
     pub mixed_port: u16,
     pub state_path: Option<String>,
     pub nodes: RwLock<Vec<ProxyNode>>,
@@ -167,6 +180,7 @@ pub struct AppState {
     pub speedtest_progress: RwLock<SpeedtestProgress>,
     pub pool: Arc<FakeIpPool>,
     pub rules: Arc<DomainRules>,
+    pub ip_rules: Arc<IpRules>,
     pub active_conns: AtomicU64,
     pub total_conns: AtomicU64,
     pub failed_conns: AtomicU64,
@@ -220,6 +234,7 @@ impl AppState {
             lan_if,
             dns_port,
             tcp_port,
+            tcp_v6_port: None,
             mixed_port,
             state_path,
             nodes: RwLock::new(nodes),
@@ -235,6 +250,7 @@ impl AppState {
             speedtest_progress: RwLock::new(SpeedtestProgress::default()),
             pool,
             rules,
+            ip_rules: Arc::new(IpRules::new(Vec::new())),
             active_conns: AtomicU64::new(0),
             total_conns: AtomicU64::new(0),
             failed_conns: AtomicU64::new(0),
@@ -243,6 +259,12 @@ impl AppState {
             tproxy_enabled: AtomicBool::new(false),
             recent_conns: RwLock::new(VecDeque::with_capacity(32)),
         }
+    }
+
+    pub fn with_ip_rules(mut self, ip_rules: Arc<IpRules>, tcp_v6_port: Option<u16>) -> Self {
+        self.ip_rules = ip_rules;
+        self.tcp_v6_port = tcp_v6_port;
+        self
     }
 
     pub fn verify_admin_password(&self, pw: &str) -> bool {
@@ -336,6 +358,7 @@ impl AppState {
                 active_node_tag: self.active_node_tag.read().unwrap().clone(),
                 nodes: self.nodes.read().unwrap().clone(),
                 groups: self.rules.get_groups(),
+                ip_groups: self.ip_rules.get_groups(),
                 outbound_groups: self.outbound_groups.read().unwrap().clone(),
                 subscriptions: self.subscriptions.read().unwrap().clone(),
                 admin_password_hash: self.admin_password_hash.read().unwrap().clone(),
@@ -599,9 +622,45 @@ impl AppState {
         Ok(deleted_count)
     }
 
-    /// Reconcile domain groups after node/outbound-group updates:
-    /// if a domain group's bound node no longer exists or its bound outbound group is missing/empty,
-    /// fall back its outbound according to `dg.fallback` ("default" -> "__default__", otherwise "__direct__").
+    fn reconcile_rule_outbound(
+        outbound: &mut String,
+        fallback: &str,
+        nodes: &[ProxyNode],
+        ogs: &[OutboundGroup],
+        has_any_supported: bool,
+    ) -> bool {
+        if outbound == "__direct__" {
+            return false;
+        }
+        if outbound == "__default__" {
+            if !has_any_supported {
+                *outbound = "__direct__".to_string();
+                return true;
+            }
+            return false;
+        }
+        let valid = if let Some(og_name) = outbound.strip_prefix(OUTBOUND_GROUP_PREFIX) {
+            ogs.iter()
+                .find(|g| g.name == og_name)
+                .map(|g| !g.members.is_empty())
+                .unwrap_or(false)
+        } else {
+            nodes.iter().any(|n| n.tag == *outbound && n.supported)
+        };
+        if !valid {
+            *outbound = if fallback == "default" && has_any_supported {
+                "__default__".to_string()
+            } else {
+                "__direct__".to_string()
+            };
+            return true;
+        }
+        false
+    }
+
+    /// Reconcile domain groups and IP groups after node/outbound-group updates:
+    /// if a group's bound node no longer exists or its bound outbound group is missing/empty,
+    /// fall back its outbound according to `fallback` ("default" -> "__default__", otherwise "__direct__").
     /// If no supported global nodes remain at all, "__default__" also falls back to "__direct__".
     pub fn reconcile_domain_groups(&self) -> usize {
         let nodes = self.nodes.read().unwrap().clone();
@@ -610,37 +669,37 @@ impl AppState {
         let mut dgs = self.rules.get_groups();
         let mut changed = 0usize;
         for dg in dgs.iter_mut() {
-            if dg.outbound == "__direct__" {
-                continue;
-            }
-            if dg.outbound == "__default__" {
-                if !has_any_supported {
-                    dg.outbound = "__direct__".to_string();
-                    changed += 1;
-                }
-                continue;
-            }
-            let valid = if let Some(og_name) = dg.outbound.strip_prefix(OUTBOUND_GROUP_PREFIX) {
-                ogs.iter()
-                    .find(|g| g.name == og_name)
-                    .map(|g| !g.members.is_empty())
-                    .unwrap_or(false)
-            } else {
-                nodes.iter().any(|n| n.tag == dg.outbound && n.supported)
-            };
-            if !valid {
-                dg.outbound = if dg.fallback == "default" && has_any_supported {
-                    "__default__".to_string()
-                } else {
-                    "__direct__".to_string()
-                };
+            if Self::reconcile_rule_outbound(
+                &mut dg.outbound,
+                &dg.fallback,
+                &nodes,
+                &ogs,
+                has_any_supported,
+            ) {
                 changed += 1;
             }
         }
         if changed > 0 {
             self.rules.set_groups(dgs);
         }
-        changed
+
+        let mut igs = self.ip_rules.get_groups();
+        let mut ip_changed = 0usize;
+        for ig in igs.iter_mut() {
+            if Self::reconcile_rule_outbound(
+                &mut ig.outbound,
+                &ig.fallback,
+                &nodes,
+                &ogs,
+                has_any_supported,
+            ) {
+                ip_changed += 1;
+            }
+        }
+        if ip_changed > 0 {
+            self.ip_rules.set_groups(igs);
+        }
+        changed + ip_changed
     }
 
     /// Refresh dynamic outbound groups from current global nodes.
@@ -903,30 +962,37 @@ impl AppState {
         }
     }
 
+    fn resolve_group_route(&self, group_name: String, outbound: &str) -> RouteDecision {
+        if outbound == "__direct__" {
+            return RouteDecision::Direct(group_name);
+        }
+        if let Some(og_name) = outbound.strip_prefix(OUTBOUND_GROUP_PREFIX) {
+            if let Some(node) = self.resolve_outbound_group_node(og_name) {
+                return RouteDecision::Proxy(Box::new(node), group_name);
+            }
+        } else if outbound != "__default__" {
+            if let Some(node) = self.find_supported_node(outbound) {
+                return RouteDecision::Proxy(Box::new(node), group_name);
+            }
+        }
+        match self.current_default_node() {
+            Some(node) => RouteDecision::Proxy(Box::new(node), group_name),
+            None => RouteDecision::Direct(group_name),
+        }
+    }
+
     pub fn resolve_route(&self, target: &TargetAddr) -> Result<RouteDecision, String> {
         match target {
             TargetAddr::Domain(host, _) => {
                 if let Some((group_name, outbound)) = self.rules.match_group(host) {
-                    if outbound == "__direct__" {
-                        return Ok(RouteDecision::Direct(group_name));
-                    }
-                    if let Some(og_name) = outbound.strip_prefix(OUTBOUND_GROUP_PREFIX) {
-                        if let Some(node) = self.resolve_outbound_group_node(og_name) {
-                            return Ok(RouteDecision::Proxy(Box::new(node), group_name));
-                        }
-                    } else if outbound != "__default__" {
-                        if let Some(node) = self.find_supported_node(&outbound) {
-                            return Ok(RouteDecision::Proxy(Box::new(node), group_name));
-                        }
-                    }
-                    match self.current_default_node() {
-                        Some(node) => return Ok(RouteDecision::Proxy(Box::new(node), group_name)),
-                        None => return Ok(RouteDecision::Direct(group_name)),
-                    }
+                    return Ok(self.resolve_group_route(group_name, &outbound));
                 }
                 Ok(RouteDecision::Direct("默认直连".to_string()))
             }
             TargetAddr::Ip(ip, _) => {
+                if let Some((group_name, outbound)) = self.ip_rules.match_group(*ip) {
+                    return Ok(self.resolve_group_route(group_name, &outbound));
+                }
                 if is_private_ip(*ip) {
                     return Ok(RouteDecision::Direct("局域网".to_string()));
                 }
@@ -1000,6 +1066,85 @@ impl AppState {
                 traffic_path: "走原本系统高速硬件通道（原厂 FFE 转发）".to_string(),
                 summary: "未匹配任何域名分组：DNS 返回正常真实 IP，流量走原本系统高速硬件通道。"
                     .to_string(),
+            }),
+        }
+    }
+
+    /// Diagnostic IP check: explains exact traffic path for any input IPv4/IPv6 address.
+    pub fn check_ip(&self, raw_input: &str) -> Result<IpCheckResult, String> {
+        let cleaned = raw_input
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        let ip: IpAddr = cleaned.parse().map_err(|_| {
+            "请输入有效的 IPv4 或 IPv6 地址（例如 149.154.167.91 或 2001:67c:4e8::1）".to_string()
+        })?;
+
+        match self.ip_rules.match_group(ip) {
+            Some((group_name, outbound)) if outbound == "__direct__" => Ok(IpCheckResult {
+                ip: ip.to_string(),
+                action: "direct_group".to_string(),
+                matched_group: Some(group_name.clone()),
+                configured_outbound: "直连 DIRECT".to_string(),
+                resolved_node: None,
+                traffic_path: "走路由器原厂 FFE 硬件高速通道（0% CPU 直连）".to_string(),
+                summary: format!(
+                    "命中直连 IP 分组「{}」：流量走路由器硬件高速通道。",
+                    group_name
+                ),
+            }),
+            Some((group_name, outbound)) => {
+                let (configured_outbound, resolved_node) =
+                    if let Some(og_name) = outbound.strip_prefix(OUTBOUND_GROUP_PREFIX) {
+                        let node_tag = self
+                            .resolve_outbound_group_node(og_name)
+                            .or_else(|| self.current_default_node())
+                            .map(|n| n.tag);
+                        (format!("出口分组「{}」", og_name), node_tag)
+                    } else if outbound == "__default__" {
+                        let node_tag = self.current_default_node().map(|n| n.tag);
+                        ("跟随默认节点".to_string(), node_tag)
+                    } else {
+                        let node_tag = self
+                            .find_supported_node(&outbound)
+                            .or_else(|| self.current_default_node())
+                            .map(|n| n.tag);
+                        (format!("指定节点「{}」", outbound), node_tag)
+                    };
+                let exit_desc = match &resolved_node {
+                    Some(tag) => format!("{}（实际出口：{}）", configured_outbound, tag),
+                    None => format!("{}（当前无可用节点）", configured_outbound),
+                };
+                Ok(IpCheckResult {
+                    ip: ip.to_string(),
+                    action: "proxy".to_string(),
+                    matched_group: Some(group_name.clone()),
+                    configured_outbound,
+                    resolved_node,
+                    traffic_path: format!("走代理出口：{}", exit_desc),
+                    summary: format!(
+                        "命中代理 IP 分组「{}」：流量走指定代理出口 {}。",
+                        group_name, exit_desc
+                    ),
+                })
+            }
+            None if is_private_ip(ip) => Ok(IpCheckResult {
+                ip: ip.to_string(),
+                action: "private_direct".to_string(),
+                matched_group: None,
+                configured_outbound: "局域网直连".to_string(),
+                resolved_node: None,
+                traffic_path: "局域网内网直连".to_string(),
+                summary: "局域网/保留地址：直接走内网直连通道。".to_string(),
+            }),
+            None => Ok(IpCheckResult {
+                ip: ip.to_string(),
+                action: "unmatched_direct".to_string(),
+                matched_group: None,
+                configured_outbound: "未匹配（系统默认直连）".to_string(),
+                resolved_node: None,
+                traffic_path: "走原本系统高速硬件通道（原厂 FFE 转发）".to_string(),
+                summary: "未匹配任何 IP 分组：流量走原本系统高速硬件通道。".to_string(),
             }),
         }
     }
@@ -1378,7 +1523,7 @@ async fn relay_target(
 
 const MAX_ACTIVE_CONNS: u64 = 1024;
 
-/// Transparent TCP proxy listener using iptables REDIRECT + SO_ORIGINAL_DST.
+/// Transparent TCP proxy listener using iptables/ip6tables REDIRECT + SO_ORIGINAL_DST.
 pub async fn run_transparent_proxy(listener: TcpListener, state: Arc<AppState>) -> io::Result<()> {
     let listen_addr = listener.local_addr()?;
     eprintln!("[tproxy] transparent REDIRECT listener on {}", listen_addr);
@@ -1392,7 +1537,7 @@ pub async fn run_transparent_proxy(listener: TcpListener, state: Arc<AppState>) 
                 continue;
             }
         };
-        if !is_lan_ipv4(peer.ip()) {
+        if peer.is_ipv4() && !is_lan_ipv4(peer.ip()) {
             drop(inbound);
             continue;
         }
@@ -1401,26 +1546,48 @@ pub async fn run_transparent_proxy(listener: TcpListener, state: Arc<AppState>) 
             continue;
         }
         let _ = inbound.set_nodelay(true);
-        let orig_dst = match get_original_dst_v4(&inbound) {
-            Ok(dst) => dst,
-            Err(e) => {
-                eprintln!("[tproxy] SO_ORIGINAL_DST failed for {}: {}", peer, e);
+
+        let target = if peer.is_ipv4() {
+            let orig_dst = match get_original_dst_v4(&inbound) {
+                Ok(dst) => dst,
+                Err(e) => {
+                    eprintln!("[tproxy] SO_ORIGINAL_DST failed for {}: {}", peer, e);
+                    continue;
+                }
+            };
+            if orig_dst.port() == listen_addr.port() {
+                drop(inbound);
                 continue;
             }
-        };
-
-        // Guard against direct connections or self-loops: transparent proxy only handles Fake-IPs.
-        if orig_dst.port() == listen_addr.port() || !state.pool.contains(*orig_dst.ip()) {
-            drop(inbound);
-            continue;
-        }
-
-        let target = match state.pool.lookup_domain(*orig_dst.ip()) {
-            Some(domain) => TargetAddr::Domain(domain, orig_dst.port()),
-            None => {
-                eprintln!("[tproxy] unknown Fake-IP {} from {}", orig_dst, peer);
+            if state.pool.contains(*orig_dst.ip()) {
+                match state.pool.lookup_domain(*orig_dst.ip()) {
+                    Some(domain) => TargetAddr::Domain(domain, orig_dst.port()),
+                    None => {
+                        eprintln!("[tproxy] unknown Fake-IP {} from {}", orig_dst, peer);
+                        continue;
+                    }
+                }
+            } else if state.ip_rules.is_proxy(IpAddr::V4(*orig_dst.ip())) {
+                TargetAddr::Ip(IpAddr::V4(*orig_dst.ip()), orig_dst.port())
+            } else {
+                drop(inbound);
                 continue;
             }
+        } else {
+            let orig_dst = match get_original_dst_v6(&inbound) {
+                Ok(dst) => dst,
+                Err(e) => {
+                    eprintln!("[tproxy6] IP6T_SO_ORIGINAL_DST failed for {}: {}", peer, e);
+                    continue;
+                }
+            };
+            if orig_dst.port() == listen_addr.port()
+                || !state.ip_rules.is_proxy(IpAddr::V6(*orig_dst.ip()))
+            {
+                drop(inbound);
+                continue;
+            }
+            TargetAddr::Ip(IpAddr::V6(*orig_dst.ip()), orig_dst.port())
         };
 
         let st = Arc::clone(&state);
@@ -2221,5 +2388,106 @@ mod tests {
         assert!(st
             .set_node_ip_preference("MISSING", Some(IpPreference::Auto))
             .is_err());
+    }
+
+    #[test]
+    fn test_ip_groups_routing_check_reconcile_and_conn_log() {
+        let rules = Arc::new(DomainRules::new(vec![]));
+        let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096));
+        let ip_rules = Arc::new(IpRules::new(vec![
+            crate::config::IpGroup {
+                name: "直连例外".into(),
+                outbound: "__direct__".into(),
+                cidrs: vec!["91.108.1.0/24".into()],
+                fallback: "direct".into(),
+            },
+            crate::config::IpGroup {
+                name: "Telegram".into(),
+                outbound: "N1".into(),
+                cidrs: vec![
+                    "149.154.160.0/20".into(),
+                    "2001:67c:4e8::/48".into(),
+                    "91.108.0.0/16".into(),
+                ],
+                fallback: "default".into(),
+            },
+        ]));
+        let st = AppState::new(
+            vec![dummy_node("N1"), dummy_node("N2")],
+            vec![],
+            vec![],
+            Some("N2".into()),
+            String::new(),
+            pool,
+            rules,
+            "br0".into(),
+            15353,
+            12345,
+            2334,
+            None,
+        )
+        .with_ip_rules(ip_rules, Some(12346));
+
+        // Direct exception
+        match st
+            .resolve_route(&TargetAddr::Ip("91.108.1.10".parse().unwrap(), 443))
+            .unwrap()
+        {
+            RouteDecision::Direct(g) => assert_eq!(g, "直连例外"),
+            _ => panic!("expected Direct for 91.108.1.10"),
+        }
+
+        // IPv4 & IPv6 Telegram match
+        match st
+            .resolve_route(&TargetAddr::Ip("149.154.167.91".parse().unwrap(), 443))
+            .unwrap()
+        {
+            RouteDecision::Proxy(n, g) => {
+                assert_eq!(n.tag, "N1");
+                assert_eq!(g, "Telegram");
+            }
+            _ => panic!("expected Proxy for 149.154.167.91"),
+        }
+        match st
+            .resolve_route(&TargetAddr::Ip("2001:67c:4e8::1".parse().unwrap(), 443))
+            .unwrap()
+        {
+            RouteDecision::Proxy(n, g) => {
+                assert_eq!(n.tag, "N1");
+                assert_eq!(g, "Telegram");
+            }
+            _ => panic!("expected Proxy for 2001:67c:4e8::1"),
+        }
+
+        // Diagnostic check_ip
+        let chk_proxy = st.check_ip("2001:67c:4e8::1").unwrap();
+        assert_eq!(chk_proxy.action, "proxy");
+        assert_eq!(chk_proxy.resolved_node.as_deref(), Some("N1"));
+        let chk_priv = st.check_ip("192.168.0.1").unwrap();
+        assert_eq!(chk_priv.action, "private_direct");
+        let chk_unmatched = st.check_ip("8.8.8.8").unwrap();
+        assert_eq!(chk_unmatched.action, "unmatched_direct");
+        assert!(st.check_ip("not-an-ip").is_err());
+
+        // Connection log records IP access
+        st.push_conn(
+            "tproxy",
+            "192.168.0.10".into(),
+            "149.154.167.91:443".into(),
+            "Telegram".into(),
+            "N1".into(),
+            "ok".into(),
+        );
+        let logs = st.recent_conns.read().unwrap();
+        assert_eq!(logs.back().unwrap().target, "149.154.167.91:443");
+        assert_eq!(logs.back().unwrap().group, "Telegram");
+        drop(logs);
+
+        // Reconcile ip_groups when bound node N1 is deleted
+        st.nodes.write().unwrap().retain(|n| n.tag != "N1");
+        let changed = st.reconcile_domain_groups();
+        assert_eq!(changed, 1);
+        let igs = st.ip_rules.get_groups();
+        assert_eq!(igs[1].outbound, "__default__");
     }
 }

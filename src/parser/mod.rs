@@ -54,16 +54,48 @@ https://user:pass@proxy.example.com:443#TestHttps";
         assert!(nodes2[3].tls_enabled);
     }
 
-    fn read_test_import_json() -> String {
-        std::fs::read_to_string("import.json")
-            .or_else(|_| std::fs::read_to_string("../import.json"))
-            .expect("read import.json or ../import.json")
+    fn sample_import_json() -> &'static str {
+        r#"{
+            "outbounds": [
+                {
+                    "type": "vless",
+                    "tag": "TestVless",
+                    "server": "1.2.3.4",
+                    "server_port": 443,
+                    "uuid": "11111111-1111-1111-1111-111111111111",
+                    "tls": {"enabled": true, "server_name": "example.com"}
+                },
+                {
+                    "type": "http",
+                    "tag": "TestHttp",
+                    "server": "2.3.4.5",
+                    "server_port": 8080,
+                    "username": "u",
+                    "password": "p"
+                },
+                {
+                    "type": "socks",
+                    "tag": "TestSocks",
+                    "server": "3.4.5.6",
+                    "server_port": 1080,
+                    "username": "u",
+                    "password": "p"
+                },
+                {
+                    "type": "hysteria2",
+                    "tag": "TestHy2",
+                    "server": "4.5.6.7",
+                    "server_port": 8443,
+                    "password": "secret",
+                    "tls": {"enabled": true, "server_name": "hy2.example.com"}
+                }
+            ]
+        }"#
     }
 
     #[test]
-    fn test_parse_workspace_import_json() {
-        let raw = read_test_import_json();
-        let nodes = parse_nodes_import(&raw).expect("parse import.json");
+    fn test_parse_sample_import_json() {
+        let nodes = parse_nodes_import(sample_import_json()).expect("parse sample import json");
         assert!(nodes.iter().any(|n| n.protocol == "vless"));
         assert!(nodes.iter().any(|n| n.protocol == "http"));
         assert!(nodes.iter().any(|n| n.protocol == "socks"));
@@ -72,8 +104,7 @@ https://user:pass@proxy.example.com:443#TestHttps";
 
     #[test]
     fn test_node_to_singbox_json_roundtrip() {
-        let raw = read_test_import_json();
-        let nodes = parse_nodes_import(&raw).expect("parse import.json");
+        let nodes = parse_nodes_import(sample_import_json()).expect("parse sample import json");
         for proto in ["vless", "http", "socks", "hysteria2"] {
             let n = nodes
                 .iter()
@@ -130,10 +161,10 @@ proxies:
     }
 
     #[test]
-    fn test_parse_workspace_import_json_via_subscription_parser() {
-        let raw = std::fs::read_to_string("import.json").expect("read import.json");
-        let nodes = parse_subscription_content(&raw).expect("parse import.json via sub parser");
-        assert!(!nodes.is_empty());
+    fn test_parse_sample_import_json_via_subscription_parser() {
+        let nodes = parse_subscription_content(sample_import_json())
+            .expect("parse sample import json via sub parser");
+        assert_eq!(nodes.len(), 4);
     }
 
     #[test]

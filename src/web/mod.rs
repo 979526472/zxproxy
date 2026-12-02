@@ -1,10 +1,13 @@
 mod templates;
 
-use crate::config::{DomainGroup, IpPreference, OutboundGroup, Subscription};
+use crate::config::{DomainGroup, IpGroup, IpPreference, OutboundGroup, Subscription};
 use crate::parser::{fetch_subscription_text, parse_nodes_import, parse_subscription_content};
 use crate::protocol::{normalize_speedtest_target, test_node_latency_with_target_and_pref};
 use crate::proxy::{run_urltest_for_group, AppState, ConnRecord, SpeedtestProgress};
-use crate::routing::{find_duplicate_domains, DuplicateDomain};
+use crate::routing::{
+    collect_invalid_cidrs, find_duplicate_cidrs, find_duplicate_domains, DuplicateCidr,
+    DuplicateDomain,
+};
 use crate::sys::{disable_tproxy, enable_tproxy, is_lan_ipv4, is_tproxy_enabled};
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -12,6 +15,19 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+
+fn apply_tproxy_rules(state: &AppState) -> Result<(), String> {
+    let v4_rules = state.ip_rules.tproxy_rules_v4();
+    let v6_rules = state.ip_rules.tproxy_rules_v6();
+    enable_tproxy(
+        &state.lan_if,
+        state.dns_port,
+        state.tcp_port,
+        state.tcp_v6_port,
+        &v4_rules,
+        &v6_rules,
+    )
+}
 
 const SESSION_COOKIE_NAME: &str = "zxproxy_sid";
 
@@ -57,6 +73,9 @@ struct StatusResponse {
     groups: Vec<DomainGroup>,
     duplicate_domains: Vec<DuplicateDomain>,
     total_domains: usize,
+    ip_groups: Vec<IpGroup>,
+    duplicate_cidrs: Vec<DuplicateCidr>,
+    total_cidrs: usize,
     recent_conns: Vec<ConnRecord>,
 }
 
@@ -118,6 +137,16 @@ fn default_check_mode() -> String {
 #[derive(Deserialize)]
 struct UpdateGroupsReq {
     groups: Vec<DomainGroup>,
+}
+
+#[derive(Deserialize)]
+struct UpdateIpGroupsReq {
+    ip_groups: Vec<IpGroup>,
+}
+
+#[derive(Deserialize)]
+struct CheckIpReq {
+    ip: String,
 }
 
 #[derive(Deserialize)]
@@ -564,6 +593,9 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
             let groups = state.rules.get_groups();
             let duplicate_domains = find_duplicate_domains(&groups);
             let total_domains = state.rules.total_domains();
+            let ip_groups = state.ip_rules.get_groups();
+            let duplicate_cidrs = find_duplicate_cidrs(&ip_groups);
+            let total_cidrs = state.ip_rules.total_cidrs();
             let recent: Vec<ConnRecord> = state
                 .recent_conns
                 .read()
@@ -599,6 +631,9 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                 groups,
                 duplicate_domains,
                 total_domains,
+                ip_groups,
+                duplicate_cidrs,
+                total_cidrs,
                 recent_conns: recent,
             };
             let json = serde_json::to_vec(&resp).unwrap_or_default();
@@ -1310,6 +1345,83 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                 .await
             }
         },
+        ("GET", "/api/ip-groups") => {
+            let ip_groups = state.ip_rules.get_groups();
+            let duplicates = find_duplicate_cidrs(&ip_groups);
+            let j =
+                serde_json::json!({"ip_groups": ip_groups, "duplicates": duplicates}).to_string();
+            write_response(&mut stream, "200 OK", "application/json", j.as_bytes()).await
+        }
+        ("POST", "/api/ip-groups") => match serde_json::from_slice::<UpdateIpGroupsReq>(body) {
+            Ok(req) => {
+                let invalid_cidrs = collect_invalid_cidrs(&req.ip_groups);
+                state.ip_rules.set_groups(req.ip_groups);
+                state.reconcile_domain_groups();
+                state.persist_state();
+                if state.tproxy_enabled.load(Ordering::Relaxed) {
+                    if let Err(msg) = apply_tproxy_rules(&state) {
+                        let actual = is_tproxy_enabled();
+                        state.tproxy_enabled.store(actual, Ordering::Relaxed);
+                        let j = serde_json::json!({"ok": false, "error": msg, "tproxy_enabled": actual}).to_string();
+                        return write_response(
+                            &mut stream,
+                            "500 Internal Server Error",
+                            "application/json",
+                            j.as_bytes(),
+                        )
+                        .await;
+                    }
+                }
+                let saved = state.ip_rules.get_groups();
+                let duplicates = find_duplicate_cidrs(&saved);
+                let j = serde_json::json!({
+                    "ok": true,
+                    "ip_groups": saved,
+                    "duplicates": duplicates,
+                    "invalid_cidrs": invalid_cidrs
+                })
+                .to_string();
+                write_response(&mut stream, "200 OK", "application/json", j.as_bytes()).await
+            }
+            Err(e) => {
+                let j = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+                write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    j.as_bytes(),
+                )
+                .await
+            }
+        },
+        ("POST", "/api/check-ip") => match serde_json::from_slice::<CheckIpReq>(body) {
+            Ok(req) => match state.check_ip(&req.ip) {
+                Ok(res) => {
+                    let j = serde_json::json!({"ok": true, "result": res}).to_string();
+                    write_response(&mut stream, "200 OK", "application/json", j.as_bytes()).await
+                }
+                Err(msg) => {
+                    let j = serde_json::json!({"ok": false, "error": msg}).to_string();
+                    write_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        j.as_bytes(),
+                    )
+                    .await
+                }
+            },
+            Err(e) => {
+                let j = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+                write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    j.as_bytes(),
+                )
+                .await
+            }
+        },
         ("POST", "/api/check-domain") => match serde_json::from_slice::<CheckDomainReq>(body) {
             Ok(req) => match state.check_domain(&req.domain) {
                 Ok(res) => {
@@ -1341,7 +1453,7 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
         ("POST", "/api/tproxy") => match serde_json::from_slice::<TproxyReq>(body) {
             Ok(req) => {
                 if req.enabled {
-                    match enable_tproxy(&state.lan_if, state.dns_port, state.tcp_port) {
+                    match apply_tproxy_rules(&state) {
                         Ok(()) => {
                             let actual = is_tproxy_enabled();
                             state.tproxy_enabled.store(actual, Ordering::Relaxed);
@@ -1505,5 +1617,59 @@ mod tests {
         )
         .await;
         assert!(resp_404.starts_with("HTTP/1.1 404 Not Found\r\n"));
+    }
+
+    #[tokio::test]
+    async fn test_ip_groups_api_and_check_ip() {
+        let state = make_test_state();
+        let parsed = parse_nodes_import("socks://127.0.0.1:1080#N1").unwrap();
+        assert!(!parsed.is_empty());
+        state.nodes.write().unwrap().extend(parsed);
+        let sid = state.create_session();
+
+        let body = serde_json::json!({
+            "ip_groups": [{
+                "name": "Telegram",
+                "outbound": "__default__",
+                "cidrs": ["149.154.160.0/20", "2001:67c:4e8::/48", "invalid-text", "999.999.1.1/24"],
+                "fallback": "direct"
+            }]
+        })
+        .to_string();
+
+        let post_req = format!(
+            "POST /api/ip-groups HTTP/1.1\r\nHost: localhost\r\nCookie: {}={}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            SESSION_COOKIE_NAME,
+            sid,
+            body.len(),
+            body
+        );
+        let resp_post = send_raw_http(Arc::clone(&state), &post_req).await;
+        assert!(resp_post.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp_post.contains("\"ok\":true"));
+        assert!(resp_post.contains("invalid-text"));
+        assert!(resp_post.contains("999.999.1.1/24"));
+        assert_eq!(state.ip_rules.total_cidrs(), 2);
+
+        let chk_body = serde_json::json!({"ip": "2001:67c:4e8::5"}).to_string();
+        let chk_req = format!(
+            "POST /api/check-ip HTTP/1.1\r\nHost: localhost\r\nCookie: {}={}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            SESSION_COOKIE_NAME,
+            sid,
+            chk_body.len(),
+            chk_body
+        );
+        let resp_chk = send_raw_http(Arc::clone(&state), &chk_req).await;
+        assert!(resp_chk.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp_chk.contains("\"action\":\"proxy\""));
+        assert!(resp_chk.contains("Telegram"));
+
+        let get_req = format!(
+            "GET /api/ip-groups HTTP/1.1\r\nHost: localhost\r\nCookie: {}={}\r\n\r\n",
+            SESSION_COOKIE_NAME, sid
+        );
+        let resp_get = send_raw_http(Arc::clone(&state), &get_req).await;
+        assert!(resp_get.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp_get.contains("149.154.160.0/20"));
     }
 }

@@ -1,0 +1,313 @@
+let IP_GROUPS_DIRTY = false;
+
+const IP_PRESETS = {
+  telegram: {
+    name: 'Telegram',
+    outbound: '__default__',
+    cidrs: [
+      '109.239.140.0/24',
+      '149.154.160.0/20',
+      '2001:67c:4e8::/48',
+      '2001:b28:f23c::/47',
+      '2001:b28:f23f::/48',
+      '2a0a:f280::/29',
+      '5.28.192.0/18',
+      '91.108.0.0/16'
+    ]
+  }
+};
+
+async function checkIp() {
+  const raw = document.getElementById('chk-ip').value.trim();
+  if (!raw) return toast('请输入要诊断的 IPv4 或 IPv6 地址', 'err');
+  const box = document.getElementById('chk-ip-result');
+  try {
+    const r = await api('/api/check-ip', {method:'POST', body: JSON.stringify({ip: raw})});
+    const notices = [];
+    if (!STATE.tproxy_enabled) {
+      notices.push('⚠️ 当前全局透明代理<b>未开启</b>：以下为规则预演，当前仅手动代理 (:2334) 生效；开启顶部「透明代理」后局域网设备才会自动按此分流。');
+    }
+    if (IP_GROUPS_DIRTY) {
+      notices.push('💡 检测到未保存的 IP 规则修改，当前诊断基于已保存规则，请先点击下方「💾 保存 IP 规则」。');
+    }
+    box.className = STATE.tproxy_enabled ? 'banner info' : 'banner warn';
+    box.style.display = 'block';
+    box.innerHTML = `
+      ${notices.length ? `<div style="margin-bottom:6px;line-height:1.5;">${notices.join('<br>')}</div>` : ''}
+      <div><b>${esc(r.ip)}</b> · ${esc(r.configured_outbound)}</div>
+      <div style="margin-top:4px;">${esc(r.summary)}</div>
+      <div class="muted" style="margin-top:4px;font-size:12px;">实际走线：${esc(r.traffic_path)}</div>
+    `;
+  } catch (e) {
+    box.className = 'banner err';
+    box.style.display = 'block';
+    box.innerHTML = esc(e.message);
+  }
+}
+
+function buildOutboundOptions(selectedVal) {
+  let html = `<option value="__default__" ${selectedVal === '__default__' ? 'selected' : ''}>跟随默认节点</option>`;
+  html += `<option value="__direct__" ${selectedVal === '__direct__' ? 'selected' : ''}>直连 DIRECT（硬件高速出口）</option>`;
+  for (const g of (STATE.outbound_groups || [])) {
+    const v = 'group:' + g.name;
+    html += `<option value="${esc(v)}" ${selectedVal === v ? 'selected' : ''}>组合: ${esc(g.name)}</option>`;
+  }
+  for (const n of (STATE.nodes || []).filter(x => x.supported)) {
+    html += `<option value="${esc(n.tag)}" ${selectedVal === n.tag ? 'selected' : ''}>节点: ${esc(n.tag)}</option>`;
+  }
+  return html;
+}
+
+function describeOutbound(val) {
+  if (!val || val === '__direct__') return {label: '直连 DIRECT（硬件高速）', cls: 'ok'};
+  if (val === '__default__') return {label: '跟随默认节点', cls: 'pri'};
+  if (val.startsWith('group:')) {
+    const gName = val.slice(6);
+    const exists = (STATE.outbound_groups || []).some(g => g.name === gName);
+    return exists ? {label: '组合: ' + gName, cls: 'pri'} : {label: '组合已失效 · 回退直连', cls: 'warn'};
+  }
+  const exists = (STATE.nodes || []).some(n => n.tag === val && n.supported);
+  return exists ? {label: '节点: ' + val, cls: 'pri'} : {label: '节点已失效 · 回退直连', cls: 'warn'};
+}
+
+function isValidIpv4(ip) {
+  const parts = ip.split('.');
+  if (parts.length !== 4) return false;
+  return parts.every(p => /^\d{1,3}$/.test(p) && Number(p) >= 0 && Number(p) <= 255 && (p.length === 1 || !p.startsWith('0')));
+}
+
+function isValidIpv6(ip) {
+  if (!ip || ip.includes(':::') || (ip.match(/::/g) || []).length > 1) return false;
+  if (!/^[0-9a-fA-F:]+$/.test(ip)) return false;
+  const sides = ip.split('::');
+  if (sides.length === 1) {
+    const segs = sides[0].split(':');
+    return segs.length === 8 && segs.every(s => /^[0-9a-fA-F]{1,4}$/.test(s));
+  }
+  const left = sides[0] ? sides[0].split(':') : [];
+  const right = sides[1] ? sides[1].split(':') : [];
+  if (left.length + right.length >= 8) return false;
+  return [...left, ...right].every(s => /^[0-9a-fA-F]{1,4}$/.test(s));
+}
+
+function isValidIpOrCidr(raw) {
+  const s = (raw || '').trim();
+  if (!s) return false;
+  const slashIdx = s.indexOf('/');
+  if (slashIdx === -1) {
+    return isValidIpv4(s) || isValidIpv6(s);
+  }
+  if (s.indexOf('/', slashIdx + 1) !== -1) return false;
+  const addr = s.slice(0, slashIdx).trim();
+  const prefixStr = s.slice(slashIdx + 1).trim();
+  if (!/^\d{1,3}$/.test(prefixStr)) return false;
+  const prefix = Number(prefixStr);
+  if (isValidIpv4(addr)) return prefix >= 0 && prefix <= 32;
+  if (isValidIpv6(addr)) return prefix >= 0 && prefix <= 128;
+  return false;
+}
+
+function collectInvalidCidrsFromGroups(groups) {
+  const invalid = [];
+  for (const g of (groups || [])) {
+    for (const c of (g.cidrs || [])) {
+      const t = (c || '').trim();
+      if (t && !isValidIpOrCidr(t) && !invalid.includes(t)) {
+        invalid.push(t);
+      }
+    }
+  }
+  return invalid;
+}
+
+function updateIgDirtyUI() {
+  const warn = document.getElementById('ig-dirty-warn');
+  const btn = document.getElementById('btn-save-ig');
+  if (warn) warn.style.display = IP_GROUPS_DIRTY ? 'flex' : 'none';
+  if (btn) btn.textContent = IP_GROUPS_DIRTY ? '💾 保存 IP 规则 *' : '💾 保存 IP 规则';
+}
+
+function renderIpGroups(s) {
+  const groups = s.ip_groups || [];
+  document.getElementById('ig-count-badge').textContent = groups.length;
+  updateIgDirtyUI();
+  const dupWarn = document.getElementById('dup-cidr-warn');
+  if (s.duplicate_cidrs && s.duplicate_cidrs.length) {
+    dupWarn.style.display = 'flex';
+    dupWarn.textContent = `⚠️ 检测到 ${s.duplicate_cidrs.length} 个重复 CIDR（如 ${s.duplicate_cidrs[0].cidr}），将按序号从上到下的第一条规则生效。`;
+  } else {
+    dupWarn.style.display = 'none';
+  }
+  const invWarn = document.getElementById('invalid-cidr-warn');
+  const invalidList = collectInvalidCidrsFromGroups(groups);
+  if (invWarn) {
+    if (invalidList.length) {
+      invWarn.style.display = 'flex';
+      invWarn.textContent = `⚠️ 检测到 ${invalidList.length} 条无效 IP/CIDR（如 "${invalidList[0]}"），建议编辑删除；若未删除，保存时将自动排除。`;
+    } else {
+      invWarn.style.display = 'none';
+    }
+  }
+  const box = document.getElementById('ig-list');
+  if (!groups.length) {
+    box.innerHTML = '<div class="muted">当前暂无代理 IP 分组，所有纯 IP 流量均走硬件直连；可点击上方「+ 新建分组」或「+ Telegram」。</div>';
+    return;
+  }
+  box.innerHTML = groups.map((g, idx) => {
+    const cidrs = g.cidrs || [];
+    const ob = describeOutbound(g.outbound);
+    const previewLimit = 6;
+    const chips = cidrs.slice(0, previewLimit).map(c => `<span class="dg-chip" title="${esc(c)}">${esc(c)}</span>`).join('');
+    const moreChip = cidrs.length > previewLimit ? `<span class="dg-chip more">+${cidrs.length - previewLimit} 条</span>` : '';
+    return `
+    <div class="item-card">
+      <div class="item-top">
+        <div class="item-head-main" style="display:flex;align-items:center;gap:6px;">
+          <span class="badge">#${idx + 1}</span>
+          <div class="item-name" title="${esc(g.name)}">${esc(g.name)}</div>
+        </div>
+        <div class="item-badges">
+          <span class="badge">${cidrs.length} 条 CIDR</span>
+        </div>
+      </div>
+      <div class="node-info">
+        <div class="node-line">
+          <span class="node-key">出站</span>
+          <span class="badge ${ob.cls}" style="max-width:100%;overflow:hidden;text-overflow:ellipsis;">${esc(ob.label)}</span>
+        </div>
+        <div class="node-line">
+          <span class="node-key">回退</span>
+          <span class="badge">${g.fallback === 'default' ? '默认节点' : '直连'}</span>
+        </div>
+        <div class="dg-chips">
+          ${cidrs.length ? chips + moreChip : '<span class="muted" style="font-size:12px;">暂无 CIDR，点击「编辑」添加</span>'}
+        </div>
+      </div>
+      <div class="item-actions">
+        <button class="sm sec" onclick="moveIg(${idx},-1)" ${idx === 0 ? 'disabled' : ''} title="提高优先级">↑ 上移</button>
+        <button class="sm sec" onclick="moveIg(${idx},1)" ${idx === groups.length - 1 ? 'disabled' : ''} title="降低优先级">↓ 下移</button>
+        <button class="sm pri" onclick="openIgModal(${idx})">编辑</button>
+        <button class="sm danger" onclick="removeIg(${idx})">删除</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function updateIgEditCount() {
+  const lines = document.getElementById('ig-edit-cidrs').value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  const invalid = lines.filter(l => !isValidIpOrCidr(l));
+  document.getElementById('ig-edit-cnt').textContent = invalid.length
+    ? `${lines.length} 条规则（${invalid.length} 条无效）`
+    : `${lines.length} 条规则`;
+  const warn = document.getElementById('ig-edit-invalid-warn');
+  if (warn) {
+    if (invalid.length) {
+      warn.style.display = 'block';
+      const preview = invalid.slice(0, 3).map(x => `"${esc(x)}"`).join('、');
+      const more = invalid.length > 3 ? ` 等 ${invalid.length} 条` : '';
+      warn.innerHTML = `⚠️ 发现无效条目：${preview}${more}。请删除或修正为合法 IPv4/IPv6 或 CIDR；若未删除，保存时将自动排除。`;
+    } else {
+      warn.style.display = 'none';
+    }
+  }
+}
+
+function openIgModal(idx) {
+  const isNew = idx == null || idx < 0;
+  const g = isNew ? {name: '', outbound: '__default__', cidrs: [], fallback: 'direct'} : STATE.ip_groups[idx];
+  document.getElementById('modal-ig-title').textContent = isNew ? '新建 IP 分组' : '编辑 IP 分组';
+  document.getElementById('ig-edit-idx').value = isNew ? '-1' : String(idx);
+  document.getElementById('ig-edit-name').value = g.name || '';
+  const sel = document.getElementById('ig-edit-outbound');
+  sel.innerHTML = buildOutboundOptions(g.outbound || '__default__');
+  sel.value = g.outbound || '__default__';
+  document.getElementById('ig-edit-fallback').value = g.fallback === 'default' ? 'default' : 'direct';
+  document.getElementById('ig-edit-cidrs').value = (g.cidrs || []).join('\n');
+  updateIgEditCount();
+  openModal('modal-ig');
+}
+
+function saveIgModal() {
+  const idx = parseInt(document.getElementById('ig-edit-idx').value, 10);
+  const name = document.getElementById('ig-edit-name').value.trim();
+  if (!name) return toast('请输入分组名称', 'err');
+  const outbound = document.getElementById('ig-edit-outbound').value;
+  const fallback = document.getElementById('ig-edit-fallback').value === 'default' ? 'default' : 'direct';
+  const cidrs = document.getElementById('ig-edit-cidrs').value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  STATE.ip_groups = STATE.ip_groups || [];
+  if (idx < 0 || idx >= STATE.ip_groups.length) {
+    STATE.ip_groups.push({name, outbound, cidrs, fallback});
+  } else {
+    STATE.ip_groups[idx] = {name, outbound, cidrs, fallback};
+  }
+  IP_GROUPS_DIRTY = true;
+  closeModal('modal-ig');
+  renderIpGroups(STATE);
+  toast('已暂存修改，请点击「保存 IP 规则」使其生效');
+}
+
+function moveIg(idx, delta) {
+  const j = idx + delta;
+  if (j < 0 || j >= STATE.ip_groups.length) return;
+  const tmp = STATE.ip_groups[idx];
+  STATE.ip_groups[idx] = STATE.ip_groups[j];
+  STATE.ip_groups[j] = tmp;
+  IP_GROUPS_DIRTY = true;
+  renderIpGroups(STATE);
+}
+
+function removeIg(idx) {
+  const name = STATE.ip_groups[idx]?.name || '';
+  if (!confirm(`确定删除 IP 分组「${name}」？`)) return;
+  STATE.ip_groups.splice(idx, 1);
+  IP_GROUPS_DIRTY = true;
+  renderIpGroups(STATE);
+}
+
+function addIpPreset(key) {
+  const p = IP_PRESETS[key];
+  if (!p) return;
+  STATE.ip_groups = STATE.ip_groups || [];
+  STATE.ip_groups.push({name: p.name, outbound: p.outbound, cidrs: [...p.cidrs], fallback: 'direct'});
+  IP_GROUPS_DIRTY = true;
+  renderIpGroups(STATE);
+  toast(`已添加「${p.name}」，请记得点击「保存 IP 规则」`);
+}
+
+function addCustomIpGroup() {
+  openIgModal(-1);
+}
+
+async function saveIpGroups() {
+  try {
+    const res = await api('/api/ip-groups', {method:'POST', body: JSON.stringify({ip_groups: STATE.ip_groups || []})});
+    if (res && Array.isArray(res.ip_groups)) {
+      STATE.ip_groups = res.ip_groups;
+    }
+    IP_GROUPS_DIRTY = false;
+    if (res && res.invalid_cidrs && res.invalid_cidrs.length) {
+      toast(`已保存，并自动排除 ${res.invalid_cidrs.length} 条无效 IP/CIDR`, 'warn');
+    } else {
+      toast('IP 规则已保存并生效');
+    }
+    renderIpGroups(STATE);
+    refreshStatus();
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+window.addEventListener('beforeunload', e => {
+  if (IP_GROUPS_DIRTY) {
+    e.preventDefault();
+    e.returnValue = '';
+  }
+});
+
+bootPage(
+  s => {
+    const igBox = document.getElementById('ig-list');
+    if (!IP_GROUPS_DIRTY && !isInteractingInside(igBox)) {
+      renderIpGroups(s);
+    }
+  },
+  () => !IP_GROUPS_DIRTY
+);

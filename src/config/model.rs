@@ -452,35 +452,47 @@ pub struct OutboundGroup {
     pub last_tested_unix: u64,
 }
 
+fn parse_keywords(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect()
+}
+
+fn normalize_keywords_str(raw: &str) -> String {
+    raw.split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 impl OutboundGroup {
     pub fn matches_dynamic(&self, node: &ProxyNode) -> bool {
         if !node.supported {
             return false;
         }
         let sub_f = self.dyn_sub_id.trim();
-        let name_f = self.dyn_name_keyword.trim();
-        let host_f = self.dyn_host_keyword.trim();
-        if sub_f.is_empty() && name_f.is_empty() && host_f.is_empty() {
+        let name_kws = parse_keywords(&self.dyn_name_keyword);
+        let host_kws = parse_keywords(&self.dyn_host_keyword);
+        if sub_f.is_empty() && name_kws.is_empty() && host_kws.is_empty() {
             return false;
         }
         if !sub_f.is_empty() && node.source_sub.as_deref() != Some(sub_f) {
             return false;
         }
-        if !name_f.is_empty()
-            && !node
-                .tag
-                .to_ascii_lowercase()
-                .contains(&name_f.to_ascii_lowercase())
-        {
-            return false;
+        if !name_kws.is_empty() {
+            let tag_lower = node.tag.to_ascii_lowercase();
+            if !name_kws.iter().any(|kw| tag_lower.contains(kw)) {
+                return false;
+            }
         }
-        if !host_f.is_empty()
-            && !node
-                .server
-                .to_ascii_lowercase()
-                .contains(&host_f.to_ascii_lowercase())
-        {
-            return false;
+        if !host_kws.is_empty() {
+            let srv_lower = node.server.to_ascii_lowercase();
+            if !host_kws.iter().any(|kw| srv_lower.contains(kw)) {
+                return false;
+            }
         }
         true
     }
@@ -511,8 +523,8 @@ pub fn normalize_outbound_group(mut g: OutboundGroup) -> OutboundGroup {
         g.auto_prune_deleted = false;
     }
     g.dyn_sub_id = g.dyn_sub_id.trim().to_string();
-    g.dyn_name_keyword = g.dyn_name_keyword.trim().to_string();
-    g.dyn_host_keyword = g.dyn_host_keyword.trim().to_string();
+    g.dyn_name_keyword = normalize_keywords_str(&g.dyn_name_keyword);
+    g.dyn_host_keyword = normalize_keywords_str(&g.dyn_host_keyword);
     g.dyn_update_trigger = if g.dyn_update_trigger == "specific_sub" {
         "specific_sub".to_string()
     } else {
@@ -557,6 +569,8 @@ pub struct SavedState {
     pub nodes: Vec<ProxyNode>,
     pub groups: Vec<DomainGroup>,
     #[serde(default)]
+    pub ip_groups: Vec<IpGroup>,
+    #[serde(default)]
     pub outbound_groups: Vec<OutboundGroup>,
     #[serde(default)]
     pub subscriptions: Vec<Subscription>,
@@ -574,6 +588,18 @@ pub struct DomainGroup {
     /// "__default__", "__direct__", "group:<outbound_group_name>", or a specific node tag
     pub outbound: String,
     pub domains: Vec<String>,
+    /// Fallback when bound node is deleted or bound outbound group is empty/missing:
+    /// "direct" (default) | "default"
+    #[serde(default = "default_dg_fallback")]
+    pub fallback: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpGroup {
+    pub name: String,
+    /// "__default__", "__direct__", "group:<outbound_group_name>", or a specific node tag
+    pub outbound: String,
+    pub cidrs: Vec<String>,
     /// Fallback when bound node is deleted or bound outbound group is empty/missing:
     /// "direct" (default) | "default"
     #[serde(default = "default_dg_fallback")]
@@ -1025,5 +1051,23 @@ mod tests {
         g.dyn_name_keyword.clear();
         g.dyn_host_keyword.clear();
         assert!(!g.matches_dynamic(&node));
+
+        // Comma-separated multiple keywords (OR within field, AND across fields)
+        g.dyn_name_keyword = "jp, HK , sg".into();
+        g.dyn_host_keyword = "other.net, EXAMPLE.COM".into();
+        assert!(g.matches_dynamic(&node));
+
+        g.dyn_host_keyword = "other.net, another.org".into();
+        assert!(!g.matches_dynamic(&node));
+
+        // Only commas / whitespace should not match anything
+        g.dyn_name_keyword = " , , ".into();
+        g.dyn_host_keyword = " , ".into();
+        assert!(!g.matches_dynamic(&node));
+
+        // Normalization cleans up extra spaces and empty comma segments
+        let norm = normalize_outbound_group(g);
+        assert_eq!(norm.dyn_name_keyword, "");
+        assert_eq!(norm.dyn_host_keyword, "");
     }
 }

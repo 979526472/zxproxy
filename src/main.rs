@@ -7,7 +7,7 @@ mod sys;
 mod web;
 
 use proxy::AppState;
-use routing::{dns, DomainRules, FakeIpPool};
+use routing::{dns, DomainRules, FakeIpPool, IpRules};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -134,6 +134,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (
         nodes,
         groups,
+        ip_groups,
         outbound_groups,
         subscriptions,
         saved_active,
@@ -143,16 +144,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ) = if let Some(ref sp) = state_path {
         if let Some(st) = config::load_saved_state(sp) {
             eprintln!(
-                    "[state] restored {} nodes, {} outbound groups, {} subscriptions, {} domain groups from {}",
+                    "[state] restored {} nodes, {} outbound groups, {} subscriptions, {} domain groups, {} ip groups from {}",
                     st.nodes.len(),
                     st.outbound_groups.len(),
                     st.subscriptions.len(),
                     st.groups.len(),
+                    st.ip_groups.len(),
                     sp
                 );
             (
                 st.nodes,
                 st.groups,
+                st.ip_groups,
                 st.outbound_groups,
                 st.subscriptions,
                 Some(st.active_node_tag),
@@ -166,6 +169,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 loaded.domain_groups,
                 Vec::new(),
                 Vec::new(),
+                Vec::new(),
                 None,
                 String::new(),
                 "google".to_string(),
@@ -176,6 +180,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (
             loaded.nodes,
             loaded.domain_groups,
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             None,
@@ -198,6 +203,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096));
     let rules = Arc::new(DomainRules::new(groups));
+    let ip_rules = Arc::new(IpRules::new(ip_groups));
 
     // Pin Tokio worker threads to 2 (exact match for Dual Cortex-A53)
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -237,20 +243,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         };
 
-        let state = Arc::new(AppState::new(
-            nodes,
-            outbound_groups,
-            subscriptions,
-            saved_active,
-            saved_pw_hash,
-            Arc::clone(&pool),
-            Arc::clone(&rules),
-            lan_if.clone(),
-            dns_bound.port(),
-            tproxy_bound.port(),
-            mixed_bound.port(),
-            state_path,
-        ));
+        let tproxy_v6_listener = (1..=16u16)
+            .filter_map(|off| tproxy_bound.port().checked_add(off))
+            .find_map(|p| {
+                sys::bind_tcp_v6_only(p).ok().and_then(|std_l| {
+                    tokio::net::TcpListener::from_std(std_l)
+                        .ok()
+                        .map(|l| (l, p))
+                })
+            });
+        let tcp_v6_port = tproxy_v6_listener.as_ref().map(|(_, p)| *p);
+
+        let state = Arc::new(
+            AppState::new(
+                nodes,
+                outbound_groups,
+                subscriptions,
+                saved_active,
+                saved_pw_hash,
+                Arc::clone(&pool),
+                Arc::clone(&rules),
+                lan_if.clone(),
+                dns_bound.port(),
+                tproxy_bound.port(),
+                mixed_bound.port(),
+                state_path,
+            )
+            .with_ip_rules(ip_rules, tcp_v6_port),
+        );
         state.set_speedtest_target(&saved_speedtest_target);
         state.set_ip_preference(saved_ip_preference);
 
@@ -266,6 +286,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("[tproxy] fatal: {}", e);
             }
         });
+
+        let tproxy_v6_task = tproxy_v6_listener.map(|(l, _)| {
+            let st_tproxy6 = Arc::clone(&state);
+            tokio::spawn(async move {
+                if let Err(e) = proxy::run_transparent_proxy(l, st_tproxy6).await {
+                    eprintln!("[tproxy6] fatal: {}", e);
+                }
+            })
+        });
+        let _ = &tproxy_v6_task;
 
         let st_mixed = Arc::clone(&state);
         let mixed_task = tokio::spawn(async move {

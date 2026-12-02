@@ -1,0 +1,90 @@
+{% extends "base.html" %}
+{% block title %}代理 IP - zxproxy 路由代理控制台{% endblock %}
+
+{% block content %}
+<section id="tab-ip-groups" class="view active">
+  <div class="card">
+    <div class="card-head">
+      <div class="card-title">🔍 IP 分流诊断 <span class="badge">支持 IPv4 / IPv6</span></div>
+      <span class="muted" style="font-size:12px;">同时支持透明代理（IPv4/IPv6 REDIRECT）及手动代理 :2334（HTTP/SOCKS5）</span>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <input type="text" id="chk-ip" placeholder="输入 IPv4 或 IPv6 地址，如 149.154.167.91 或 2001:67c:4e8::1" style="flex:1;min-width:220px;" onkeydown="if(event.key==='Enter')checkIp()">
+      <button class="pri" onclick="checkIp()">诊断</button>
+    </div>
+    <div id="chk-ip-result" style="margin-top:10px;display:none;" class="banner info"></div>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <div class="card-title">🌐 代理 IP / CIDR 配置 <span class="badge" id="ig-count-badge">0</span></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="sec" onclick="addCustomIpGroup()">+ 新建分组</button>
+        <button id="btn-save-ig" class="pri" onclick="saveIpGroups()">💾 保存 IP 规则</button>
+      </div>
+    </div>
+    <div id="ig-dirty-warn" class="banner warn" style="display:none;">
+      <span>⚠️ 当前有未保存的 IP 规则修改，点击「保存 IP 规则」后生效。</span>
+      <button class="sm pri" onclick="saveIpGroups()">立即保存</button>
+    </div>
+    <div id="dup-cidr-warn" class="banner warn" style="display:none;"></div>
+    <div id="invalid-cidr-warn" class="banner err" style="display:none;"></div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;align-items:center;">
+      <span class="muted" style="font-size:12px;">快速预设：</span>
+      <button class="sec sm" onclick="addIpPreset('telegram')">+ Telegram</button>
+    </div>
+    <div class="muted" style="font-size:12px;margin-bottom:12px;">
+      按序号从上到下 CIDR 位掩码匹配（支持 IPv4 / IPv6 网段及单 IP，规则常驻内存，建议保持少量精准网段）。命中后代理其 TCP 流量（UDP/443 QUIC 自动回落 TCP）；未命中或设为直连的流量 100% 走原厂硬件高速通道。
+    </div>
+    <div id="ig-list" class="list-cards"></div>
+  </div>
+</section>
+{% endblock %}
+
+{% block modals %}
+<!-- 代理 IP 分组编辑模态框 -->
+<div id="modal-ig" class="modal-mask">
+  <div class="modal">
+    <div class="modal-head">
+      <span id="modal-ig-title">编辑 IP 分组</span>
+      <button class="sm sec" onclick="closeModal('modal-ig')">✕</button>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="ig-edit-idx">
+      <div class="row2">
+        <div class="field">
+          <label>分组名称</label>
+          <input type="text" id="ig-edit-name" placeholder="例如：Telegram">
+        </div>
+        <div class="field">
+          <label>出站方式</label>
+          <select id="ig-edit-outbound"></select>
+        </div>
+      </div>
+      <div class="field">
+        <label>节点被删除或组合为空时的回退策略</label>
+        <select id="ig-edit-fallback">
+          <option value="direct">自动回退为直连（硬件高速出口）</option>
+          <option value="default">自动切换为默认节点（若全部节点已删仍自动直连）</option>
+        </select>
+      </div>
+      <div class="field">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <label>IP / CIDR 列表（每行一个 IPv4/IPv6 CIDR 或单 IP）</label>
+          <span class="muted" id="ig-edit-cnt" style="font-size:11px;">0 条规则</span>
+        </div>
+        <textarea id="ig-edit-cidrs" rows="10" placeholder="149.154.160.0/20&#10;91.108.0.0/16&#10;2001:67c:4e8::/48" oninput="updateIgEditCount()"></textarea>
+        <div id="ig-edit-invalid-warn" class="banner err" style="display:none;margin-top:8px;font-size:12px;"></div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="sec" onclick="closeModal('modal-ig')">取消</button>
+      <button class="pri" onclick="saveIgModal()">确定</button>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="/assets/pages/ip_groups.js?v={{ asset_version }}"></script>
+{% endblock %}

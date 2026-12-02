@@ -43,6 +43,13 @@ struct DomainGroupsTemplate {
     asset_version: &'static str,
 }
 
+#[derive(Template)]
+#[template(path = "pages/ip_groups.html")]
+struct IpGroupsTemplate {
+    active_tab: &'static str,
+    asset_version: &'static str,
+}
+
 /// Returns whether the given request path corresponds to an authenticated UI page.
 pub fn is_page_route(path: &str) -> bool {
     matches!(
@@ -53,6 +60,7 @@ pub fn is_page_route(path: &str) -> bool {
             | "/nodes"
             | "/outbound-groups"
             | "/domain-groups"
+            | "/ip-groups"
     )
 }
 
@@ -85,6 +93,11 @@ pub fn render_page(path: &str) -> Option<String> {
         .render(),
         "/domain-groups" => DomainGroupsTemplate {
             active_tab: "domain-groups",
+            asset_version: ASSET_VERSION,
+        }
+        .render(),
+        "/ip-groups" => IpGroupsTemplate {
+            active_tab: "ip-groups",
             asset_version: ASSET_VERSION,
         }
         .render(),
@@ -135,6 +148,10 @@ pub fn lookup_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
             "application/javascript; charset=utf-8",
             include_bytes!("assets/pages/domain_groups.js"),
         )),
+        "/assets/pages/ip_groups.js" => Some((
+            "application/javascript; charset=utf-8",
+            include_bytes!("assets/pages/ip_groups.js"),
+        )),
         _ => None,
     }
 }
@@ -152,6 +169,7 @@ mod tests {
         assert!(is_page_route("/nodes"));
         assert!(is_page_route("/outbound-groups"));
         assert!(is_page_route("/domain-groups"));
+        assert!(is_page_route("/ip-groups"));
         assert!(!is_page_route("/login"));
         assert!(!is_page_route("/api/status"));
         assert!(!is_page_route("/assets/app.css"));
@@ -196,6 +214,12 @@ mod tests {
                 "id=\"tab-domain-groups\"",
                 "/assets/pages/domain_groups.js",
                 "href=\"/domain-groups\"",
+            ),
+            (
+                "/ip-groups",
+                "id=\"tab-ip-groups\"",
+                "/assets/pages/ip_groups.js",
+                "href=\"/ip-groups\"",
             ),
         ];
 
@@ -255,6 +279,7 @@ mod tests {
             "/assets/pages/nodes.js",
             "/assets/pages/outbound_groups.js",
             "/assets/pages/domain_groups.js",
+            "/assets/pages/ip_groups.js",
         ] {
             let (ct, bytes) =
                 lookup_asset(js_path).unwrap_or_else(|| panic!("asset {} must exist", js_path));

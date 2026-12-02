@@ -14,9 +14,14 @@ STOP_FLAG="/var/zxproxy.stop"
 HOOK_FILE="/Plugin/dlspeed_rt/dlspeed_monitor.sh"
 
 cleanup_tproxy() {
-    while iptables -t nat -D PREROUTING -i br0 -j ZXPROXY 2>/dev/null; do :; done
-    iptables -t nat -F ZXPROXY 2>/dev/null
-    iptables -t nat -X ZXPROXY 2>/dev/null
+    for bin in iptables ip6tables; do
+        while $bin -t nat -D PREROUTING -i br0 -j ZXPROXY 2>/dev/null; do :; done
+        $bin -t nat -F ZXPROXY 2>/dev/null
+        $bin -t nat -X ZXPROXY 2>/dev/null
+        while $bin -D FORWARD -i br0 -j ZXPROXY_FWD 2>/dev/null; do :; done
+        $bin -F ZXPROXY_FWD 2>/dev/null
+        $bin -X ZXPROXY_FWD 2>/dev/null
+    done
     while iptables -D FORWARD -i br0 -p udp -d 198.19.240.0/20 --dport 443 -j REJECT 2>/dev/null; do :; done
 }
 

@@ -231,7 +231,8 @@ function handleLegacyHashRedirect() {
     'subscriptions': '/subscriptions',
     'nodes': '/nodes',
     'outbound-groups': '/outbound-groups',
-    'domain-groups': '/domain-groups'
+    'domain-groups': '/domain-groups',
+    'ip-groups': '/ip-groups'
   };
   if (routes[raw]) {
     window.location.replace(routes[raw]);

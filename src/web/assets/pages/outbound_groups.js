@@ -54,16 +54,25 @@ function onOgSchedChange() {
   document.getElementById('og-sched-val-box').style.display = m === 'interval' ? 'flex' : 'none';
   document.getElementById('og-sched-daily-box').style.display = m === 'daily' ? 'flex' : 'none';
 }
+function parseKeywords(raw) {
+  return (raw || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+}
 function previewDynNodes() {
   const subId = document.getElementById('og-dyn-sub').value;
-  const nkw = document.getElementById('og-dyn-name-kw').value.trim().toLowerCase();
-  const hkw = document.getElementById('og-dyn-host-kw').value.trim().toLowerCase();
+  const nKws = parseKeywords(document.getElementById('og-dyn-name-kw').value);
+  const hKws = parseKeywords(document.getElementById('og-dyn-host-kw').value);
   const matched = (STATE.nodes || []).filter(n => {
     if (!n.supported) return false;
-    if (!subId && !nkw && !hkw) return false;
+    if (!subId && !nKws.length && !hKws.length) return false;
     if (subId && n.source_sub !== subId) return false;
-    if (nkw && !n.tag.toLowerCase().includes(nkw)) return false;
-    if (hkw && !n.server.toLowerCase().includes(hkw)) return false;
+    if (nKws.length) {
+      const tagLower = (n.tag || '').toLowerCase();
+      if (!nKws.some(k => tagLower.includes(k))) return false;
+    }
+    if (hKws.length) {
+      const srvLower = (n.server || '').toLowerCase();
+      if (!hKws.some(k => srvLower.includes(k))) return false;
+    }
     return true;
   });
   document.getElementById('og-dyn-preview-cnt').textContent = matched.length;

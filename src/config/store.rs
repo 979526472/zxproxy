@@ -137,10 +137,32 @@ mod tests {
     }
 
     #[test]
-    fn test_load_workspace_singbox_config() {
-        let cfg = load_singbox_config("sing-box-config.json").expect("load sing-box-config.json");
-        assert!(!cfg.nodes.is_empty());
-        assert!(!cfg.dns_upstream.is_empty());
+    fn test_load_singbox_config_sample() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("zxproxy_sb_cfg_{}.json", std::process::id()));
+        let sample = r#"{
+            "dns": {
+                "servers": [
+                    {"type": "udp", "tag": "dnspod-dns", "server": "119.29.29.29"}
+                ]
+            },
+            "outbounds": [
+                {
+                    "type": "vless",
+                    "tag": "Node-1",
+                    "server": "1.2.3.4",
+                    "server_port": 443,
+                    "uuid": "ee9e38b3-b701-4c5a-8a6b-bacf4116cd14",
+                    "tls": {"enabled": true, "server_name": "example.com"}
+                }
+            ]
+        }"#;
+        fs::write(&path, sample).unwrap();
+        let cfg = load_singbox_config(&path).expect("load sample sing-box config");
+        let _ = fs::remove_file(&path);
+        assert_eq!(cfg.nodes.len(), 1);
+        assert_eq!(cfg.nodes[0].tag, "Node-1");
+        assert_eq!(cfg.dns_upstream, "119.29.29.29:53");
     }
 
     #[test]
@@ -190,6 +212,12 @@ mod tests {
             active_node_tag: "N1".into(),
             nodes: vec![],
             groups: vec![],
+            ip_groups: vec![crate::config::IpGroup {
+                name: "Telegram".into(),
+                outbound: "__default__".into(),
+                cidrs: vec!["149.154.160.0/20".into()],
+                fallback: "direct".into(),
+            }],
             outbound_groups: vec![],
             subscriptions: vec![],
             admin_password_hash: "v1:aa:bb".into(),
