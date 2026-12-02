@@ -1,9 +1,18 @@
 name: Build and Release
 
-# 仅在 GitHub 发布 Release 时触发
+# 在发布 Release、推送 v* tag 或手动触发时运行构建与发布
 on:
   release:
     types: [published]
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (e.g. v0.1.1)"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -22,8 +31,25 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Resolve release tag
+        run: |
+          if [ "${{ github.event_name }}" = "release" ]; then
+            TAG="${{ github.event.release.tag_name }}"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          if [ -z "${TAG}" ]; then
+            echo "Release tag is empty" >&2
+            exit 1
+          fi
+          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
 
       # Rust + aarch64-unknown-linux-musl
       - name: Set up Rust toolchain
@@ -125,7 +151,7 @@ jobs:
       - name: Package release archive
         id: package
         run: |
-          TAG="${{ github.event.release.tag_name }}"
+          TAG="${RELEASE_TAG}"
           ARCHIVE="zxproxy-${TAG}-${{ env.TARGET }}.tar.gz"
 
           mkdir -p dist/stage
@@ -161,8 +187,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${{ github.event.release.tag_name }}"
+          TAG="${RELEASE_TAG}"
           ARCHIVE="${{ steps.package.outputs.archive }}"
+
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release create "${TAG}" \
+              --title "${TAG}" \
+              --generate-notes
+          fi
 
           gh release upload "${TAG}" \
             "dist/${ARCHIVE}" \
@@ -173,7 +205,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${{ github.event.release.tag_name }}"
+          TAG="${RELEASE_TAG}"
           ARCHIVE="${{ steps.package.outputs.archive }}"
           EXISTING_BODY="dist/existing_body.md"
           FINAL_NOTES="dist/release_notes.md"
