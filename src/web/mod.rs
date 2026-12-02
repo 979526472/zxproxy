@@ -1,6 +1,6 @@
-use crate::config::{DomainGroup, OutboundGroup, Subscription};
+use crate::config::{DomainGroup, IpPreference, OutboundGroup, Subscription};
 use crate::parser::{fetch_subscription_text, parse_nodes_import, parse_subscription_content};
-use crate::protocol::{normalize_speedtest_target, test_node_latency_with_target};
+use crate::protocol::{normalize_speedtest_target, test_node_latency_with_target_and_pref};
 use crate::proxy::{run_urltest_for_group, AppState, ConnRecord, SpeedtestProgress};
 use crate::routing::{find_duplicate_domains, DuplicateDomain};
 use crate::sys::{disable_tproxy, enable_tproxy, is_lan_ipv4, is_tproxy_enabled};
@@ -25,6 +25,7 @@ struct NodeView {
     active: bool,
     latency_ms: Option<i64>,
     source_sub: Option<String>,
+    ip_preference: Option<IpPreference>,
 }
 
 #[derive(Serialize)]
@@ -46,6 +47,7 @@ struct StatusResponse {
     tproxy_enabled: bool,
     mixed_port: u16,
     speedtest_target: String,
+    ip_preference: String,
     speedtest_progress: SpeedtestProgress,
     active_node_tag: String,
     nodes: Vec<NodeView>,
@@ -141,6 +143,17 @@ struct TproxyReq {
 #[derive(Deserialize)]
 struct SpeedtestTargetReq {
     target: String,
+}
+
+#[derive(Deserialize)]
+struct IpPreferenceReq {
+    ip_preference: String,
+}
+
+#[derive(Deserialize)]
+struct NodeIpPreferenceReq {
+    tag: String,
+    ip_preference: Option<String>,
 }
 
 fn read_proc_status() -> (u64, String) {
@@ -507,6 +520,7 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                     active: n.tag == active_tag,
                     latency_ms: lats.get(&n.tag).copied(),
                     source_sub: n.source_sub.clone(),
+                    ip_preference: n.ip_preference,
                 })
                 .collect();
             let outbound_groups = state.get_outbound_groups();
@@ -540,6 +554,7 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                 tproxy_enabled: state.tproxy_enabled.load(Ordering::Relaxed),
                 mixed_port: state.mixed_port,
                 speedtest_target: state.get_speedtest_target(),
+                ip_preference: state.get_ip_preference().as_str().to_string(),
                 speedtest_progress: state.speedtest_progress.read().unwrap().clone(),
                 active_node_tag: active_tag,
                 nodes,
@@ -977,6 +992,104 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                 .await
             }
         },
+        ("POST", "/api/ip-preference") => match serde_json::from_slice::<IpPreferenceReq>(body) {
+            Ok(req) => match IpPreference::parse(&req.ip_preference) {
+                Some(pref) => {
+                    state.set_ip_preference(pref);
+                    state.persist_state();
+                    let j =
+                        serde_json::json!({"ok": true, "ip_preference": pref.as_str()}).to_string();
+                    write_response(&mut stream, "200 OK", "application/json", j.as_bytes()).await
+                }
+                None => {
+                    let j = serde_json::json!({
+                        "ok": false,
+                        "error": "无效的 IP 偏好（支持 auto / prefer_v4 / prefer_v6）"
+                    })
+                    .to_string();
+                    write_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        j.as_bytes(),
+                    )
+                    .await
+                }
+            },
+            Err(e) => {
+                let j = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+                write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    j.as_bytes(),
+                )
+                .await
+            }
+        },
+        ("POST", "/api/node/ip-preference") => {
+            match serde_json::from_slice::<NodeIpPreferenceReq>(body) {
+                Ok(req) => {
+                    let parsed = match req.ip_preference.as_deref().map(str::trim) {
+                        None | Some("") | Some("inherit") => Ok(None),
+                        Some(v) => IpPreference::parse(v).map(Some).ok_or_else(|| {
+                            "无效的节点 IP 偏好（支持 inherit / auto / prefer_v4 / prefer_v6）"
+                                .to_string()
+                        }),
+                    };
+                    match parsed {
+                        Ok(pref) => match state.set_node_ip_preference(&req.tag, pref) {
+                            Ok(()) => {
+                                state.persist_state();
+                                let j = serde_json::json!({
+                                    "ok": true,
+                                    "tag": req.tag,
+                                    "ip_preference": pref.map(|p| p.as_str())
+                                })
+                                .to_string();
+                                write_response(
+                                    &mut stream,
+                                    "200 OK",
+                                    "application/json",
+                                    j.as_bytes(),
+                                )
+                                .await
+                            }
+                            Err(msg) => {
+                                let j = serde_json::json!({"ok": false, "error": msg}).to_string();
+                                write_response(
+                                    &mut stream,
+                                    "404 Not Found",
+                                    "application/json",
+                                    j.as_bytes(),
+                                )
+                                .await
+                            }
+                        },
+                        Err(msg) => {
+                            let j = serde_json::json!({"ok": false, "error": msg}).to_string();
+                            write_response(
+                                &mut stream,
+                                "400 Bad Request",
+                                "application/json",
+                                j.as_bytes(),
+                            )
+                            .await
+                        }
+                    }
+                }
+                Err(e) => {
+                    let j = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+                    write_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        j.as_bytes(),
+                    )
+                    .await
+                }
+            }
+        }
         ("POST", "/api/speedtest-target") => {
             match serde_json::from_slice::<SpeedtestTargetReq>(body) {
                 Ok(req) => {
@@ -1015,6 +1128,7 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                     .await;
             }
             let target_id = state.get_speedtest_target();
+            let global_pref = state.get_ip_preference();
             let nodes_to_test: Vec<_> = state
                 .nodes
                 .read()
@@ -1051,7 +1165,8 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                     handles.push(tokio::spawn(async move {
                         let _permit = sem_c.acquire_owned().await;
                         let tag = node.tag.clone();
-                        let res = test_node_latency_with_target(&node, &tid).await;
+                        let res =
+                            test_node_latency_with_target_and_pref(&node, &tid, global_pref).await;
                         let ms = match res {
                             Ok(v) => v as i64,
                             Err(_) => -1,
@@ -1232,5 +1347,17 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
             }
         },
         _ => write_response(&mut stream, "404 Not Found", "text/plain", b"not found").await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_session_cookie() {
+        let headers = "GET / HTTP/1.1\r\nHost: localhost\r\nCookie: foo=bar; zxproxy_sid=tok123; baz=1\r\n\r\n";
+        assert_eq!(extract_session_cookie(headers).as_deref(), Some("tok123"));
+        assert_eq!(extract_session_cookie("GET / HTTP/1.1\r\n\r\n"), None);
     }
 }

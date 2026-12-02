@@ -92,6 +92,37 @@ pub fn format_local_timestamp(unix_secs: u64) -> String {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IpPreference {
+    /// Happy Eyeballs (RFC 8305): race IPv6 & IPv4 with staggered start.
+    Auto,
+    /// Prefer IPv4 addresses first, falling back to IPv6 if IPv4 fails.
+    #[default]
+    PreferV4,
+    /// Prefer IPv6 addresses first, falling back to IPv4 if IPv6 fails.
+    PreferV6,
+}
+
+impl IpPreference {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "happy_eyeballs" | "happy-eyeballs" | "dual" => Some(Self::Auto),
+            "prefer_v4" | "prefer-v4" | "ipv4" | "v4" => Some(Self::PreferV4),
+            "prefer_v6" | "prefer-v6" | "ipv6" | "v6" => Some(Self::PreferV6),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::PreferV4 => "prefer_v4",
+            Self::PreferV6 => "prefer_v6",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProxyNode {
     /// "vless" | "http" | "socks" | "hysteria2" | "trojan"
@@ -134,6 +165,10 @@ pub struct ProxyNode {
     pub supported: bool,
     #[serde(default)]
     pub source_sub: Option<String>,
+    /// Optional per-node IP version preference override ("auto" | "prefer_v4" | "prefer_v6").
+    /// When `None`, inherits the global `ip_preference` setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_preference: Option<IpPreference>,
 }
 
 impl ProxyNode {
@@ -309,6 +344,10 @@ impl ProxyNode {
                 }
             }
             _ => {}
+        }
+
+        if let Some(pref) = self.ip_preference {
+            obj.insert("ip_preference".into(), serde_json::json!(pref.as_str()));
         }
 
         serde_json::Value::Object(obj)
@@ -525,6 +564,8 @@ pub struct SavedState {
     pub admin_password_hash: String,
     #[serde(default = "default_speedtest_target")]
     pub speedtest_target: String,
+    #[serde(default)]
+    pub ip_preference: IpPreference,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -568,6 +609,8 @@ pub struct SbOutbound {
     pub tls: Option<SbTls>,
     #[serde(default)]
     pub transport: Option<SbTransport>,
+    #[serde(default)]
+    pub ip_preference: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -685,6 +728,8 @@ pub fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| ob.server.clone());
 
+    let ip_preference = ob.ip_preference.as_deref().and_then(IpPreference::parse);
+
     match kind.as_str() {
         "vless" => {
             let uuid = parse_uuid(&ob.uuid).ok()?;
@@ -737,6 +782,7 @@ pub fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
                 reality_short_id,
                 supported: reality_ok,
                 source_sub: None,
+                ip_preference,
             })
         }
         "http" => Some(ProxyNode {
@@ -761,6 +807,7 @@ pub fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
             reality_short_id: [0u8; 8],
             supported: true,
             source_sub: None,
+            ip_preference,
         }),
         "socks" | "socks5" => Some(ProxyNode {
             protocol: "socks".to_string(),
@@ -784,6 +831,7 @@ pub fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
             reality_short_id: [0u8; 8],
             supported: true,
             source_sub: None,
+            ip_preference,
         }),
         "trojan" => {
             let (ws_enabled, ws_path, ws_host, early_data_len) = match ob.transport.as_ref() {
@@ -821,6 +869,7 @@ pub fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
                 reality_short_id: [0u8; 8],
                 supported: true,
                 source_sub: None,
+                ip_preference,
             })
         }
         "hysteria2" => Some(ProxyNode {
@@ -845,7 +894,136 @@ pub fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
             reality_short_id: [0u8; 8],
             supported: true,
             source_sub: None,
+            ip_preference,
         }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_vless_node() -> ProxyNode {
+        ProxyNode {
+            protocol: "vless".into(),
+            tag: "HK-Edge".into(),
+            server: "edge.example.com".into(),
+            server_port: 443,
+            uuid: parse_uuid("ee9e38b3-b701-4c5a-8a6b-bacf4116cd14").unwrap(),
+            uuid_str: "ee9e38b3-b701-4c5a-8a6b-bacf4116cd14".into(),
+            flow: "xtls-rprx-vision".into(),
+            username: String::new(),
+            password: String::new(),
+            tls_enabled: true,
+            tls_insecure: false,
+            sni: "cdn.example.com".into(),
+            ws_enabled: false,
+            ws_path: "/".into(),
+            ws_host: String::new(),
+            early_data_len: 0,
+            is_reality: true,
+            reality_public_key: [7u8; 32],
+            reality_short_id: [0xab, 0xcd, 0, 0, 0, 0, 0, 0],
+            supported: true,
+            source_sub: Some("sub_1".into()),
+            ip_preference: Some(IpPreference::Auto),
+        }
+    }
+
+    #[test]
+    fn test_ip_preference_parse_and_serde() {
+        assert_eq!(IpPreference::default(), IpPreference::PreferV4);
+        assert_eq!(IpPreference::parse("auto"), Some(IpPreference::Auto));
+        assert_eq!(
+            IpPreference::parse("happy_eyeballs"),
+            Some(IpPreference::Auto)
+        );
+        assert_eq!(
+            IpPreference::parse("PREFER_V4"),
+            Some(IpPreference::PreferV4)
+        );
+        assert_eq!(IpPreference::parse("v6"), Some(IpPreference::PreferV6));
+        assert_eq!(IpPreference::parse("unknown"), None);
+
+        assert_eq!(IpPreference::Auto.as_str(), "auto");
+        assert_eq!(IpPreference::PreferV4.as_str(), "prefer_v4");
+        assert_eq!(IpPreference::PreferV6.as_str(), "prefer_v6");
+
+        let j = serde_json::to_string(&IpPreference::PreferV6).unwrap();
+        assert_eq!(j, "\"prefer_v6\"");
+        let back: IpPreference = serde_json::from_str(&j).unwrap();
+        assert_eq!(back, IpPreference::PreferV6);
+    }
+
+    #[test]
+    fn test_format_local_timestamp_and_daily_hm() {
+        // 2024-01-01 00:00:00 UTC == 2024-01-01 08:00:00 CST+8
+        assert_eq!(format_local_timestamp(1_704_067_200), "2024-01-01_08:00:00");
+        assert_eq!(parse_daily_hm("04:30"), Some((4, 30)));
+        assert_eq!(parse_daily_hm("23:59"), Some((23, 59)));
+        assert_eq!(parse_daily_hm("24:00"), None);
+        assert_eq!(parse_daily_hm("12:60"), None);
+        assert_eq!(parse_daily_hm("bad"), None);
+    }
+
+    #[test]
+    fn test_parse_reality_keys() {
+        let pk_b64 = URL_SAFE_NO_PAD.encode([0x5au8; 32]);
+        assert_eq!(parse_reality_pubkey(&pk_b64), Some([0x5au8; 32]));
+        assert_eq!(parse_reality_pubkey(""), None);
+        assert_eq!(parse_reality_pubkey("AAAA"), None);
+
+        assert_eq!(
+            parse_reality_short_id("abcd1234"),
+            [0xab, 0xcd, 0x12, 0x34, 0, 0, 0, 0]
+        );
+        assert_eq!(parse_reality_short_id(""), [0u8; 8]);
+    }
+
+    #[test]
+    fn test_transport_labels_and_singbox_roundtrip() {
+        let n = sample_vless_node();
+        assert_eq!(n.transport_label(), "VLESS+REALITY+Vision");
+        let j = n.to_singbox_json();
+        assert_eq!(j["ip_preference"], "auto");
+
+        let ob: SbOutbound = serde_json::from_value(j).unwrap();
+        let back = sb_outbound_to_node(ob).unwrap();
+        assert_eq!(back.ip_preference, Some(IpPreference::Auto));
+        assert_eq!(back.protocol, "vless");
+        assert_eq!(back.flow, "xtls-rprx-vision");
+        assert!(back.is_reality);
+    }
+
+    #[test]
+    fn test_outbound_group_matches_dynamic() {
+        let node = sample_vless_node();
+        let mut g = OutboundGroup {
+            name: "dyn".into(),
+            members: vec![],
+            group_mode: "dynamic".into(),
+            static_nodes: vec![],
+            auto_prune_deleted: false,
+            dyn_sub_id: "sub_1".into(),
+            dyn_name_keyword: "hk".into(),
+            dyn_host_keyword: "EXAMPLE.COM".into(),
+            dyn_update_trigger: "any_sub".into(),
+            dyn_trigger_sub_id: String::new(),
+            schedule_mode: "interval".into(),
+            interval_secs: 3600,
+            daily_time: "04:00".into(),
+            selected: None,
+            last_tested_unix: 0,
+        };
+        assert!(g.matches_dynamic(&node));
+
+        g.dyn_sub_id = "sub_2".into();
+        assert!(!g.matches_dynamic(&node));
+
+        g.dyn_sub_id.clear();
+        g.dyn_name_keyword.clear();
+        g.dyn_host_keyword.clear();
+        assert!(!g.matches_dynamic(&node));
     }
 }

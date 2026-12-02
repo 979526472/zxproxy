@@ -854,3 +854,32 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for RealityStream<S> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_build_client_hello_and_sni() {
+        let client_random = [0x11u8; 32];
+        let eph_secret = StaticSecret::from([0x22u8; 32]);
+        let eph_pub = PublicKey::from(&eph_secret);
+        let server_secret = StaticSecret::from([0x33u8; 32]);
+        let server_pub = PublicKey::from(&server_secret);
+        let short_id = [0xab, 0xcd, 0, 0, 0, 0, 0, 0];
+
+        let (ch, auth_key) = build_client_hello(
+            "www.apple.com",
+            &client_random,
+            eph_pub.as_bytes(),
+            server_pub.as_bytes(),
+            &eph_secret,
+            &short_id,
+        )
+        .unwrap();
+
+        assert_eq!(ch[0], 0x01);
+        assert_ne!(auth_key, [0u8; 32]);
+        assert!(ch.windows(13).any(|w| w == b"www.apple.com"));
+    }
+}

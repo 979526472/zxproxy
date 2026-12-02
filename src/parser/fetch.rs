@@ -259,3 +259,38 @@ pub async fn fetch_subscription_text(url: &str) -> Result<String, String> {
 
     Err("订阅重定向次数过多".to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_http_url_and_redirect() {
+        let u = parse_http_url("https://sub.example.com:8443/api/v1?token=abc").unwrap();
+        assert!(u.is_https);
+        assert_eq!(u.host, "sub.example.com");
+        assert_eq!(u.port, 8443);
+        assert_eq!(u.path_query, "/api/v1?token=abc");
+
+        let v6 = parse_http_url("http://[::1]:8080/sub").unwrap();
+        assert!(!v6.is_https);
+        assert_eq!(v6.host, "::1");
+        assert_eq!(v6.port, 8080);
+
+        assert_eq!(
+            resolve_redirect_url(&u, "/new/path"),
+            "https://sub.example.com:8443/new/path"
+        );
+        assert_eq!(
+            resolve_redirect_url(&u, "https://other.example/sub"),
+            "https://other.example/sub"
+        );
+        assert!(parse_http_url("ftp://example.com").is_err());
+    }
+
+    #[test]
+    fn test_decode_chunked_body() {
+        let raw = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked_body(raw).unwrap(), b"hello world");
+    }
+}

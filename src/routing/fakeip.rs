@@ -256,4 +256,46 @@ mod tests {
         assert!(rules.is_proxy("www.google.com."));
         assert!(!rules.is_proxy("unknown.example"));
     }
+
+    #[test]
+    fn test_fake_ip_pool_wrap_around_and_count() {
+        let pool = FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 16);
+        let first = pool.get_or_alloc("d0.example");
+        for i in 1..14 {
+            let ip = pool.get_or_alloc(&format!("d{}.example", i));
+            assert_ne!(ip, first);
+        }
+        assert_eq!(pool.count(), 14);
+
+        // Next allocation wraps around and evicts d0.example.
+        let wrapped = pool.get_or_alloc("wrapped.example");
+        assert_eq!(wrapped, first);
+        assert_eq!(
+            pool.lookup_domain(wrapped).as_deref(),
+            Some("wrapped.example")
+        );
+        assert_eq!(pool.count(), 14);
+    }
+
+    #[test]
+    fn test_find_duplicate_domains() {
+        let groups = vec![
+            DomainGroup {
+                name: "G1".into(),
+                outbound: "__direct__".into(),
+                domains: vec!["example.com".into(), "foo.org".into()],
+                fallback: "direct".into(),
+            },
+            DomainGroup {
+                name: "G2".into(),
+                outbound: "__default__".into(),
+                domains: vec!["EXAMPLE.COM.".into(), "bar.net".into()],
+                fallback: "direct".into(),
+            },
+        ];
+        let dups = find_duplicate_domains(&groups);
+        assert_eq!(dups.len(), 1);
+        assert_eq!(dups[0].domain, "example.com");
+        assert_eq!(dups[0].groups, vec!["G1", "G2"]);
+    }
 }

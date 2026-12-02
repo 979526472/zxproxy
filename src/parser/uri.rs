@@ -166,6 +166,7 @@ impl UriSchemeParser for VlessUriParser {
             reality_short_id,
             supported: reality_ok,
             source_sub: None,
+            ip_preference: None,
         })
     }
 }
@@ -213,6 +214,7 @@ impl UriSchemeParser for Hysteria2UriParser {
             reality_short_id: [0u8; 8],
             supported: true,
             source_sub: None,
+            ip_preference: None,
         })
     }
 }
@@ -272,6 +274,7 @@ impl UriSchemeParser for TrojanUriParser {
             reality_short_id: [0u8; 8],
             supported: true,
             source_sub: None,
+            ip_preference: None,
         })
     }
 }
@@ -330,6 +333,7 @@ impl UriSchemeParser for HttpSocksUriParser {
             reality_short_id: [0u8; 8],
             supported: true,
             source_sub: None,
+            ip_preference: None,
         })
     }
 }

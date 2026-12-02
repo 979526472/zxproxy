@@ -178,7 +178,8 @@ proxies:
             ],
             "proxy-groups": [{"name": "Selector"}],
             "rules": ["MATCH,Selector"]
-        }"#.replace("__TEST_PW__", TEST_PASSWORD);
+        }"#
+        .replace("__TEST_PW__", TEST_PASSWORD);
         let nodes = parse_subscription_content(&raw).unwrap();
         assert_eq!(nodes.len(), 2);
         assert_eq!(nodes[0].tag, "💦 1 - VLESS - Domain - 443");
@@ -230,7 +231,8 @@ proxies:
             "password": "__TEST_PW__",
             "tls": { "enabled": true, "server_name": "sb.example.com" },
             "transport": { "type": "ws", "path": "/ws", "headers": { "Host": "sb.example.com" } }
-        }"#.replace("__TEST_PW__", TEST_PASSWORD);
+        }"#
+        .replace("__TEST_PW__", TEST_PASSWORD);
         let nodes = parse_nodes_import(&raw).unwrap();
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].protocol, "trojan");

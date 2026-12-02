@@ -60,7 +60,8 @@ impl NodeFormatParser for JsonFormatParser {
         };
         if nodes.is_empty() {
             return Err(
-                "未在 JSON 中找到有效节点（支持 vless / http / socks / hysteria2 / trojan）".to_string(),
+                "未在 JSON 中找到有效节点（支持 vless / http / socks / hysteria2 / trojan）"
+                    .to_string(),
             );
         }
         Ok(nodes)

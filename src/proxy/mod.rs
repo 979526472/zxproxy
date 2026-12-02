@@ -1,10 +1,11 @@
 use crate::config::{
     format_local_timestamp, hash_password, normalize_outbound_group, normalize_subscription,
-    parse_daily_hm, save_state_atomic, verify_password, OutboundGroup, ProxyNode, SavedState,
-    Subscription, MIN_URLTEST_INTERVAL_SECS,
+    parse_daily_hm, save_state_atomic, verify_password, IpPreference, OutboundGroup, ProxyNode,
+    SavedState, Subscription, MIN_URLTEST_INTERVAL_SECS,
 };
+use crate::protocol::vless::dial_tcp_with_pref;
 use crate::protocol::{
-    normalize_speedtest_target, test_node_latency_with_target, ProxyStream, TargetAddr,
+    normalize_speedtest_target, test_node_latency_with_target_and_pref, ProxyStream, TargetAddr,
 };
 use crate::routing::{DomainRules, FakeIpPool};
 use crate::sys::{get_original_dst_v4, is_lan_ipv4};
@@ -159,6 +160,7 @@ pub struct AppState {
     pub active_node_tag: RwLock<String>,
     pub admin_password_hash: RwLock<String>,
     pub speedtest_target: RwLock<String>,
+    pub ip_preference: RwLock<IpPreference>,
     pub auth_sessions: RwLock<VecDeque<String>>,
     pub prev_cpu_stat: Mutex<Option<(u64, u64)>>,
     pub latencies_ms: RwLock<HashMap<String, i64>>,
@@ -226,6 +228,7 @@ impl AppState {
             active_node_tag: RwLock::new(active_tag),
             admin_password_hash: RwLock::new(admin_password_hash),
             speedtest_target: RwLock::new("google".to_string()),
+            ip_preference: RwLock::new(IpPreference::default()),
             auth_sessions: RwLock::new(VecDeque::with_capacity(16)),
             prev_cpu_stat: Mutex::new(None),
             latencies_ms: RwLock::new(HashMap::new()),
@@ -305,6 +308,28 @@ impl AppState {
         *self.speedtest_target.write().unwrap() = normalize_speedtest_target(raw).to_string();
     }
 
+    pub fn get_ip_preference(&self) -> IpPreference {
+        *self.ip_preference.read().unwrap()
+    }
+
+    pub fn set_ip_preference(&self, pref: IpPreference) {
+        *self.ip_preference.write().unwrap() = pref;
+    }
+
+    pub fn set_node_ip_preference(
+        &self,
+        tag: &str,
+        pref: Option<IpPreference>,
+    ) -> Result<(), String> {
+        let mut nodes = self.nodes.write().unwrap();
+        let node = nodes
+            .iter_mut()
+            .find(|n| n.tag == tag)
+            .ok_or_else(|| format!("未找到节点 {}", tag))?;
+        node.ip_preference = pref;
+        Ok(())
+    }
+
     pub fn persist_state(&self) {
         if let Some(ref path) = self.state_path {
             let saved = SavedState {
@@ -315,6 +340,7 @@ impl AppState {
                 subscriptions: self.subscriptions.read().unwrap().clone(),
                 admin_password_hash: self.admin_password_hash.read().unwrap().clone(),
                 speedtest_target: self.speedtest_target.read().unwrap().clone(),
+                ip_preference: *self.ip_preference.read().unwrap(),
             };
             if let Err(e) = save_state_atomic(path, &saved) {
                 eprintln!("[state] save {} failed: {}", path, e);
@@ -1069,12 +1095,13 @@ pub async fn run_urltest_for_group(
         .collect();
 
     let target_id = state.get_speedtest_target();
+    let global_pref = state.get_ip_preference();
     let mut handles = Vec::with_capacity(target_nodes.len());
     for node in target_nodes {
         let tid = target_id.clone();
         handles.push(tokio::spawn(async move {
             let tag = node.tag.clone();
-            let res = test_node_latency_with_target(&node, &tid).await;
+            let res = test_node_latency_with_target_and_pref(&node, &tid, global_pref).await;
             (tag, res)
         }));
     }
@@ -1244,7 +1271,10 @@ fn is_private_ip(ip: IpAddr) -> bool {
     }
 }
 
-async fn connect_direct_prefer_v4(target: &TargetAddr) -> io::Result<TcpStream> {
+async fn connect_direct_with_pref(
+    target: &TargetAddr,
+    pref: IpPreference,
+) -> io::Result<TcpStream> {
     match target {
         TargetAddr::Ip(ip, port) => {
             let addr = SocketAddr::new(*ip, *port);
@@ -1252,24 +1282,7 @@ async fn connect_direct_prefer_v4(target: &TargetAddr) -> io::Result<TcpStream> 
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timeout"))?
         }
-        TargetAddr::Domain(host, port) => {
-            let addrs: Vec<SocketAddr> = tokio::time::timeout(
-                Duration::from_secs(4),
-                tokio::net::lookup_host((host.as_str(), *port)),
-            )
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns timeout"))??
-            .collect();
-            let chosen = addrs
-                .iter()
-                .find(|a| a.is_ipv4())
-                .or_else(|| addrs.first())
-                .copied()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no ip resolved"))?;
-            tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(chosen))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timeout"))?
-        }
+        TargetAddr::Domain(host, port) => dial_tcp_with_pref(host.as_str(), *port, pref).await,
     }
 }
 
@@ -1284,64 +1297,69 @@ async fn relay_target(
     state.total_conns.fetch_add(1, Ordering::Relaxed);
 
     let target_disp = target.display();
+    let global_pref = state.get_ip_preference();
     match state.resolve_route(&target) {
-        Ok(RouteDecision::Direct(group)) => match connect_direct_prefer_v4(&target).await {
-            Ok(mut outbound) => {
-                let _ = outbound.set_nodelay(true);
-                state.push_conn(
-                    mode,
-                    peer.ip().to_string(),
-                    target_disp,
-                    group,
-                    "DIRECT".to_string(),
-                    "ok".to_string(),
-                );
-                let mut counted =
-                    CountingStream::new(&mut inbound, &state.bytes_up, &state.bytes_down);
-                let _ = copy_bidirectional(&mut counted, &mut outbound).await;
+        Ok(RouteDecision::Direct(group)) => {
+            match connect_direct_with_pref(&target, global_pref).await {
+                Ok(mut outbound) => {
+                    let _ = outbound.set_nodelay(true);
+                    state.push_conn(
+                        mode,
+                        peer.ip().to_string(),
+                        target_disp,
+                        group,
+                        "DIRECT".to_string(),
+                        "ok".to_string(),
+                    );
+                    let mut counted =
+                        CountingStream::new(&mut inbound, &state.bytes_up, &state.bytes_down);
+                    let _ = copy_bidirectional(&mut counted, &mut outbound).await;
+                }
+                Err(e) => {
+                    state.failed_conns.fetch_add(1, Ordering::Relaxed);
+                    state.push_conn(
+                        mode,
+                        peer.ip().to_string(),
+                        target_disp,
+                        group,
+                        "DIRECT".to_string(),
+                        format!("err: {}", e),
+                    );
+                }
             }
-            Err(e) => {
-                state.failed_conns.fetch_add(1, Ordering::Relaxed);
-                state.push_conn(
-                    mode,
-                    peer.ip().to_string(),
-                    target_disp,
-                    group,
-                    "DIRECT".to_string(),
-                    format!("err: {}", e),
-                );
+        }
+        Ok(RouteDecision::Proxy(node, group)) => {
+            match ProxyStream::connect_with_pref(&node, &target, global_pref).await {
+                Ok(mut outbound) => {
+                    state.push_conn(
+                        mode,
+                        peer.ip().to_string(),
+                        target_disp,
+                        group,
+                        node.tag.clone(),
+                        "ok".to_string(),
+                    );
+                    let mut counted =
+                        CountingStream::new(&mut inbound, &state.bytes_up, &state.bytes_down);
+                    let _ = copy_bidirectional(&mut counted, &mut outbound).await;
+                }
+                Err(e) => {
+                    state.failed_conns.fetch_add(1, Ordering::Relaxed);
+                    state.push_conn(
+                        mode,
+                        peer.ip().to_string(),
+                        target_disp.clone(),
+                        group,
+                        node.tag.clone(),
+                        format!("err: {}", e),
+                    );
+                    eprintln!(
+                        "[{}] {} -> {} via [{}] failed: {}",
+                        mode, peer, target_disp, node.tag, e
+                    );
+                }
             }
-        },
-        Ok(RouteDecision::Proxy(node, group)) => match ProxyStream::connect(&node, &target).await {
-            Ok(mut outbound) => {
-                state.push_conn(
-                    mode,
-                    peer.ip().to_string(),
-                    target_disp,
-                    group,
-                    node.tag.clone(),
-                    "ok".to_string(),
-                );
-                let mut counted =
-                    CountingStream::new(&mut inbound, &state.bytes_up, &state.bytes_down);
-                let _ = copy_bidirectional(&mut counted, &mut outbound).await;
-            }
-            Err(e) => {
-                state.failed_conns.fetch_add(1, Ordering::Relaxed);
-                state.push_conn(
-                    mode,
-                    peer.ip().to_string(),
-                    target_disp.clone(),
-                    group,
-                    node.tag.clone(),
-                    format!("err: {}", e),
-                );
-                eprintln!(
-                    "[{}] {} -> {} via [{}] failed: {}",
-                    mode, peer, target_disp, node.tag, e
-                );
-            }
-        },
+        }
         Err(e) => {
             state.failed_conns.fetch_add(1, Ordering::Relaxed);
             state.push_conn(
@@ -1543,9 +1561,10 @@ async fn handle_mixed_client(
             state.active_conns.fetch_add(1, Ordering::Relaxed);
             state.total_conns.fetch_add(1, Ordering::Relaxed);
             let target_disp = target.display();
+            let global_pref = state.get_ip_preference();
             match state.resolve_route(&target) {
                 Ok(RouteDecision::Direct(group)) => {
-                    if let Ok(mut out) = connect_direct_prefer_v4(&target).await {
+                    if let Ok(mut out) = connect_direct_with_pref(&target, global_pref).await {
                         let _ = out.write_all(rebuilt.as_bytes()).await;
                         state.push_conn(
                             "http",
@@ -1563,7 +1582,9 @@ async fn handle_mixed_client(
                     }
                 }
                 Ok(RouteDecision::Proxy(node, group)) => {
-                    if let Ok(mut out) = ProxyStream::connect(&node, &target).await {
+                    if let Ok(mut out) =
+                        ProxyStream::connect_with_pref(&node, &target, global_pref).await
+                    {
                         let _ = out.write_all(rebuilt.as_bytes()).await;
                         state.push_conn(
                             "http",
@@ -1636,6 +1657,7 @@ mod tests {
             reality_short_id: [0u8; 8],
             supported: true,
             source_sub: None,
+            ip_preference: None,
         }
     }
 
@@ -2166,5 +2188,38 @@ mod tests {
         assert!(!st.latencies_ms.read().unwrap().contains_key("TIMEOUT-1"));
         assert!(st.latencies_ms.read().unwrap().contains_key("ALIVE-1"));
         assert_eq!(st.rules.get_groups()[0].outbound, "__direct__");
+    }
+
+    #[test]
+    fn test_ip_preference_global_and_per_node_override() {
+        let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 64));
+        let rules = Arc::new(DomainRules::new(vec![]));
+        let st = AppState::new(
+            vec![dummy_node("N1")],
+            vec![],
+            vec![],
+            Some("N1".into()),
+            String::new(),
+            pool,
+            rules,
+            "br0".into(),
+            15353,
+            12345,
+            2334,
+            None,
+        );
+        assert_eq!(st.get_ip_preference(), IpPreference::PreferV4);
+        st.set_ip_preference(IpPreference::Auto);
+        assert_eq!(st.get_ip_preference(), IpPreference::Auto);
+
+        st.set_node_ip_preference("N1", Some(IpPreference::PreferV6))
+            .unwrap();
+        assert_eq!(
+            st.find_node_by_tag("N1").unwrap().ip_preference,
+            Some(IpPreference::PreferV6)
+        );
+        assert!(st
+            .set_node_ip_preference("MISSING", Some(IpPreference::Auto))
+            .is_err());
     }
 }

@@ -371,6 +371,11 @@ tr:last-child td{border-bottom:none;}
         <div class="card-head">
           <div class="card-title">🌐 出口节点管理 <span class="badge" id="node-count-badge">0</span></div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <select id="ip-preference-sel" onchange="onIpPreferenceChange(this.value)" title="全局 IP 栈偏好（Happy Eyeballs 自动竞速 / 优先 IPv4 / 优先 IPv6）" style="width:auto;padding:6px 10px;font-size:12px;">
+              <option value="prefer_v4">IP: 优先 IPv4</option>
+              <option value="auto">IP: 自动竞速 (Happy Eyeballs)</option>
+              <option value="prefer_v6">IP: 优先 IPv6</option>
+            </select>
             <select id="speedtest-target-sel" onchange="onSpeedtestTargetChange(this.value)" title="选择延迟测速目标站" style="width:auto;padding:6px 10px;font-size:12px;">
               <option value="google">测速源: Google</option>
               <option value="cloudflare">测速源: Cloudflare</option>
@@ -1538,6 +1543,36 @@ function setNodeViewMode(mode) {
   try { localStorage.setItem('zxproxy_node_view', NODE_VIEW_MODE); } catch {}
   renderNodes(STATE);
 }
+async function onIpPreferenceChange(val) {
+  const labels = {
+    auto: '自动竞速 (Happy Eyeballs)',
+    prefer_v4: '优先 IPv4',
+    prefer_v6: '优先 IPv6'
+  };
+  try {
+    await api('/api/ip-preference', {method:'POST', body: JSON.stringify({ip_preference: val})});
+    STATE.ip_preference = val;
+    toast('全局 IP 偏好已切换为 ' + (labels[val] || val));
+  } catch (e) { toast(e.message, 'err'); }
+}
+async function onNodeIpPrefChange(tag, val) {
+  try {
+    const payload = {tag, ip_preference: val === 'inherit' ? null : val};
+    await api('/api/node/ip-preference', {method:'POST', body: JSON.stringify(payload)});
+    const n = (STATE.nodes || []).find(x => x.tag === tag);
+    if (n) n.ip_preference = val === 'inherit' ? null : val;
+    toast('节点 IP 偏好已更新');
+  } catch (e) { toast(e.message, 'err'); }
+}
+function ipPrefSelectHtml(n) {
+  const cur = n.ip_preference || 'inherit';
+  return `<select class="sm" style="width:auto;padding:3px 6px;font-size:11px;" title="节点 IP 偏好覆盖" onchange="onNodeIpPrefChange('${esc(n.tag)}', this.value)">
+    <option value="inherit" ${cur==='inherit'?'selected':''}>IP: 跟随全局</option>
+    <option value="auto" ${cur==='auto'?'selected':''}>IP: 自动竞速</option>
+    <option value="prefer_v4" ${cur==='prefer_v4'?'selected':''}>IP: 优先 v4</option>
+    <option value="prefer_v6" ${cur==='prefer_v6'?'selected':''}>IP: 优先 v6</option>
+  </select>`;
+}
 async function onSpeedtestTargetChange(val) {
   try {
     await api('/api/speedtest-target', {method:'POST', body: JSON.stringify({target: val})});
@@ -1546,6 +1581,10 @@ async function onSpeedtestTargetChange(val) {
   } catch (e) { toast(e.message, 'err'); }
 }
 function syncNodeToolbar(s) {
+  const ipSel = document.getElementById('ip-preference-sel');
+  if (ipSel && document.activeElement !== ipSel) {
+    ipSel.value = ['auto', 'prefer_v4', 'prefer_v6'].includes(s.ip_preference) ? s.ip_preference : 'prefer_v4';
+  }
   const targetSel = document.getElementById('speedtest-target-sel');
   if (targetSel && document.activeElement !== targetSel) {
     targetSel.value = s.speedtest_target === 'cloudflare' ? 'cloudflare' : 'google';
@@ -1830,7 +1869,8 @@ function renderNodes(s) {
               <td class="td-ellipsis mono muted" title="${esc(hostPort)}" style="max-width:240px;font-size:12px;">${esc(hostPort)}</td>
               <td>${latHtml(n)}</td>
               <td>
-                <div style="display:flex;gap:6px;flex-wrap:nowrap;">
+                <div style="display:flex;gap:6px;flex-wrap:nowrap;align-items:center;">
+                  ${ipPrefSelectHtml(n)}
                   ${n.active ? '' : `<button class="sm pri" onclick="selectNode('${esc(n.tag)}')" ${n.supported?'':'disabled'}>设为默认</button>`}
                   <button class="sm sec" onclick="openNodeEdit('${esc(n.tag)}')">编辑</button>
                   <button class="sm danger" onclick="deleteNode('${esc(n.tag)}')">删除</button>
@@ -1878,6 +1918,7 @@ function renderNodes(s) {
         </div>
       </div>
       <div class="item-actions">
+        ${ipPrefSelectHtml(n)}
         ${n.active ? '' : `<button class="sm pri" onclick="selectNode('${esc(n.tag)}')" ${n.supported?'':'disabled'}>设为默认</button>`}
         <button class="sm sec" onclick="openNodeEdit('${esc(n.tag)}')">编辑</button>
         <button class="sm danger" onclick="deleteNode('${esc(n.tag)}')">删除</button>

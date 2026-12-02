@@ -1,5 +1,5 @@
-use super::vless::{shared_tls_config_with_alpn, TargetAddr};
-use crate::config::ProxyNode;
+use super::vless::{order_addrs, shared_tls_config_with_alpn, TargetAddr};
+use crate::config::{IpPreference, ProxyNode};
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, TransportConfig};
 use std::collections::HashMap;
@@ -14,7 +14,7 @@ use tokio::sync::Mutex;
 
 const HY2_TCP_REQ_ID: u64 = 0x401;
 
-type PoolKey = (String, u16, String, String, bool);
+type PoolKey = (String, u16, String, String, bool, String);
 
 struct Hy2ConnEntry {
     _endpoint: Endpoint,
@@ -252,9 +252,13 @@ fn qpack_response_is_233(block: &[u8]) -> bool {
     false
 }
 
-async fn resolve_udp_prefer_v4(host: &str, port: u16) -> io::Result<SocketAddr> {
+async fn resolve_udp_addrs(
+    host: &str,
+    port: u16,
+    pref: IpPreference,
+) -> io::Result<Vec<SocketAddr>> {
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, port));
+        return Ok(vec![SocketAddr::new(ip, port)]);
     }
     let addrs: Vec<SocketAddr> = tokio::time::timeout(
         Duration::from_secs(4),
@@ -263,21 +267,22 @@ async fn resolve_udp_prefer_v4(host: &str, port: u16) -> io::Result<SocketAddr> 
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("dns {} timeout", host)))??
     .collect();
-    addrs
-        .iter()
-        .find(|a| a.is_ipv4())
-        .or_else(|| addrs.first())
-        .copied()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no ip for {}", host)))
+    let ordered = order_addrs(addrs, pref);
+    if ordered.is_empty() {
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no ip for {}", host),
+        ))
+    } else {
+        Ok(ordered)
+    }
 }
 
-async fn establish_hy2_connection(node: &ProxyNode) -> io::Result<Hy2ConnEntry> {
-    let remote = resolve_udp_prefer_v4(&node.server, node.server_port).await?;
-    let bind_addr = if remote.is_ipv4() {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-    } else {
-        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-    };
+async fn establish_hy2_connection(
+    node: &ProxyNode,
+    pref: IpPreference,
+) -> io::Result<Hy2ConnEntry> {
+    let remotes = resolve_udp_addrs(&node.server, node.server_port, pref).await?;
 
     let tls_cfg = shared_tls_config_with_alpn(node.tls_insecure, vec![b"h3".to_vec()]);
     let quic_tls = QuicClientConfig::try_from(tls_cfg)
@@ -292,23 +297,67 @@ async fn establish_hy2_connection(node: &ProxyNode) -> io::Result<Hy2ConnEntry> 
     ));
     client_cfg.transport_config(Arc::new(transport));
 
-    let mut endpoint = Endpoint::client(bind_addr)?;
-    endpoint.set_default_client_config(client_cfg);
-
     let sni = if node.sni.is_empty() {
         node.server.as_str()
     } else {
         node.sni.as_str()
     };
-    let connecting = endpoint
-        .connect(remote, sni)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("hy2 connect: {}", e)))?;
-    let conn = tokio::time::timeout(Duration::from_secs(6), connecting)
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "hy2 QUIC handshake timeout"))?
-        .map_err(|e| {
-            io::Error::new(io::ErrorKind::ConnectionRefused, format!("hy2 QUIC: {}", e))
-        })?;
+
+    let per_attempt = if remotes.len() > 1 {
+        Duration::from_secs(3)
+    } else {
+        Duration::from_secs(6)
+    };
+    let mut last_err: Option<io::Error> = None;
+    let mut connected: Option<(Endpoint, Connection)> = None;
+
+    for remote in remotes {
+        let bind_addr = if remote.is_ipv4() {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+        } else {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+        };
+        let mut endpoint = match Endpoint::client(bind_addr) {
+            Ok(ep) => ep,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        endpoint.set_default_client_config(client_cfg.clone());
+        let connecting = match endpoint.connect(remote, sni) {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = Some(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("hy2 connect: {}", e),
+                ));
+                continue;
+            }
+        };
+        match tokio::time::timeout(per_attempt, connecting).await {
+            Ok(Ok(conn)) => {
+                connected = Some((endpoint, conn));
+                break;
+            }
+            Ok(Err(e)) => {
+                last_err = Some(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    format!("hy2 QUIC: {}", e),
+                ));
+            }
+            Err(_) => {
+                last_err = Some(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "hy2 QUIC handshake timeout",
+                ));
+            }
+        }
+    }
+
+    let (endpoint, conn) = connected.ok_or_else(|| {
+        last_err.unwrap_or_else(|| io::Error::other("hy2 QUIC connection failed"))
+    })?;
 
     // Open HTTP/3 client control stream (type 0x00 + empty SETTINGS frame 0x04 0x00)
     if let Ok(mut ctrl) = conn.open_uni().await {
@@ -374,14 +423,19 @@ async fn establish_hy2_connection(node: &ProxyNode) -> io::Result<Hy2ConnEntry> 
     })
 }
 
-async fn get_or_connect_hy2(node: &ProxyNode) -> io::Result<Connection> {
-    let key: PoolKey = (
+fn pool_key_for(node: &ProxyNode, pref: IpPreference) -> PoolKey {
+    (
         node.server.clone(),
         node.server_port,
         node.password.clone(),
         node.sni.clone(),
         node.tls_insecure,
-    );
+        pref.as_str().to_string(),
+    )
+}
+
+async fn get_or_connect_hy2(node: &ProxyNode, pref: IpPreference) -> io::Result<Connection> {
+    let key = pool_key_for(node, pref);
     {
         let pool = conn_pool().lock().await;
         if let Some(entry) = pool.get(&key) {
@@ -390,7 +444,7 @@ async fn get_or_connect_hy2(node: &ProxyNode) -> io::Result<Connection> {
             }
         }
     }
-    let entry = establish_hy2_connection(node).await?;
+    let entry = establish_hy2_connection(node, pref).await?;
     let conn = entry.conn.clone();
     let mut pool = conn_pool().lock().await;
     pool.insert(key, entry);
@@ -471,21 +525,25 @@ pub struct Hy2Stream {
 }
 
 impl Hy2Stream {
+    #[allow(dead_code)]
     pub async fn connect(node: &ProxyNode, target: &TargetAddr) -> io::Result<Self> {
-        let conn = get_or_connect_hy2(node).await?;
+        Self::connect_with_pref(node, target, IpPreference::default()).await
+    }
+
+    pub async fn connect_with_pref(
+        node: &ProxyNode,
+        target: &TargetAddr,
+        global_pref: IpPreference,
+    ) -> io::Result<Self> {
+        let pref = node.ip_preference.unwrap_or(global_pref);
+        let conn = get_or_connect_hy2(node, pref).await?;
         match open_hy2_tcp_stream(&conn, target).await {
             Ok(s) => Ok(s),
             Err(_) => {
                 // Retry once with a fresh QUIC connection if cached one died
-                let key: PoolKey = (
-                    node.server.clone(),
-                    node.server_port,
-                    node.password.clone(),
-                    node.sni.clone(),
-                    node.tls_insecure,
-                );
+                let key = pool_key_for(node, pref);
                 conn_pool().lock().await.remove(&key);
-                let fresh = get_or_connect_hy2(node).await?;
+                let fresh = get_or_connect_hy2(node, pref).await?;
                 open_hy2_tcp_stream(&fresh, target).await
             }
         }
@@ -543,5 +601,17 @@ mod tests {
         // Indexed static 200 (idx=25 => 0xc0 | 25 = 0xd9) should NOT match 233
         let block_200 = [0x00, 0x00, 0xd9];
         assert!(!qpack_response_is_233(&block_200));
+    }
+
+    #[tokio::test]
+    async fn test_quic_varint_roundtrip() {
+        for val in [0u64, 63, 64, 16_383, 16_384, 1_073_741_823, 1_073_741_824] {
+            let mut buf = Vec::new();
+            encode_quic_varint(val, &mut buf);
+            let mut slice: &[u8] = &buf;
+            let decoded = read_quic_varint(&mut slice).await.unwrap();
+            assert_eq!(decoded, val);
+            assert!(slice.is_empty());
+        }
     }
 }

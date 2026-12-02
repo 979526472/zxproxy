@@ -204,5 +204,73 @@ mod tests {
         let resp = build_fake_a_response(&query, &q, Ipv4Addr::new(198, 19, 240, 1));
         assert_eq!(&resp[0..2], &[0x12, 0x34]);
         assert_eq!(&resp[resp.len() - 4..], &[198, 19, 240, 1]);
+
+        let nodata = build_nodata_response(&query, &q);
+        assert_eq!(&nodata[0..2], &[0x12, 0x34]);
+        // ANCOUNT == 0
+        assert_eq!(&nodata[6..8], &[0x00, 0x00]);
+    }
+
+    #[test]
+    fn test_parse_question_truncated_or_invalid() {
+        assert!(parse_question(&[]).is_none());
+        assert!(parse_question(&[0u8; 11]).is_none());
+        // Pointer compression in question section is rejected
+        let mut bad = vec![0u8; 14];
+        bad[4] = 0x00;
+        bad[5] = 0x01;
+        bad[12] = 0xc0;
+        assert!(parse_question(&bad).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_dns_server_fakeip_and_aaaa_nodata() {
+        use crate::config::DomainGroup;
+
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dns_addr = sock.local_addr().unwrap();
+        let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 64));
+        let rules = Arc::new(DomainRules::new(vec![DomainGroup {
+            name: "Proxy".into(),
+            outbound: "__default__".into(),
+            domains: vec!["example.com".into()],
+            fallback: "direct".into(),
+        }]));
+        let upstream: SocketAddr = "127.0.0.1:59999".parse().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = run_dns_server(sock, upstream, pool, rules).await;
+        });
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // A query for example.com
+        let q_a: Vec<u8> = vec![
+            0xaa, 0xbb, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 7, b'e', b'x',
+            b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0, 0x00, 0x01, 0x00, 0x01,
+        ];
+        client.send_to(&q_a, dns_addr).await.unwrap();
+        let mut buf = [0u8; 512];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[0..2], &[0xaa, 0xbb]);
+        assert_eq!(&buf[n - 4..n - 1], &[198, 19, 240]);
+
+        // AAAA query for example.com -> NODATA (ANCOUNT=0)
+        let mut q_aaaa = q_a.clone();
+        q_aaaa[0] = 0xcc;
+        q_aaaa[1] = 0xdd;
+        let qtype_idx = q_aaaa.len() - 3;
+        q_aaaa[qtype_idx] = 28; // QTYPE_AAAA
+        client.send_to(&q_aaaa, dns_addr).await.unwrap();
+        let (n2, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n2 >= 12);
+        assert_eq!(&buf[0..2], &[0xcc, 0xdd]);
+        assert_eq!(&buf[6..8], &[0x00, 0x00]);
+
+        srv.abort();
     }
 }

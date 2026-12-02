@@ -1,5 +1,5 @@
 use super::reality::RealityStream;
-use crate::config::ProxyNode;
+use crate::config::{IpPreference, ProxyNode};
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
 use base64::Engine;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -596,8 +596,158 @@ impl AsyncWrite for TransportStream {
     }
 }
 
-/// Dial TCP preferring IPv4 (avoids IPv6 stalls on IPv4-only WANs).
-pub async fn dial_tcp_prefer_v4(host: &str, port: u16) -> io::Result<TcpStream> {
+/// Order resolved socket addresses according to `IpPreference`.
+pub fn order_addrs(addrs: Vec<SocketAddr>, pref: IpPreference) -> Vec<SocketAddr> {
+    let (v4, v6): (Vec<SocketAddr>, Vec<SocketAddr>) = addrs.into_iter().partition(|a| a.is_ipv4());
+    match pref {
+        IpPreference::PreferV4 => v4.into_iter().chain(v6).collect(),
+        IpPreference::PreferV6 => v6.into_iter().chain(v4).collect(),
+        IpPreference::Auto => {
+            let mut out = Vec::with_capacity(v4.len() + v6.len());
+            let mut it6 = v6.into_iter();
+            let mut it4 = v4.into_iter();
+            loop {
+                match (it6.next(), it4.next()) {
+                    (Some(a6), Some(a4)) => {
+                        out.push(a6);
+                        out.push(a4);
+                    }
+                    (Some(a6), None) => {
+                        out.push(a6);
+                        out.extend(it6);
+                        break;
+                    }
+                    (None, Some(a4)) => {
+                        out.push(a4);
+                        out.extend(it4);
+                        break;
+                    }
+                    (None, None) => break,
+                }
+            }
+            out
+        }
+    }
+}
+
+fn stagger_delay_for(pref: IpPreference, prev: SocketAddr, next: SocketAddr) -> Duration {
+    match pref {
+        IpPreference::Auto => Duration::from_millis(250),
+        IpPreference::PreferV4 | IpPreference::PreferV6 => {
+            if prev.is_ipv4() == next.is_ipv4() {
+                Duration::from_millis(250)
+            } else {
+                // Give the preferred address family enough time before falling back.
+                Duration::from_millis(2500)
+            }
+        }
+    }
+}
+
+/// Dial TCP across a pre-resolved list of addresses using Happy Eyeballs / family preference.
+pub async fn dial_tcp_addrs(addrs: Vec<SocketAddr>, pref: IpPreference) -> io::Result<TcpStream> {
+    let ordered = order_addrs(addrs, pref);
+    if ordered.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no ip address resolved",
+        ));
+    }
+    if ordered.len() == 1 {
+        let addr = ordered[0];
+        return tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(addr))
+            .await
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, format!("connect {} timeout", addr))
+            })?;
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<io::Result<TcpStream>>(ordered.len());
+    let mut handles = Vec::with_capacity(ordered.len());
+
+    let spawn_attempt = |addr: SocketAddr,
+                         tx: tokio::sync::mpsc::Sender<io::Result<TcpStream>>,
+                         handles: &mut Vec<tokio::task::JoinHandle<()>>| {
+        handles.push(tokio::spawn(async move {
+            let res = TcpStream::connect(addr).await;
+            let _ = tx.send(res).await;
+        }));
+    };
+
+    spawn_attempt(ordered[0], tx.clone(), &mut handles);
+    let mut next_idx = 1usize;
+    let mut in_flight = 1usize;
+    let mut last_err: Option<io::Error> = None;
+
+    while in_flight > 0 {
+        let stagger = if next_idx < ordered.len() {
+            Some(stagger_delay_for(
+                pref,
+                ordered[next_idx - 1],
+                ordered[next_idx],
+            ))
+        } else {
+            None
+        };
+
+        tokio::select! {
+            res = rx.recv() => {
+                in_flight -= 1;
+                match res {
+                    Some(Ok(stream)) => {
+                        for h in handles {
+                            h.abort();
+                        }
+                        return Ok(stream);
+                    }
+                    Some(Err(e)) => {
+                        last_err = Some(e);
+                        if next_idx < ordered.len() {
+                            spawn_attempt(ordered[next_idx], tx.clone(), &mut handles);
+                            next_idx += 1;
+                            in_flight += 1;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            _ = async {
+                match stagger {
+                    Some(d) => tokio::time::sleep(d).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                if next_idx < ordered.len() {
+                    spawn_attempt(ordered[next_idx], tx.clone(), &mut handles);
+                    next_idx += 1;
+                    in_flight += 1;
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                for h in handles {
+                    h.abort();
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "connect timeout across all resolved addresses",
+                ));
+            }
+        }
+    }
+
+    for h in handles {
+        h.abort();
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no ip resolved")))
+}
+
+/// Dial TCP using the specified `IpPreference` (`Auto` / `PreferV4` / `PreferV6`).
+pub async fn dial_tcp_with_pref(
+    host: &str,
+    port: u16,
+    pref: IpPreference,
+) -> io::Result<TcpStream> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         let addr = SocketAddr::new(ip, port);
         return tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(addr))
@@ -613,20 +763,7 @@ pub async fn dial_tcp_prefer_v4(host: &str, port: u16) -> io::Result<TcpStream> 
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("dns {} timeout", host)))??
     .collect();
-    let chosen = addrs
-        .iter()
-        .find(|a| a.is_ipv4())
-        .or_else(|| addrs.first())
-        .copied()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no ip for {}", host)))?;
-    tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(chosen))
-        .await
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("connect {} timeout", chosen),
-            )
-        })?
+    dial_tcp_addrs(addrs, pref).await
 }
 
 /// VLESS v0 stream wrapper supporting standard VLESS + optional `xtls-rprx-vision` padding.
@@ -655,8 +792,13 @@ pub struct VlessStream {
 }
 
 impl VlessStream {
-    pub async fn connect(node: &ProxyNode, target: &TargetAddr) -> io::Result<Self> {
-        let tcp = dial_tcp_prefer_v4(&node.server, node.server_port).await?;
+    pub async fn connect_with_pref(
+        node: &ProxyNode,
+        target: &TargetAddr,
+        global_pref: IpPreference,
+    ) -> io::Result<Self> {
+        let pref = node.ip_preference.unwrap_or(global_pref);
+        let tcp = dial_tcp_with_pref(&node.server, node.server_port, pref).await?;
         let _ = tcp.set_nodelay(true);
 
         let is_vision = node.flow == "xtls-rprx-vision";
@@ -1049,5 +1191,131 @@ mod tests {
         assert_eq!(hdr_v[18], 0x0a);
         assert_eq!(hdr_v[19], 16);
         assert_eq!(&hdr_v[20..36], b"xtls-rprx-vision");
+
+        let hdr_v4 = encode_vless_header(
+            &uuid,
+            "",
+            &TargetAddr::Ip(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 80),
+        );
+        assert_eq!(hdr_v4[21], 0x01);
+        assert_eq!(&hdr_v4[22..26], &[1, 2, 3, 4]);
+
+        let v6 = Ipv6Addr::LOCALHOST;
+        let hdr_v6 = encode_vless_header(&uuid, "", &TargetAddr::Ip(IpAddr::V6(v6), 8443));
+        assert_eq!(hdr_v6[21], 0x03);
+        assert_eq!(&hdr_v6[22..38], &v6.octets());
+    }
+
+    #[test]
+    fn test_order_addrs_strategies() {
+        let v4_1: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let v4_2: SocketAddr = "1.0.0.1:443".parse().unwrap();
+        let v6_1: SocketAddr = "[2606:4700:4700::1111]:443".parse().unwrap();
+        let v6_2: SocketAddr = "[2606:4700:4700::1001]:443".parse().unwrap();
+        let input = vec![v4_1, v6_1, v4_2, v6_2];
+
+        assert_eq!(
+            order_addrs(input.clone(), IpPreference::PreferV4),
+            vec![v4_1, v4_2, v6_1, v6_2]
+        );
+        assert_eq!(
+            order_addrs(input.clone(), IpPreference::PreferV6),
+            vec![v6_1, v6_2, v4_1, v4_2]
+        );
+        assert_eq!(
+            order_addrs(input, IpPreference::Auto),
+            vec![v6_1, v4_1, v6_2, v4_2]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_dial_tcp_addrs_empty_and_preferences() {
+        let err = dial_tcp_addrs(vec![], IpPreference::Auto)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        let l4 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a4 = l4.local_addr().unwrap();
+
+        // If IPv6 loopback is available, test PreferV4, PreferV6, Auto, and fallback.
+        if let Ok(l6) = tokio::net::TcpListener::bind("[::1]:0").await {
+            let a6 = l6.local_addr().unwrap();
+
+            let s = dial_tcp_addrs(vec![a6, a4], IpPreference::PreferV4)
+                .await
+                .unwrap();
+            assert_eq!(s.peer_addr().unwrap(), a4);
+
+            let s = dial_tcp_addrs(vec![a4, a6], IpPreference::PreferV6)
+                .await
+                .unwrap();
+            assert_eq!(s.peer_addr().unwrap(), a6);
+
+            let s = dial_tcp_addrs(vec![a4, a6], IpPreference::Auto)
+                .await
+                .unwrap();
+            assert!(s.peer_addr().unwrap() == a6 || s.peer_addr().unwrap() == a4);
+
+            // Dead v4 port should immediately fall back to working v6 under PreferV4
+            let dead_l4 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dead_a4 = dead_l4.local_addr().unwrap();
+            drop(dead_l4);
+            let s = dial_tcp_addrs(vec![dead_a4, a6], IpPreference::PreferV4)
+                .await
+                .unwrap();
+            assert_eq!(s.peer_addr().unwrap(), a6);
+        } else {
+            let s = dial_tcp_addrs(vec![a4], IpPreference::Auto).await.unwrap();
+            assert_eq!(s.peer_addr().unwrap(), a4);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_vless_stream_plain_roundtrip() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = sock.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            // Send VLESS response header (version=0, addons_len=0) + payload
+            sock.write_all(&[0x00, 0x00]).await.unwrap();
+            sock.write_all(b"pong").await.unwrap();
+        });
+
+        let node = ProxyNode {
+            protocol: "vless".into(),
+            tag: "plain-vless".into(),
+            server: addr.ip().to_string(),
+            server_port: addr.port(),
+            uuid: [1u8; 16],
+            uuid_str: "01010101-0101-0101-0101-010101010101".into(),
+            flow: String::new(),
+            username: String::new(),
+            password: String::new(),
+            tls_enabled: false,
+            tls_insecure: false,
+            sni: String::new(),
+            ws_enabled: false,
+            ws_path: String::new(),
+            ws_host: String::new(),
+            early_data_len: 0,
+            is_reality: false,
+            reality_public_key: [0u8; 32],
+            reality_short_id: [0u8; 8],
+            supported: true,
+            source_sub: None,
+            ip_preference: None,
+        };
+        let target = TargetAddr::Domain("example.com".into(), 80);
+        let mut vs = VlessStream::connect_with_pref(&node, &target, IpPreference::PreferV4)
+            .await
+            .unwrap();
+        let mut out = [0u8; 4];
+        vs.read_exact(&mut out).await.unwrap();
+        assert_eq!(&out, b"pong");
+        server.await.unwrap();
     }
 }

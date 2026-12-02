@@ -190,6 +190,7 @@ impl ClashProxyFields {
                     reality_short_id,
                     supported: reality_ok,
                     source_sub: None,
+                    ip_preference: None,
                 })
             }
             "trojan" => {
@@ -235,6 +236,7 @@ impl ClashProxyFields {
                     reality_short_id: [0u8; 8],
                     supported: true,
                     source_sub: None,
+                    ip_preference: None,
                 })
             }
             "hysteria2" | "hy2" => Some(ProxyNode {
@@ -259,6 +261,7 @@ impl ClashProxyFields {
                 reality_short_id: [0u8; 8],
                 supported: true,
                 source_sub: None,
+                ip_preference: None,
             }),
             "socks5" | "socks" => Some(ProxyNode {
                 protocol: "socks".to_string(),
@@ -282,6 +285,7 @@ impl ClashProxyFields {
                 reality_short_id: [0u8; 8],
                 supported: true,
                 source_sub: None,
+                ip_preference: None,
             }),
             "http" => Some(ProxyNode {
                 protocol: "http".to_string(),
@@ -305,6 +309,7 @@ impl ClashProxyFields {
                 reality_short_id: [0u8; 8],
                 supported: true,
                 source_sub: None,
+                ip_preference: None,
             }),
             _ => None,
         }

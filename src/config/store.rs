@@ -177,5 +177,43 @@ mod tests {
         assert!(h.starts_with("v1:"));
         assert!(verify_password("my_secret_123", &h));
         assert!(!verify_password("admin", &h));
+        assert!(!verify_password("admin", "v2:abc:def"));
+        assert!(!verify_password("admin", "v1:onlyone"));
+        assert!(!verify_password("admin", "v1:salt:short"));
+    }
+
+    #[test]
+    fn test_save_and_load_state_atomic_roundtrip() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("zxproxy_test_state_{}.json", std::process::id()));
+        let saved = SavedState {
+            active_node_tag: "N1".into(),
+            nodes: vec![],
+            groups: vec![],
+            outbound_groups: vec![],
+            subscriptions: vec![],
+            admin_password_hash: "v1:aa:bb".into(),
+            speedtest_target: "cloudflare".into(),
+            ip_preference: super::super::model::IpPreference::Auto,
+        };
+        save_state_atomic(&path, &saved).unwrap();
+        let loaded = load_saved_state(&path).unwrap();
+        assert_eq!(loaded.active_node_tag, "N1");
+        assert_eq!(loaded.speedtest_target, "cloudflare");
+        assert_eq!(
+            loaded.ip_preference,
+            super::super::model::IpPreference::Auto
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_load_singbox_config_errors() {
+        assert!(load_singbox_config("/nonexistent/zxproxy_missing.json").is_err());
+        let mut path = std::env::temp_dir();
+        path.push(format!("zxproxy_bad_cfg_{}.json", std::process::id()));
+        fs::write(&path, "{not valid json").unwrap();
+        assert!(load_singbox_config(&path).is_err());
+        let _ = fs::remove_file(&path);
     }
 }

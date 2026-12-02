@@ -139,6 +139,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         saved_active,
         saved_pw_hash,
         saved_speedtest_target,
+        saved_ip_preference,
     ) = if let Some(ref sp) = state_path {
         if let Some(st) = config::load_saved_state(sp) {
             eprintln!(
@@ -157,6 +158,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(st.active_node_tag),
                 st.admin_password_hash,
                 st.speedtest_target,
+                st.ip_preference,
             )
         } else {
             (
@@ -167,6 +169,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 None,
                 String::new(),
                 "google".to_string(),
+                config::IpPreference::default(),
             )
         }
     } else {
@@ -178,6 +181,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             None,
             String::new(),
             "google".to_string(),
+            config::IpPreference::default(),
         )
     };
 
@@ -248,6 +252,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             state_path,
         ));
         state.set_speedtest_target(&saved_speedtest_target);
+        state.set_ip_preference(saved_ip_preference);
 
         let dns_task = tokio::spawn(async move {
             if let Err(e) = dns::run_dns_server(dns_sock, dns_upstream, pool, rules).await {

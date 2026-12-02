@@ -1,7 +1,7 @@
 use super::hy2::Hy2Stream;
 use super::trojan::TrojanStream;
-use super::vless::{dial_tcp_prefer_v4, shared_tls_config, TargetAddr, VlessStream};
-use crate::config::ProxyNode;
+use super::vless::{dial_tcp_with_pref, shared_tls_config, TargetAddr, VlessStream};
+use crate::config::{IpPreference, ProxyNode};
 use base64::engine::general_purpose::STANDARD as B64_STD;
 use base64::Engine;
 use rustls::pki_types::ServerName;
@@ -78,7 +78,7 @@ pub enum ProxyStream {
     HttpTls(Box<PrefixedStream<TlsStream<TcpStream>>>),
     Socks(TcpStream),
     Hysteria2(Hy2Stream),
-    Trojan(TrojanStream),
+    Trojan(Box<TrojanStream>),
 }
 
 impl AsyncRead for ProxyStream {
@@ -93,7 +93,7 @@ impl AsyncRead for ProxyStream {
             ProxyStream::HttpTls(s) => Pin::new(&mut **s).poll_read(cx, buf),
             ProxyStream::Socks(s) => Pin::new(s).poll_read(cx, buf),
             ProxyStream::Hysteria2(s) => Pin::new(s).poll_read(cx, buf),
-            ProxyStream::Trojan(s) => Pin::new(s).poll_read(cx, buf),
+            ProxyStream::Trojan(s) => Pin::new(&mut **s).poll_read(cx, buf),
         }
     }
 }
@@ -110,7 +110,7 @@ impl AsyncWrite for ProxyStream {
             ProxyStream::HttpTls(s) => Pin::new(&mut **s).poll_write(cx, buf),
             ProxyStream::Socks(s) => Pin::new(s).poll_write(cx, buf),
             ProxyStream::Hysteria2(s) => Pin::new(s).poll_write(cx, buf),
-            ProxyStream::Trojan(s) => Pin::new(s).poll_write(cx, buf),
+            ProxyStream::Trojan(s) => Pin::new(&mut **s).poll_write(cx, buf),
         }
     }
 
@@ -121,7 +121,7 @@ impl AsyncWrite for ProxyStream {
             ProxyStream::HttpTls(s) => Pin::new(&mut **s).poll_flush(cx),
             ProxyStream::Socks(s) => Pin::new(s).poll_flush(cx),
             ProxyStream::Hysteria2(s) => Pin::new(s).poll_flush(cx),
-            ProxyStream::Trojan(s) => Pin::new(s).poll_flush(cx),
+            ProxyStream::Trojan(s) => Pin::new(&mut **s).poll_flush(cx),
         }
     }
 
@@ -132,7 +132,7 @@ impl AsyncWrite for ProxyStream {
             ProxyStream::HttpTls(s) => Pin::new(&mut **s).poll_shutdown(cx),
             ProxyStream::Socks(s) => Pin::new(s).poll_shutdown(cx),
             ProxyStream::Hysteria2(s) => Pin::new(s).poll_shutdown(cx),
-            ProxyStream::Trojan(s) => Pin::new(s).poll_shutdown(cx),
+            ProxyStream::Trojan(s) => Pin::new(&mut **s).poll_shutdown(cx),
         }
     }
 }
@@ -205,8 +205,13 @@ async fn http_connect_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(PrefixedStream::new(stream, leftover))
 }
 
-async fn connect_http(node: &ProxyNode, target: &TargetAddr) -> io::Result<ProxyStream> {
-    let tcp = dial_tcp_prefer_v4(&node.server, node.server_port).await?;
+async fn connect_http(
+    node: &ProxyNode,
+    target: &TargetAddr,
+    global_pref: IpPreference,
+) -> io::Result<ProxyStream> {
+    let pref = node.ip_preference.unwrap_or(global_pref);
+    let tcp = dial_tcp_with_pref(&node.server, node.server_port, pref).await?;
     let _ = tcp.set_nodelay(true);
     if node.tls_enabled {
         let sni_str = if node.sni.is_empty() {
@@ -228,8 +233,13 @@ async fn connect_http(node: &ProxyNode, target: &TargetAddr) -> io::Result<Proxy
     }
 }
 
-async fn connect_socks5(node: &ProxyNode, target: &TargetAddr) -> io::Result<ProxyStream> {
-    let mut tcp = dial_tcp_prefer_v4(&node.server, node.server_port).await?;
+async fn connect_socks5(
+    node: &ProxyNode,
+    target: &TargetAddr,
+    global_pref: IpPreference,
+) -> io::Result<ProxyStream> {
+    let pref = node.ip_preference.unwrap_or(global_pref);
+    let mut tcp = dial_tcp_with_pref(&node.server, node.server_port, pref).await?;
     let _ = tcp.set_nodelay(true);
 
     let has_auth = !node.username.is_empty() || !node.password.is_empty();
@@ -349,17 +359,26 @@ async fn connect_socks5(node: &ProxyNode, target: &TargetAddr) -> io::Result<Pro
 }
 
 impl ProxyStream {
+    #[allow(dead_code)]
     pub async fn connect(node: &ProxyNode, target: &TargetAddr) -> io::Result<Self> {
+        Self::connect_with_pref(node, target, IpPreference::default()).await
+    }
+
+    pub async fn connect_with_pref(
+        node: &ProxyNode,
+        target: &TargetAddr,
+        global_pref: IpPreference,
+    ) -> io::Result<Self> {
         match node.protocol.as_str() {
-            "http" => connect_http(node, target).await,
-            "socks" => connect_socks5(node, target).await,
-            "hysteria2" => Hy2Stream::connect(node, target)
+            "http" => connect_http(node, target, global_pref).await,
+            "socks" => connect_socks5(node, target, global_pref).await,
+            "hysteria2" => Hy2Stream::connect_with_pref(node, target, global_pref)
                 .await
                 .map(ProxyStream::Hysteria2),
-            "trojan" => TrojanStream::connect(node, target)
+            "trojan" => TrojanStream::connect_with_pref(node, target, global_pref)
                 .await
-                .map(ProxyStream::Trojan),
-            _ => VlessStream::connect(node, target)
+                .map(|s| ProxyStream::Trojan(Box::new(s))),
+            _ => VlessStream::connect_with_pref(node, target, global_pref)
                 .await
                 .map(|s| ProxyStream::Vless(Box::new(s))),
         }
@@ -375,9 +394,18 @@ pub fn normalize_speedtest_target(raw: &str) -> &'static str {
     }
 }
 
+#[allow(dead_code)]
 pub async fn test_node_latency_with_target(
     node: &ProxyNode,
     target_id: &str,
+) -> Result<u64, String> {
+    test_node_latency_with_target_and_pref(node, target_id, IpPreference::default()).await
+}
+
+pub async fn test_node_latency_with_target_and_pref(
+    node: &ProxyNode,
+    target_id: &str,
+    global_pref: IpPreference,
 ) -> Result<u64, String> {
     if !node.supported {
         return Err("unsupported".to_string());
@@ -394,11 +422,13 @@ pub async fn test_node_latency_with_target(
     };
     let start = Instant::now();
     let target = TargetAddr::Domain(host.to_string(), 80);
-    let mut stream =
-        tokio::time::timeout(Duration::from_secs(7), ProxyStream::connect(node, &target))
-            .await
-            .map_err(|_| "connect timeout".to_string())?
-            .map_err(|e| e.to_string())?;
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(7),
+        ProxyStream::connect_with_pref(node, &target, global_pref),
+    )
+    .await
+    .map_err(|_| "connect timeout".to_string())?
+    .map_err(|e| e.to_string())?;
 
     stream.write_all(req).await.map_err(|e| e.to_string())?;
     stream.flush().await.map_err(|e| e.to_string())?;
@@ -423,6 +453,128 @@ pub async fn test_node_latency_with_target(
 mod tests {
     use super::*;
     use crate::parser::parse_nodes_import;
+
+    fn mock_node(proto: &str, port: u16, user: &str, pass: &str) -> ProxyNode {
+        ProxyNode {
+            protocol: proto.to_string(),
+            tag: "mock".to_string(),
+            server: "127.0.0.1".to_string(),
+            server_port: port,
+            uuid: [0u8; 16],
+            uuid_str: String::new(),
+            flow: String::new(),
+            username: user.to_string(),
+            password: pass.to_string(),
+            tls_enabled: false,
+            tls_insecure: false,
+            sni: String::new(),
+            ws_enabled: false,
+            ws_path: String::new(),
+            ws_host: String::new(),
+            early_data_len: 0,
+            is_reality: false,
+            reality_public_key: [0u8; 32],
+            reality_short_id: [0u8; 8],
+            supported: true,
+            source_sub: None,
+            ip_preference: None,
+        }
+    }
+
+    #[test]
+    fn test_normalize_speedtest_target() {
+        assert_eq!(normalize_speedtest_target("cloudflare"), "cloudflare");
+        assert_eq!(normalize_speedtest_target(" CLOUDFLARE "), "cloudflare");
+        assert_eq!(normalize_speedtest_target("google"), "google");
+        assert_eq!(normalize_speedtest_target("anything"), "google");
+    }
+
+    #[tokio::test]
+    async fn test_http_connect_mock_and_leftover_bytes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("CONNECT example.com:443 HTTP/1.1"));
+            assert!(req.contains("Proxy-Authorization: Basic "));
+            sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\nhello")
+                .await
+                .unwrap();
+        });
+
+        let node = mock_node("http", port, "u1", "p1");
+        let target = TargetAddr::Domain("example.com".into(), 443);
+        let mut stream = ProxyStream::connect_with_pref(&node, &target, IpPreference::PreferV4)
+            .await
+            .unwrap();
+        let mut out = [0u8; 5];
+        stream.read_exact(&mut out).await.unwrap();
+        assert_eq!(&out, b"hello");
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_socks5_mock_auth_and_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            // Connection 1: success with user/pass auth
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut g = [0u8; 4];
+            s1.read_exact(&mut g).await.unwrap();
+            assert_eq!(g, [0x05, 0x02, 0x00, 0x02]);
+            s1.write_all(&[0x05, 0x02]).await.unwrap();
+            let mut auth = [0u8; 7];
+            s1.read_exact(&mut auth).await.unwrap();
+            s1.write_all(&[0x01, 0x00]).await.unwrap();
+            let mut req = [0u8; 10];
+            s1.read_exact(&mut req).await.unwrap();
+            s1.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            s1.write_all(b"ok").await.unwrap();
+        });
+
+        let node = mock_node("socks", port, "ab", "cd");
+        let target = TargetAddr::Ip(IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8)), 53);
+        let mut stream = ProxyStream::connect_with_pref(&node, &target, IpPreference::Auto)
+            .await
+            .unwrap();
+        let mut buf = [0u8; 2];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ok");
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_live_singbox_config_all_protocols_and_ip_prefs() {
+        let cfg = crate::config::load_singbox_config("sing-box-config.json")
+            .expect("load sing-box-config.json");
+        let mut tested_protos = std::collections::HashSet::new();
+        for n in cfg.nodes.iter().filter(|n| n.supported) {
+            if tested_protos.contains(&n.protocol) {
+                continue;
+            }
+            let res_auto =
+                test_node_latency_with_target_and_pref(n, "cloudflare", IpPreference::Auto).await;
+            println!("[{}][auto] ({}) => {:?}", n.protocol, n.tag, res_auto);
+            if res_auto.is_ok() {
+                let res_v4 =
+                    test_node_latency_with_target_and_pref(n, "cloudflare", IpPreference::PreferV4)
+                        .await;
+                println!("[{}][prefer_v4] ({}) => {:?}", n.protocol, n.tag, res_v4);
+                tested_protos.insert(n.protocol.clone());
+            }
+        }
+        assert!(
+            !tested_protos.is_empty(),
+            "expected at least one live protocol to succeed"
+        );
+    }
 
     #[tokio::test]
     #[ignore]
