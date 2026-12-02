@@ -138,10 +138,6 @@ jobs:
             scripts/zxproxy.sh \
             dist/stage/zxproxy.sh
 
-          cp \
-            sing-box-config.json \
-            dist/stage/sing-box-config.json
-
           chmod +x \
             dist/stage/zxproxy \
             dist/stage/zxproxy.sh
@@ -150,8 +146,7 @@ jobs:
             "dist/${ARCHIVE}" \
             -C dist/stage \
             zxproxy \
-            zxproxy.sh \
-            sing-box-config.json
+            zxproxy.sh
 
           (
             cd dist
@@ -222,7 +217,7 @@ jobs:
 
           > **前置条件**：请先为路由器开启持久化 SSH 登录，参见 [ZTE-WenTian-SR7410-telnet-ssh](https://github.com/geekdex/ZTE-WenTian-SR7410-telnet-ssh)。
 
-          下载附件 \`${ARCHIVE}\` 并解压（内含 \`zxproxy\`、\`zxproxy.sh\`、\`sing-box-config.json\`）：
+          下载附件 \`${ARCHIVE}\` 并解压（内含 \`zxproxy\`、\`zxproxy.sh\`）：
 
           \`\`\`bash
           # 解压发布包到当前目录
@@ -234,9 +229,6 @@ jobs:
           \`\`\`bash
           # 创建目录并上传 zxproxy 二进制文件
           ssh sr7410 'mkdir -p /Plugin/zxproxy && cat > /Plugin/zxproxy/zxproxy && chmod +x /Plugin/zxproxy/zxproxy' < zxproxy
-
-          # 上传默认配置文件
-          ssh sr7410 'cat > /Plugin/zxproxy/sing-box-config.json' < sing-box-config.json
 
           # 上传守护脚本并赋予执行权限
           ssh sr7410 'cat > /Plugin/zxproxy/zxproxy.sh && chmod +x /Plugin/zxproxy/zxproxy.sh' < zxproxy.sh
