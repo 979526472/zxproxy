@@ -18,7 +18,7 @@ env:
 
 jobs:
   build-and-release:
-    name: Build (${{ env.TARGET }}) and Release
+    name: Build (aarch64-unknown-linux-musl) and Release
     runs-on: ubuntu-latest
 
     steps:
