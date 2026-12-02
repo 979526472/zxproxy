@@ -25,10 +25,11 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Install cross-compilation toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+      # 使用 cross 提供完整的 Rust + musl + AArch64 交叉编译环境
+      - name: Install cross
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -39,10 +40,15 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build release binary
-        env:
-          CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
-          AR_aarch64_unknown_linux_musl: aarch64-linux-gnu-ar
-        run: cargo build --release --locked --target "${{ env.TARGET }}"
+        run: |
+          cross build \
+            --release \
+            --locked \
+            --target "${{ env.TARGET }}"
+
+      - name: Verify binary
+        run: |
+          file "target/${{ env.TARGET }}/release/zxproxy"
 
       - name: Package release archive
         id: package
@@ -51,15 +57,34 @@ jobs:
           ARCHIVE="zxproxy-${TAG}-${{ env.TARGET }}.tar.gz"
 
           mkdir -p dist/stage
-          cp "target/${{ env.TARGET }}/release/zxproxy" dist/stage/zxproxy
-          cp scripts/zxproxy.sh dist/stage/zxproxy.sh
-          cp sing-box-config.json dist/stage/sing-box-config.json
-          chmod +x dist/stage/zxproxy dist/stage/zxproxy.sh
 
-          tar -czf "dist/${ARCHIVE}" -C dist/stage zxproxy zxproxy.sh sing-box-config.json
-          (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          cp "target/${{ env.TARGET }}/release/zxproxy" \
+            dist/stage/zxproxy
+
+          cp scripts/zxproxy.sh \
+            dist/stage/zxproxy.sh
+
+          cp sing-box-config.json \
+            dist/stage/sing-box-config.json
+
+          chmod +x \
+            dist/stage/zxproxy \
+            dist/stage/zxproxy.sh
+
+          tar -czf \
+            "dist/${ARCHIVE}" \
+            -C dist/stage \
+            zxproxy \
+            zxproxy.sh \
+            sing-box-config.json
+
+          (
+            cd dist
+            sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
+          )
 
           ls -lh dist/
+
           echo "archive=${ARCHIVE}" >> "$GITHUB_OUTPUT"
 
       - name: Upload release assets
@@ -68,6 +93,7 @@ jobs:
         run: |
           TAG="${{ github.event.release.tag_name }}"
           ARCHIVE="${{ steps.package.outputs.archive }}"
+
           gh release upload "${TAG}" \
             "dist/${ARCHIVE}" \
             "dist/${ARCHIVE}.sha256" \
@@ -82,27 +108,37 @@ jobs:
           EXISTING_BODY="dist/existing_body.md"
           FINAL_NOTES="dist/release_notes.md"
 
-          gh release view "${TAG}" --json body --jq '.body // ""' > "${EXISTING_BODY}"
+          gh release view "${TAG}" \
+            --json body \
+            --jq '.body // ""' \
+            > "${EXISTING_BODY}"
 
           # 若支持重复运行，移除此前自动插入的安装说明区块，避免重复拼接
           python3 - "${EXISTING_BODY}" <<'PY'
-          import re, sys
+          import re
+          import sys
+
           path = sys.argv[1]
+
           text = open(path, "r", encoding="utf-8").read()
+
           text = re.sub(
               r"<!-- zxproxy-install-start -->.*?<!-- zxproxy-install-end -->\s*",
               "",
               text,
               flags=re.DOTALL,
           ).lstrip()
+
           open(path, "w", encoding="utf-8").write(text)
           PY
 
           # 若发布时未填写/未生成变更记录，自动通过 GitHub API 生成
           if [ ! -s "${EXISTING_BODY}" ]; then
-            gh api "repos/${{ github.repository }}/releases/generate-notes" \
+            gh api \
+              "repos/${{ github.repository }}/releases/generate-notes" \
               -f tag_name="${TAG}" \
-              --jq '.body // ""' > "${EXISTING_BODY}" || true
+              --jq '.body // ""' \
+              > "${EXISTING_BODY}" || true
           fi
 
           cat > "${FINAL_NOTES}" <<EOF
@@ -168,4 +204,5 @@ jobs:
             cat "${EXISTING_BODY}" >> "${FINAL_NOTES}"
           fi
 
-          gh release edit "${TAG}" --notes-file "${FINAL_NOTES}"
+          gh release edit "${TAG}" \
+            --notes-file "${FINAL_NOTES}"
