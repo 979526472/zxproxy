@@ -217,6 +217,65 @@ impl UriSchemeParser for Hysteria2UriParser {
     }
 }
 
+/// Strategy for `trojan://` share URIs.
+pub struct TrojanUriParser;
+
+impl UriSchemeParser for TrojanUriParser {
+    fn schemes(&self) -> &'static [&'static str] {
+        &["trojan"]
+    }
+
+    fn parse(&self, _scheme: &str, rest: &str) -> Option<ProxyNode> {
+        let (authority, query, frag) = split_uri_parts(rest);
+        let (password_raw, hostport) = authority.split_once('@')?;
+        let password = percent_decode(password_raw);
+        let (server, server_port) = parse_hostport(hostport, 443)?;
+        let params = parse_query_params(query);
+        let sni = params
+            .get("sni")
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .unwrap_or_else(|| server.clone());
+        let tls_insecure = bool_param(&params, &["allowinsecure", "insecure"]);
+        let tr_type = params.get("type").map(|s| s.as_str()).unwrap_or("tcp");
+        let ws_enabled = tr_type == "ws";
+        let (ws_path, early_data_len) = if ws_enabled {
+            parse_ws_early_data(params.get("path").map(|s| s.as_str()).unwrap_or("/"))
+        } else {
+            ("/".to_string(), 0)
+        };
+        let ws_host = params
+            .get("host")
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .unwrap_or_else(|| sni.clone());
+        let tag = format_tag(&frag, &server, server_port);
+        Some(ProxyNode {
+            protocol: "trojan".to_string(),
+            tag,
+            server,
+            server_port,
+            uuid: [0u8; 16],
+            uuid_str: String::new(),
+            flow: String::new(),
+            username: String::new(),
+            password,
+            tls_enabled: true,
+            tls_insecure,
+            sni,
+            ws_enabled,
+            ws_path,
+            ws_host,
+            early_data_len,
+            is_reality: false,
+            reality_public_key: [0u8; 32],
+            reality_short_id: [0u8; 8],
+            supported: true,
+            source_sub: None,
+        })
+    }
+}
+
 /// Strategy for `http://`, `https://`, `socks://`, and `socks5://` share URIs.
 pub struct HttpSocksUriParser;
 
@@ -286,6 +345,7 @@ impl UriParserRegistry {
             strategies: vec![
                 Box::new(VlessUriParser),
                 Box::new(Hysteria2UriParser),
+                Box::new(TrojanUriParser),
                 Box::new(HttpSocksUriParser),
             ],
         }

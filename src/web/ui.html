@@ -359,7 +359,7 @@ tr:last-child td{border-bottom:none;}
           </div>
         </div>
         <div class="muted" style="font-size:12px;margin-bottom:12px;">
-          支持 Sing-box JSON、Clash YAML、Base64、分享链接等自适应格式；支持配置同名节点处理策略与自动更新计划。
+          支持 Sing-box JSON、Clash YAML/JSON、Base64、分享链接等自适应格式；支持配置同名节点处理策略与自动更新计划。
         </div>
         <div id="sub-list" class="list-cards"></div>
       </div>
@@ -425,7 +425,7 @@ tr:last-child td{border-bottom:none;}
           </div>
         </div>
         <div class="muted" style="font-size:12px;margin-bottom:12px;">
-          节点以名称作为唯一标识。支持 VLESS / Hysteria2 / SOCKS5 / HTTP。
+          节点以名称作为唯一标识。支持 VLESS / Trojan / Hysteria2 / SOCKS5 / HTTP。
         </div>
         <div id="node-list" class="list-cards"></div>
       </div>
@@ -574,7 +574,7 @@ tr:last-child td{border-bottom:none;}
           <label>节点配置内容（支持 Sing-box JSON、Clash YAML / JSON、分享链接或 Base64）</label>
           <button type="button" class="sm sec" onclick="fillJsonExample()">填入示例</button>
         </div>
-        <textarea id="json-import-raw" rows="10" placeholder="粘贴 Sing-box JSON（单个/数组/outbounds）、Clash YAML/JSON（proxies）、vless:// / hy2:// / http:// / socks5:// 链接或 Base64 内容..."></textarea>
+        <textarea id="json-import-raw" rows="10" placeholder="粘贴 Sing-box JSON（单个/数组/outbounds）、Clash YAML/JSON（proxies）、vless:// / hy2:// / trojan:// / http:// / socks5:// 链接或 Base64 内容..."></textarea>
       </div>
       <div class="field">
         <label>同名节点处理策略</label>
