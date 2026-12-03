@@ -7,6 +7,8 @@ use tokio::net::UdpSocket;
 
 const QTYPE_A: u16 = 1;
 const QTYPE_AAAA: u16 = 28;
+const QTYPE_SVCB: u16 = 64;
+const QTYPE_HTTPS: u16 = 65;
 const QCLASS_IN: u16 = 1;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -162,7 +164,7 @@ pub async fn run_dns_server(
                             peer.ip()
                         );
                         return;
-                    } else if q.qtype == QTYPE_AAAA {
+                    } else if matches!(q.qtype, QTYPE_AAAA | QTYPE_SVCB | QTYPE_HTTPS) {
                         let resp = build_nodata_response(&req, &q);
                         let _ = sock_clone.send_to(&resp, peer).await;
                         return;
@@ -256,20 +258,22 @@ mod tests {
         assert_eq!(&buf[0..2], &[0xaa, 0xbb]);
         assert_eq!(&buf[n - 4..n - 1], &[198, 19, 240]);
 
-        // AAAA query for example.com -> NODATA (ANCOUNT=0)
-        let mut q_aaaa = q_a.clone();
-        q_aaaa[0] = 0xcc;
-        q_aaaa[1] = 0xdd;
-        let qtype_idx = q_aaaa.len() - 3;
-        q_aaaa[qtype_idx] = 28; // QTYPE_AAAA
-        client.send_to(&q_aaaa, dns_addr).await.unwrap();
-        let (n2, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(n2 >= 12);
-        assert_eq!(&buf[0..2], &[0xcc, 0xdd]);
-        assert_eq!(&buf[6..8], &[0x00, 0x00]);
+        // AAAA / HTTPS / SVCB queries for example.com -> NODATA (ANCOUNT=0)
+        for (idx, qtype) in [QTYPE_AAAA, QTYPE_HTTPS, QTYPE_SVCB].iter().enumerate() {
+            let mut q_nodata = q_a.clone();
+            q_nodata[0] = 0xcc + idx as u8;
+            q_nodata[1] = 0xdd;
+            let qtype_idx = q_nodata.len() - 3;
+            q_nodata[qtype_idx] = *qtype as u8;
+            client.send_to(&q_nodata, dns_addr).await.unwrap();
+            let (n2, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n2 >= 12);
+            assert_eq!(&buf[0..2], &[0xcc + idx as u8, 0xdd]);
+            assert_eq!(&buf[6..8], &[0x00, 0x00]);
+        }
 
         srv.abort();
     }

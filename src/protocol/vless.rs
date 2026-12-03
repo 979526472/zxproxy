@@ -8,12 +8,13 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
     ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme,
 };
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
@@ -742,6 +743,45 @@ pub async fn dial_tcp_addrs(addrs: Vec<SocketAddr>, pref: IpPreference) -> io::R
     Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no ip resolved")))
 }
 
+const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+const DNS_CACHE_MAX_ENTRIES: usize = 256;
+
+type DnsCacheMap = HashMap<String, (Vec<IpAddr>, Instant)>;
+
+fn dns_cache() -> &'static Mutex<DnsCacheMap> {
+    static CACHE: OnceLock<Mutex<DnsCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lookup_cached_ips(host: &str) -> Option<Vec<IpAddr>> {
+    let mut cache = dns_cache().lock().unwrap();
+    if let Some((ips, ts)) = cache.get(host) {
+        if ts.elapsed() < DNS_CACHE_TTL && !ips.is_empty() {
+            return Some(ips.clone());
+        }
+        cache.remove(host);
+    }
+    None
+}
+
+fn store_cached_ips(host: &str, ips: &[IpAddr]) {
+    if ips.is_empty() {
+        return;
+    }
+    let mut cache = dns_cache().lock().unwrap();
+    if cache.len() >= DNS_CACHE_MAX_ENTRIES && !cache.contains_key(host) {
+        cache.retain(|_, (_, ts)| ts.elapsed() < DNS_CACHE_TTL);
+        if cache.len() >= DNS_CACHE_MAX_ENTRIES {
+            cache.clear();
+        }
+    }
+    cache.insert(host.to_string(), (ips.to_vec(), Instant::now()));
+}
+
+fn invalidate_cached_ips(host: &str) {
+    dns_cache().lock().unwrap().remove(host);
+}
+
 /// Dial TCP using the specified `IpPreference` (`Auto` / `PreferV4` / `PreferV6`).
 pub async fn dial_tcp_with_pref(
     host: &str,
@@ -756,6 +796,16 @@ pub async fn dial_tcp_with_pref(
                 io::Error::new(io::ErrorKind::TimedOut, format!("connect {} timeout", addr))
             })?;
     }
+    if let Some(ips) = lookup_cached_ips(host) {
+        let addrs: Vec<SocketAddr> = ips
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect();
+        if let Ok(stream) = dial_tcp_addrs(addrs, pref).await {
+            return Ok(stream);
+        }
+        invalidate_cached_ips(host);
+    }
     let addrs: Vec<SocketAddr> = tokio::time::timeout(
         Duration::from_secs(4),
         tokio::net::lookup_host((host, port)),
@@ -763,6 +813,8 @@ pub async fn dial_tcp_with_pref(
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("dns {} timeout", host)))??
     .collect();
+    let ips: Vec<IpAddr> = addrs.iter().map(|a| a.ip()).collect();
+    store_cached_ips(host, &ips);
     dial_tcp_addrs(addrs, pref).await
 }
 
