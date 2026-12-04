@@ -250,6 +250,21 @@ mod tests {
             );
         }
 
+        let dash_html = render_page("/").expect("dashboard must render");
+        for id in [
+            "id=\"st-speed\"",
+            "id=\"st-traffic\"",
+            "id=\"st-fakeip\"",
+            "id=\"st-cpu\"",
+            "id=\"st-mem\"",
+            "id=\"st-rss\"",
+            "id=\"st-load\"",
+            "id=\"res-chart-wrap\"",
+            "id=\"res-chart-tip\"",
+        ] {
+            assert!(dash_html.contains(id), "dashboard missing {}", id);
+        }
+
         assert!(render_page("/nonexistent").is_none());
     }
 

@@ -27,6 +27,10 @@ function fmtBytes(b) {
   if (b < 1073741824) return (b / 1048576).toFixed(1) + ' MB';
   return (b / 1073741824).toFixed(2) + ' GB';
 }
+function fmtSpeed(bps) {
+  const v = Math.max(0, Math.round(bps || 0));
+  return fmtBytes(v) + '/s';
+}
 function fmtDur(s) {
   const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
   return (d ? d + '天' : '') + (h ? h + '小时' : '') + m + '分';
@@ -152,6 +156,10 @@ document.addEventListener('visibilitychange', () => {
     if (canPoll) refreshStatus();
     scheduleNextPoll();
   }
+});
+window.addEventListener('pagehide', () => {
+  APP_BOOTED = false;
+  stopPolling();
 });
 
 function renderHeader(s) {

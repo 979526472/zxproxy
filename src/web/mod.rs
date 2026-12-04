@@ -57,6 +57,8 @@ struct StatusResponse {
     rss_kb: u64,
     cpu_affinity: String,
     sys_cpu_percent: Option<f64>,
+    sys_cpu_temp_c: Option<f64>,
+    sys_load_1m: Option<f64>,
     sys_mem_total_kb: u64,
     sys_mem_used_kb: u64,
     sys_mem_percent: f64,
@@ -274,6 +276,121 @@ fn read_system_mem() -> (u64, u64, f64) {
         0.0
     };
     (total, used, pct)
+}
+
+fn parse_thermal_temp_c(raw: &str) -> Option<f64> {
+    let v = raw.trim().parse::<f64>().ok()?;
+    if !v.is_finite() {
+        return None;
+    }
+    // Linux thermal/hwmon sysfs typically reports millidegrees Celsius (e.g. 45200).
+    let c = if v >= 1000.0 { v / 1000.0 } else { v };
+    if c <= 0.0 || c > 150.0 {
+        return None;
+    }
+    Some((c * 10.0).round() / 10.0)
+}
+
+fn is_cpu_thermal_label(label: &str) -> bool {
+    let lower = label.trim().to_ascii_lowercase();
+    ["cpu", "soc", "tsens", "core", "pkg", "ap"]
+        .iter()
+        .any(|kw| lower.contains(kw))
+}
+
+fn parse_proc_tempsensor(raw: &str) -> Option<f64> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("temper value:") {
+            return parse_thermal_temp_c(rest);
+        }
+    }
+    None
+}
+
+/// On-demand CPU/SoC temperature from Linux sysfs (`thermal_zone`/`hwmon`) or ZTE `/proc/tempsensor`.
+fn read_system_cpu_temp_c() -> Option<f64> {
+    if let Ok(raw) = std::fs::read_to_string("/proc/tempsensor") {
+        if let Some(temp_c) = parse_proc_tempsensor(&raw) {
+            return Some(temp_c);
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir("/sys/class/thermal") {
+        let mut fallback = None;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name.to_string_lossy().starts_with("thermal_zone") {
+                continue;
+            }
+            let dir = entry.path();
+            let Ok(temp_raw) = std::fs::read_to_string(dir.join("temp")) else {
+                continue;
+            };
+            let Some(temp_c) = parse_thermal_temp_c(&temp_raw) else {
+                continue;
+            };
+            let kind = std::fs::read_to_string(dir.join("type")).unwrap_or_default();
+            if is_cpu_thermal_label(&kind) {
+                return Some(temp_c);
+            }
+            if fallback.is_none() {
+                fallback = Some(temp_c);
+            }
+        }
+        if fallback.is_some() {
+            return fallback;
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir("/sys/class/hwmon") {
+        let mut fallback = None;
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let hw_name = std::fs::read_to_string(dir.join("name")).unwrap_or_default();
+            let Ok(files) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for file in files.flatten() {
+                let fname = file.file_name();
+                let fname = fname.to_string_lossy();
+                if !(fname.starts_with("temp") && fname.ends_with("_input")) {
+                    continue;
+                }
+                let Ok(temp_raw) = std::fs::read_to_string(file.path()) else {
+                    continue;
+                };
+                let Some(temp_c) = parse_thermal_temp_c(&temp_raw) else {
+                    continue;
+                };
+                let label_path = dir.join(fname.replace("_input", "_label"));
+                let label = std::fs::read_to_string(label_path).unwrap_or_default();
+                if is_cpu_thermal_label(&label) || is_cpu_thermal_label(&hw_name) {
+                    return Some(temp_c);
+                }
+                if fallback.is_none() {
+                    fallback = Some(temp_c);
+                }
+            }
+        }
+        return fallback;
+    }
+
+    None
+}
+
+fn parse_loadavg_1m(raw: &str) -> Option<f64> {
+    let v = raw.split_whitespace().next()?.parse::<f64>().ok()?;
+    if !v.is_finite() || v < 0.0 {
+        return None;
+    }
+    Some((v * 100.0).round() / 100.0)
+}
+
+/// On-demand 1-minute system load average from `/proc/loadavg`.
+fn read_system_load_1m() -> Option<f64> {
+    let raw = std::fs::read_to_string("/proc/loadavg").ok()?;
+    parse_loadavg_1m(&raw)
 }
 
 fn extract_session_cookie(req_head: &str) -> Option<String> {
@@ -567,6 +684,8 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
         ("GET", "/api/status") => {
             let (rss_kb, cpu_affinity) = read_proc_status();
             let sys_cpu_percent = read_system_cpu_percent(&state);
+            let sys_cpu_temp_c = read_system_cpu_temp_c();
+            let sys_load_1m = read_system_load_1m();
             let (sys_mem_total_kb, sys_mem_used_kb, sys_mem_percent) = read_system_mem();
             let active_tag = state.active_node_tag.read().unwrap().clone();
             let lats = state.latencies_ms.read().unwrap().clone();
@@ -615,6 +734,8 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                 rss_kb,
                 cpu_affinity,
                 sys_cpu_percent,
+                sys_cpu_temp_c,
+                sys_load_1m,
                 sys_mem_total_kb,
                 sys_mem_used_kb,
                 sys_mem_percent,
@@ -1539,6 +1660,64 @@ mod tests {
         client.read_to_end(&mut resp).await.unwrap();
         server.await.unwrap();
         String::from_utf8_lossy(&resp).to_string()
+    }
+
+    #[test]
+    fn test_parse_thermal_and_loadavg() {
+        assert_eq!(parse_thermal_temp_c("45200\n"), Some(45.2));
+        assert_eq!(parse_thermal_temp_c("53\n"), Some(53.0));
+        assert_eq!(parse_thermal_temp_c("-1000"), None);
+        assert_eq!(parse_thermal_temp_c("0"), None);
+        assert_eq!(parse_thermal_temp_c("200000"), None);
+        assert_eq!(parse_thermal_temp_c("not-a-number"), None);
+
+        assert!(is_cpu_thermal_label("cpu-thermal"));
+        assert!(is_cpu_thermal_label("tsens_tz_sensor0"));
+        assert!(!is_cpu_thermal_label("iwlwifi_1"));
+
+        assert_eq!(parse_loadavg_1m("0.42 0.31 0.25 1/128 999\n"), Some(0.42));
+        assert_eq!(parse_loadavg_1m("1.236 0.50 0.20 1/50 10"), Some(1.24));
+        assert_eq!(parse_loadavg_1m("-0.10 0.00 0.00"), None);
+        assert_eq!(parse_loadavg_1m(""), None);
+
+        let zte_proc =
+            "power:on\n\nvoltage:878 (mV)\n\ntemper value: 58\ntemper dout: 469 (0x1d5)\n";
+        assert_eq!(parse_proc_tempsensor(zte_proc), Some(58.0));
+        assert_eq!(parse_proc_tempsensor("power:off\n"), None);
+    }
+
+    #[tokio::test]
+    async fn test_api_status_includes_system_metrics() {
+        let state = make_test_state();
+        state.bytes_up.store(12_345, Ordering::Relaxed);
+        state.bytes_down.store(67_890, Ordering::Relaxed);
+
+        let unauthed = send_raw_http(
+            Arc::clone(&state),
+            "GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(unauthed.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+
+        let sid = state.create_session();
+        let req = format!(
+            "GET /api/status HTTP/1.1\r\nHost: localhost\r\nCookie: {}={}\r\n\r\n",
+            SESSION_COOKIE_NAME, sid
+        );
+        let resp = send_raw_http(Arc::clone(&state), &req).await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        let (_, body) = resp.split_once("\r\n\r\n").expect("http body");
+        let v: serde_json::Value = serde_json::from_str(body).expect("valid status json");
+
+        assert_eq!(v["bytes_up"], 12_345);
+        assert_eq!(v["bytes_down"], 67_890);
+        assert!(v.get("sys_cpu_percent").is_some());
+        assert!(v.get("sys_cpu_temp_c").is_some());
+        assert!(v.get("sys_load_1m").is_some());
+        assert!(v["sys_mem_total_kb"].is_u64());
+        assert!(v["sys_mem_used_kb"].is_u64());
+        assert!(v["sys_mem_percent"].is_f64());
+        assert!(v["rss_kb"].is_u64());
     }
 
     #[test]

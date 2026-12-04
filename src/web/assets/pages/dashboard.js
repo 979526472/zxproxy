@@ -2,6 +2,7 @@ const METRICS_WINDOW_MS = 5 * 60 * 1000;
 const METRICS_STORAGE_KEY = 'zxproxy_metrics_v1';
 let METRICS_HISTORY = [];
 let CHART_HOVER = {active: false, clientX: 0};
+let PREV_TRAFFIC_SAMPLE = null;
 
 function pruneMetrics(arr, now = Date.now()) {
   const cutoff = now - METRICS_WINDOW_MS;
@@ -39,10 +40,12 @@ function recordMetrics(s) {
   const now = Date.now();
   const cpu = s.sys_cpu_percent != null ? Math.max(0, Math.min(100, Number(s.sys_cpu_percent))) : 0;
   const mem = s.sys_mem_percent != null ? Math.max(0, Math.min(100, Number(s.sys_mem_percent))) : 0;
+  const temp = s.sys_cpu_temp_c != null ? Number(s.sys_cpu_temp_c) : null;
   METRICS_HISTORY.push({
     ts: now,
     cpu,
     mem,
+    temp,
     rssMb: Number(((s.rss_kb || 0) / 1024).toFixed(1)),
     conns: s.active_conns || 0
   });
@@ -52,6 +55,7 @@ function recordMetrics(s) {
 }
 
 function renderResourceChart() {
+  if (document.hidden) return;
   const wrap = document.getElementById('res-chart-wrap');
   if (!wrap) return;
   const n = METRICS_HISTORY.length;
@@ -201,7 +205,8 @@ function applyChartHover() {
 
   const tip = document.getElementById('res-chart-tip');
   tip.style.display = 'block';
-  tip.textContent = `${fmtClock(p.ts)} · CPU ${p.cpu.toFixed(1)}% · 内存 ${p.mem.toFixed(0)}% · 进程 ${p.rssMb.toFixed(1)} MB · 活跃 ${p.conns}`;
+  const tempTxt = p.temp != null ? ` · ${p.temp.toFixed(1)}°C` : '';
+  tip.textContent = `${fmtClock(p.ts)} · CPU ${p.cpu.toFixed(1)}%${tempTxt} · 内存 ${p.mem.toFixed(0)}% · 进程 ${p.rssMb.toFixed(1)} MB · 活跃 ${p.conns}`;
 }
 function hideChartTip() {
   CHART_HOVER.active = false;
@@ -213,17 +218,43 @@ function hideChartTip() {
   });
 }
 
+function calcTrafficRates(upBytes, downBytes) {
+  const now = Date.now();
+  let upRate = 0;
+  let downRate = 0;
+  if (PREV_TRAFFIC_SAMPLE && now > PREV_TRAFFIC_SAMPLE.ts &&
+      upBytes >= PREV_TRAFFIC_SAMPLE.up && downBytes >= PREV_TRAFFIC_SAMPLE.down) {
+    const dtSec = (now - PREV_TRAFFIC_SAMPLE.ts) / 1000;
+    upRate = (upBytes - PREV_TRAFFIC_SAMPLE.up) / dtSec;
+    downRate = (downBytes - PREV_TRAFFIC_SAMPLE.down) / dtSec;
+  }
+  PREV_TRAFFIC_SAMPLE = {ts: now, up: upBytes, down: downBytes};
+  return {upRate, downRate};
+}
+
 function renderDashboard(s) {
   document.getElementById('st-active-node').textContent = s.active_node_tag || '无可用节点';
   document.getElementById('st-uptime').textContent = '运行时长: ' + fmtDur(s.uptime_secs);
   document.getElementById('st-active-conns').textContent = s.active_conns;
   document.getElementById('st-total-conns').textContent = s.total_conns;
   document.getElementById('st-failed-conns').textContent = s.failed_conns;
+
+  const {upRate, downRate} = calcTrafficRates(s.bytes_up || 0, s.bytes_down || 0);
+  document.getElementById('st-speed').textContent = `↑ ${fmtSpeed(upRate)} · ↓ ${fmtSpeed(downRate)}`;
   document.getElementById('st-traffic').textContent = `↑ ${fmtBytes(s.bytes_up)} / ↓ ${fmtBytes(s.bytes_down)}`;
   document.getElementById('st-fakeip').textContent = s.fakeip_count;
-  document.getElementById('st-cpu').textContent = s.sys_cpu_percent != null ? `CPU ${s.sys_cpu_percent.toFixed(1)}%` : 'CPU -';
-  document.getElementById('st-mem').textContent = `${s.sys_mem_percent.toFixed(0)}%`;
+
+  const cpuTxt = s.sys_cpu_percent != null ? `CPU ${s.sys_cpu_percent.toFixed(1)}%` : 'CPU -';
+  const tempTxt = s.sys_cpu_temp_c != null ? ` · ${s.sys_cpu_temp_c.toFixed(1)}°C` : '';
+  document.getElementById('st-cpu').textContent = cpuTxt + tempTxt;
+
+  const memPct = `${s.sys_mem_percent.toFixed(0)}%`;
+  const memMb = s.sys_mem_total_kb > 0
+    ? ` (${Math.round(s.sys_mem_used_kb / 1024)}/${Math.round(s.sys_mem_total_kb / 1024)}M)`
+    : '';
+  document.getElementById('st-mem').textContent = memPct + memMb;
   document.getElementById('st-rss').textContent = `${(s.rss_kb / 1024).toFixed(1)} MB`;
+  document.getElementById('st-load').textContent = s.sys_load_1m != null ? s.sys_load_1m.toFixed(2) : '-';
   recordMetrics(s);
 
   const tb = document.getElementById('recent-conns-body');
