@@ -1,0 +1,38 @@
+<!-- 版本信息与更新检查模态框 -->
+<div id="modal-version" class="modal-mask">
+  <div class="modal" style="max-width:540px;">
+    <div class="modal-head">
+      <span>ℹ️ 版本信息</span>
+      <button class="sm sec" onclick="closeModal('modal-version')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="ver-meta-grid">
+        <div class="ver-meta-item">
+          <span class="ver-meta-label">当前版本</span>
+          <code id="ver-current">{{ app_version }}</code>
+        </div>
+        <div class="ver-meta-item">
+          <span class="ver-meta-label">构建时间</span>
+          <code id="ver-build-time" data-release-time="{{ release_time }}">{{ release_time }}</code>
+        </div>
+      </div>
+
+      <div id="ver-status-box" class="ver-status muted">
+        点击下方「检查更新」主动查询 GitHub 最新 Release（不会自动发起网络请求）。
+      </div>
+
+      <div id="ver-changelog-wrap" class="ver-changelog-wrap" style="display:none;">
+        <div class="ver-changelog-head">
+          <span>更新日志</span>
+          <a id="ver-compare-link" href="https://github.com/geekdex/zxproxy/releases" target="_blank" rel="noopener noreferrer" style="display:none;">查看完整对比 ↗</a>
+        </div>
+        <div id="ver-changelog-list" class="ver-log-box"></div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="sec" onclick="closeModal('modal-version')">关闭</button>
+      <a id="ver-open-release" class="btn-link pri-link" href="https://github.com/geekdex/zxproxy/releases" target="_blank" rel="noopener noreferrer" style="display:none;">打开 Release 页面 ↗</a>
+      <button id="ver-check-btn" class="pri" onclick="checkForUpdates()">检查更新</button>
+    </div>
+  </div>
+</div>

@@ -1,6 +1,6 @@
 use askama::Template;
 
-pub const ASSET_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const ASSET_VERSION: &str = crate::VERSION;
 
 #[derive(Template)]
 #[template(path = "login.html")]
@@ -13,6 +13,8 @@ struct LoginTemplate {
 struct DashboardTemplate {
     active_tab: &'static str,
     asset_version: &'static str,
+    app_version: &'static str,
+    release_time: &'static str,
 }
 
 #[derive(Template)]
@@ -20,6 +22,8 @@ struct DashboardTemplate {
 struct SubscriptionsTemplate {
     active_tab: &'static str,
     asset_version: &'static str,
+    app_version: &'static str,
+    release_time: &'static str,
 }
 
 #[derive(Template)]
@@ -27,6 +31,8 @@ struct SubscriptionsTemplate {
 struct NodesTemplate {
     active_tab: &'static str,
     asset_version: &'static str,
+    app_version: &'static str,
+    release_time: &'static str,
 }
 
 #[derive(Template)]
@@ -34,6 +40,8 @@ struct NodesTemplate {
 struct OutboundGroupsTemplate {
     active_tab: &'static str,
     asset_version: &'static str,
+    app_version: &'static str,
+    release_time: &'static str,
 }
 
 #[derive(Template)]
@@ -41,6 +49,8 @@ struct OutboundGroupsTemplate {
 struct DomainGroupsTemplate {
     active_tab: &'static str,
     asset_version: &'static str,
+    app_version: &'static str,
+    release_time: &'static str,
 }
 
 #[derive(Template)]
@@ -48,6 +58,8 @@ struct DomainGroupsTemplate {
 struct IpGroupsTemplate {
     active_tab: &'static str,
     asset_version: &'static str,
+    app_version: &'static str,
+    release_time: &'static str,
 }
 
 /// Returns whether the given request path corresponds to an authenticated UI page.
@@ -66,6 +78,8 @@ pub fn is_page_route(path: &str) -> bool {
 
 /// Renders an HTML page (including `/login`) via Askama templates.
 pub fn render_page(path: &str) -> Option<String> {
+    let app_version = crate::VERSION;
+    let release_time = crate::RELEASE_TIME;
     let rendered = match path {
         "/login" => LoginTemplate {
             asset_version: ASSET_VERSION,
@@ -74,31 +88,43 @@ pub fn render_page(path: &str) -> Option<String> {
         "/" | "/index.html" | "/dashboard" => DashboardTemplate {
             active_tab: "dashboard",
             asset_version: ASSET_VERSION,
+            app_version,
+            release_time,
         }
         .render(),
         "/subscriptions" => SubscriptionsTemplate {
             active_tab: "subscriptions",
             asset_version: ASSET_VERSION,
+            app_version,
+            release_time,
         }
         .render(),
         "/nodes" => NodesTemplate {
             active_tab: "nodes",
             asset_version: ASSET_VERSION,
+            app_version,
+            release_time,
         }
         .render(),
         "/outbound-groups" => OutboundGroupsTemplate {
             active_tab: "outbound-groups",
             asset_version: ASSET_VERSION,
+            app_version,
+            release_time,
         }
         .render(),
         "/domain-groups" => DomainGroupsTemplate {
             active_tab: "domain-groups",
             asset_version: ASSET_VERSION,
+            app_version,
+            release_time,
         }
         .render(),
         "/ip-groups" => IpGroupsTemplate {
             active_tab: "ip-groups",
             asset_version: ASSET_VERSION,
+            app_version,
+            release_time,
         }
         .render(),
         _ => return None,
@@ -241,6 +267,39 @@ mod tests {
             assert!(
                 html.contains("id=\"modal-pw\""),
                 "{} missing shared password modal",
+                route
+            );
+            assert!(
+                html.contains("id=\"modal-version\""),
+                "{} missing shared version modal",
+                route
+            );
+            assert!(
+                html.contains("id=\"ver-check-btn\""),
+                "{} missing update check button",
+                route
+            );
+            assert!(
+                html.contains(&format!(
+                    "class=\"brand-ver\" onclick=\"openVersionModal()\" title=\"查看版本信息\">{}",
+                    crate::VERSION
+                )),
+                "{} missing brand version badge",
+                route
+            );
+            assert!(
+                html.contains(&format!("data-release-time=\"{}\"", crate::RELEASE_TIME)),
+                "{} missing release time attribute",
+                route
+            );
+            assert!(
+                !html.contains("<span>GitHub</span>"),
+                "{} should replace header GitHub button with version info button",
+                route
+            );
+            assert!(
+                html.contains("github.com/geekdex/zxproxy"),
+                "{} should keep footer GitHub link",
                 route
             );
             assert!(

@@ -44,7 +44,10 @@ jobs:
             echo "Release tag is empty" >&2
             exit 1
           fi
+          RELEASE_TIME="$(TZ='Asia/Shanghai' date +%Y-%m-%dT%H:%M:%S%:z)"
           echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+          echo "RELEASE_VERSION=${TAG}" >> "$GITHUB_ENV"
+          echo "RELEASE_TIME=${RELEASE_TIME}" >> "$GITHUB_ENV"
 
       - name: Checkout code
         uses: actions/checkout@v4

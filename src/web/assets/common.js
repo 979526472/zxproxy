@@ -232,6 +232,168 @@ async function submitPwChange() {
   } catch (e) { toast(e.message, 'err'); }
 }
 
+const GITHUB_REPO = 'geekdex/zxproxy';
+
+function openVersionModal() {
+  openModal('modal-version');
+}
+
+function fmtIsoLocal(iso) {
+  if (!iso) return '-';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const pad = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+async function fetchGithubJson(url) {
+  const res = await fetch(url, {
+    headers: { 'Accept': 'application/vnd.github+json' }
+  });
+  if (!res.ok) {
+    if (res.status === 403 || res.status === 429) {
+      throw new Error('GitHub API 请求频率受限，请稍后再试');
+    }
+    throw new Error('GitHub 请求失败 (' + res.status + ')');
+  }
+  return res.json();
+}
+
+function extractCommitEntries(commits) {
+  if (!Array.isArray(commits)) return [];
+  return commits
+    .map(c => {
+      const title = c && c.commit && c.commit.message ? c.commit.message.split('\n')[0].trim() : '';
+      if (!title) return null;
+      const sha = c && c.sha ? String(c.sha).slice(0, 7) : '';
+      return { sha, title };
+    })
+    .filter(Boolean);
+}
+
+async function loadCompareChanges(currentVersion, latestTag) {
+  const apiBase = `https://api.github.com/repos/${GITHUB_REPO}`;
+  const webBase = `https://github.com/${GITHUB_REPO}`;
+
+  if (currentVersion && currentVersion !== 'dev' && currentVersion !== latestTag) {
+    try {
+      const cmp = await fetchGithubJson(
+        `${apiBase}/compare/${encodeURIComponent(currentVersion)}...${encodeURIComponent(latestTag)}`
+      );
+      const entries = extractCommitEntries(cmp.commits);
+      if (entries.length) {
+        return {
+          entries,
+          compareUrl: cmp.html_url || `${webBase}/compare/${encodeURIComponent(currentVersion)}...${encodeURIComponent(latestTag)}`
+        };
+      }
+    } catch {}
+  }
+
+  try {
+    const releases = await fetchGithubJson(`${apiBase}/releases?per_page=5`);
+    const prev = Array.isArray(releases)
+      ? releases.find(r => r && !r.draft && r.tag_name && r.tag_name !== latestTag)
+      : null;
+    if (prev) {
+      const cmp = await fetchGithubJson(
+        `${apiBase}/compare/${encodeURIComponent(prev.tag_name)}...${encodeURIComponent(latestTag)}`
+      );
+      const entries = extractCommitEntries(cmp.commits);
+      if (entries.length) {
+        return {
+          entries,
+          compareUrl: cmp.html_url || `${webBase}/compare/${encodeURIComponent(prev.tag_name)}...${encodeURIComponent(latestTag)}`
+        };
+      }
+    }
+  } catch {}
+
+  try {
+    const commits = await fetchGithubJson(
+      `${apiBase}/commits?sha=${encodeURIComponent(latestTag)}&per_page=15`
+    );
+    return {
+      entries: extractCommitEntries(commits),
+      compareUrl: `${webBase}/commits/${encodeURIComponent(latestTag)}`
+    };
+  } catch {
+    return { entries: [], compareUrl: null };
+  }
+}
+
+async function checkForUpdates() {
+  const btn = document.getElementById('ver-check-btn');
+  const statusBox = document.getElementById('ver-status-box');
+  const logWrap = document.getElementById('ver-changelog-wrap');
+  const logList = document.getElementById('ver-changelog-list');
+  const cmpLink = document.getElementById('ver-compare-link');
+  const openBtn = document.getElementById('ver-open-release');
+  const currentVersion = (document.getElementById('ver-current')?.textContent || '').trim();
+  const localReleaseTime = (document.getElementById('ver-build-time')?.dataset.releaseTime || '').trim();
+
+  if (!btn || !statusBox) return;
+  btn.disabled = true;
+  btn.textContent = '检查中...';
+  statusBox.className = 'ver-status muted';
+  statusBox.textContent = '正在从 GitHub 获取最新版本信息...';
+  if (logWrap) logWrap.style.display = 'none';
+  if (openBtn) openBtn.style.display = 'none';
+
+  try {
+    const latest = await fetchGithubJson(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`);
+    const latestTag = latest.tag_name || latest.name || '';
+    const onlineIso = latest.published_at || latest.created_at || '';
+    const releaseUrl = latest.html_url || `https://github.com/${GITHUB_REPO}/releases/tag/${encodeURIComponent(latestTag)}`;
+
+    const onlineMs = Date.parse(onlineIso);
+    const localMs = Date.parse(localReleaseTime);
+    const hasUpdate = !Number.isNaN(onlineMs) && !Number.isNaN(localMs)
+      ? (onlineMs > localMs && latestTag !== currentVersion)
+      : (Boolean(latestTag) && latestTag !== currentVersion && currentVersion !== 'dev');
+
+    if (hasUpdate) {
+      statusBox.className = 'ver-status ok';
+      statusBox.textContent = `发现新版本 ${latestTag}（发布时间: ${fmtIsoLocal(onlineIso)}）`;
+    } else {
+      statusBox.className = 'ver-status latest';
+      statusBox.textContent = `已是最新版本（线上最新: ${latestTag || '-'}，发布时间: ${fmtIsoLocal(onlineIso)}）`;
+    }
+
+    if (openBtn) {
+      openBtn.href = releaseUrl;
+      openBtn.textContent = hasUpdate ? `前往 ${latestTag} 下载更新 ↗` : `打开 ${latestTag || 'Release'} 页面 ↗`;
+      openBtn.style.display = 'inline-flex';
+    }
+
+    const { entries, compareUrl } = await loadCompareChanges(currentVersion, latestTag);
+    if (logWrap && logList) {
+      if (entries.length) {
+        logList.innerHTML = entries
+          .map(e => `<div class="ver-log-line">${e.sha ? `<span class="ver-log-sha">${esc(e.sha)}</span>` : ''}<span class="ver-log-msg">${esc(e.title)}</span></div>`)
+          .join('');
+      } else {
+        logList.innerHTML = '<div class="ver-log-empty">暂无可用的提交对比记录</div>';
+      }
+      if (cmpLink) {
+        if (compareUrl) {
+          cmpLink.href = compareUrl;
+          cmpLink.style.display = 'inline';
+        } else {
+          cmpLink.style.display = 'none';
+        }
+      }
+      logWrap.style.display = 'flex';
+    }
+  } catch (e) {
+    statusBox.className = 'ver-status err';
+    statusBox.textContent = '检查更新失败: ' + (e && e.message ? e.message : '网络异常');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '检查更新';
+  }
+}
+
 function handleLegacyHashRedirect() {
   if (window.location.pathname !== '/' && window.location.pathname !== '/index.html') return false;
   const raw = (window.location.hash || '').replace(/^#\/?/, '').split('?')[0].trim();

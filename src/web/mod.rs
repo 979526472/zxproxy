@@ -47,6 +47,8 @@ struct NodeView {
 
 #[derive(Serialize)]
 struct StatusResponse {
+    version: &'static str,
+    release_time: &'static str,
     uptime_secs: u64,
     active_conns: u64,
     total_conns: u64,
@@ -724,6 +726,8 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                 .cloned()
                 .collect();
             let resp = StatusResponse {
+                version: crate::VERSION,
+                release_time: crate::RELEASE_TIME,
                 uptime_secs: state.started_at.elapsed().as_secs(),
                 active_conns: state.active_conns.load(Ordering::Relaxed),
                 total_conns: state.total_conns.load(Ordering::Relaxed),
@@ -1709,6 +1713,8 @@ mod tests {
         let (_, body) = resp.split_once("\r\n\r\n").expect("http body");
         let v: serde_json::Value = serde_json::from_str(body).expect("valid status json");
 
+        assert_eq!(v["version"], crate::VERSION);
+        assert_eq!(v["release_time"], crate::RELEASE_TIME);
         assert_eq!(v["bytes_up"], 12_345);
         assert_eq!(v["bytes_down"], 67_890);
         assert!(v.get("sys_cpu_percent").is_some());

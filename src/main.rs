@@ -13,6 +13,9 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use tokio::net::{TcpListener, UdpSocket};
 
+pub const VERSION: &str = env!("ZXPROXY_VERSION");
+pub const RELEASE_TIME: &str = env!("ZXPROXY_RELEASE_TIME");
+
 const MAX_PORT_BIND_RETRIES: u16 = 10;
 
 async fn bind_tcp_with_fallback(
@@ -354,6 +357,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
     use std::net::IpAddr;
+
+    #[test]
+    fn test_version_and_release_time_constants() {
+        assert!(!VERSION.is_empty());
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.0.0-dev");
+        assert!(RELEASE_TIME.len() >= 20);
+        assert_eq!(&RELEASE_TIME[4..5], "-");
+        assert_eq!(&RELEASE_TIME[7..8], "-");
+        assert_eq!(&RELEASE_TIME[10..11], "T");
+        assert_eq!(&RELEASE_TIME[13..14], ":");
+        assert_eq!(&RELEASE_TIME[16..17], ":");
+        assert!(
+            RELEASE_TIME.ends_with('Z')
+                || RELEASE_TIME[19..].starts_with('+')
+                || RELEASE_TIME[19..].starts_with('-'),
+            "unexpected RELEASE_TIME format: {}",
+            RELEASE_TIME
+        );
+    }
 
     #[tokio::test]
     async fn test_port_bind_fallback_and_exhaustion() {
