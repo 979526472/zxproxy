@@ -132,7 +132,7 @@ pub async fn run_dns_server(
         listen_addr, upstream_addr
     );
 
-    let mut buf = vec![0u8; 4096];
+    let mut buf = [0u8; 2048];
     loop {
         let (n, peer) = match sock.recv_from(&mut buf).await {
             Ok(v) => v,
@@ -145,37 +145,35 @@ pub async fn run_dns_server(
         if !is_lan_ipv4(peer.ip()) {
             continue;
         }
-        let req = buf[..n].to_vec();
-        let sock_clone = Arc::clone(&sock);
-        let pool_clone = Arc::clone(&pool);
-        let rules_clone = Arc::clone(&rules);
-
-        tokio::spawn(async move {
-            if let Some(q) = parse_question(&req) {
-                if q.qclass == QCLASS_IN && rules_clone.is_proxy(&q.name) {
-                    if q.qtype == QTYPE_A {
-                        let fake_ip = pool_clone.get_or_alloc(&q.name);
-                        let resp = build_fake_a_response(&req, &q, fake_ip);
-                        let _ = sock_clone.send_to(&resp, peer).await;
-                        eprintln!(
-                            "[dns] PROXY  {} -> {} (from {})",
-                            q.name,
-                            fake_ip,
-                            peer.ip()
-                        );
-                        return;
-                    } else if matches!(q.qtype, QTYPE_AAAA | QTYPE_SVCB | QTYPE_HTTPS) {
-                        let resp = build_nodata_response(&req, &q);
-                        let _ = sock_clone.send_to(&resp, peer).await;
-                        return;
-                    }
+        let req_slice = &buf[..n];
+        if let Some(q) = parse_question(req_slice) {
+            if q.qclass == QCLASS_IN && rules.is_proxy(&q.name) {
+                if q.qtype == QTYPE_A {
+                    let fake_ip = pool.get_or_alloc(&q.name);
+                    let resp = build_fake_a_response(req_slice, &q, fake_ip);
+                    let _ = sock.send_to(&resp, peer).await;
+                    eprintln!(
+                        "[dns] PROXY  {} -> {} (from {})",
+                        q.name,
+                        fake_ip,
+                        peer.ip()
+                    );
+                    continue;
+                } else if matches!(q.qtype, QTYPE_AAAA | QTYPE_SVCB | QTYPE_HTTPS) {
+                    let resp = build_nodata_response(req_slice, &q);
+                    let _ = sock.send_to(&resp, peer).await;
+                    continue;
                 }
             }
+        }
 
-            // DIRECT: forward transparently to upstream DNS (stock dnsmasq)
+        // DIRECT: forward transparently to upstream DNS (stock dnsmasq)
+        let req = req_slice.to_vec();
+        let sock_clone = Arc::clone(&sock);
+        tokio::spawn(async move {
             if let Ok(up) = UdpSocket::bind("0.0.0.0:0").await {
                 if up.send_to(&req, upstream_addr).await.is_ok() {
-                    let mut rbuf = [0u8; 4096];
+                    let mut rbuf = [0u8; 2048];
                     if let Ok(Ok((rn, _))) =
                         tokio::time::timeout(Duration::from_secs(3), up.recv_from(&mut rbuf)).await
                     {

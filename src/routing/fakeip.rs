@@ -2,7 +2,7 @@ use crate::config::DomainGroup;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::net::Ipv4Addr;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct DuplicateDomain {
@@ -50,8 +50,9 @@ pub struct FakeIpPool {
 
 struct PoolState {
     next: u32,
-    domain_to_ip: HashMap<String, Ipv4Addr>,
-    ip_to_domain: HashMap<Ipv4Addr, String>,
+    count: usize,
+    domain_to_ip: HashMap<Arc<str>, Ipv4Addr>,
+    ip_to_domain: Vec<Option<Arc<str>>>,
 }
 
 impl FakeIpPool {
@@ -62,8 +63,9 @@ impl FakeIpPool {
             size,
             state: RwLock::new(PoolState {
                 next: 1,
+                count: 0,
                 domain_to_ip: HashMap::new(),
-                ip_to_domain: HashMap::new(),
+                ip_to_domain: Vec::new(),
             }),
         }
     }
@@ -77,33 +79,49 @@ impl FakeIpPool {
         let key = domain.trim_end_matches('.').to_ascii_lowercase();
         {
             let guard = self.state.read().unwrap();
-            if let Some(&ip) = guard.domain_to_ip.get(&key) {
+            if let Some(&ip) = guard.domain_to_ip.get(key.as_str()) {
                 return ip;
             }
         }
         let mut guard = self.state.write().unwrap();
-        if let Some(&ip) = guard.domain_to_ip.get(&key) {
+        if let Some(&ip) = guard.domain_to_ip.get(key.as_str()) {
             return ip;
         }
+        let idx = guard.next as usize;
         let ip = Ipv4Addr::from(self.base + guard.next);
         guard.next += 1;
         if guard.next >= self.size - 1 {
             guard.next = 1;
         }
-        if let Some(old_domain) = guard.ip_to_domain.insert(ip, key.clone()) {
-            guard.domain_to_ip.remove(&old_domain);
+        if guard.ip_to_domain.len() <= idx {
+            guard.ip_to_domain.resize(idx + 1, None);
         }
-        guard.domain_to_ip.insert(key, ip);
+        let arc_key: Arc<str> = Arc::from(key);
+        if let Some(old_domain) = guard.ip_to_domain[idx].replace(Arc::clone(&arc_key)) {
+            guard.domain_to_ip.remove(&old_domain);
+        } else {
+            guard.count += 1;
+        }
+        guard.domain_to_ip.insert(arc_key, ip);
         ip
     }
 
     pub fn lookup_domain(&self, ip: Ipv4Addr) -> Option<String> {
+        let v = u32::from(ip);
+        if v < self.base || v >= self.base + self.size {
+            return None;
+        }
+        let idx = (v - self.base) as usize;
         let guard = self.state.read().unwrap();
-        guard.ip_to_domain.get(&ip).cloned()
+        guard
+            .ip_to_domain
+            .get(idx)
+            .and_then(|o| o.as_deref())
+            .map(str::to_owned)
     }
 
     pub fn count(&self) -> usize {
-        self.state.read().unwrap().ip_to_domain.len()
+        self.state.read().unwrap().count
     }
 }
 

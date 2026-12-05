@@ -18,7 +18,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{copy_bidirectional, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{
+    copy_bidirectional_with_sizes, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf,
+};
 use tokio::net::{TcpListener, TcpStream};
 
 /// Zero-lock, zero-allocation stream wrapper that increments atomic byte counters
@@ -1384,6 +1386,89 @@ pub fn is_group_due_for_urltest(g: &OutboundGroup, now_unix: u64) -> bool {
     }
 }
 
+/// Returns true if an OutboundGroup is referenced by the active default outbound
+/// or by at least one enabled domain/IP routing group.
+pub fn is_outbound_group_in_use(state: &AppState, group_name: &str) -> bool {
+    let target = format!("{}{}", OUTBOUND_GROUP_PREFIX, group_name);
+    if *state.active_node_tag.read().unwrap() == target {
+        return true;
+    }
+    if state
+        .rules
+        .get_groups()
+        .iter()
+        .any(|g| g.enabled && g.outbound == target)
+    {
+        return true;
+    }
+    state
+        .ip_rules
+        .get_groups()
+        .iter()
+        .any(|g| g.enabled && g.outbound == target)
+}
+
+fn collect_referenced_ovpn_keys(
+    state: &AppState,
+) -> std::collections::HashSet<crate::protocol::openvpn::OvpnPoolKey> {
+    use crate::protocol::openvpn::ovpn_pool_key;
+    use std::collections::HashSet;
+
+    let mut keys = HashSet::new();
+    let active = state.active_node_tag.read().unwrap().clone();
+    let mut outbounds: Vec<String> = Vec::new();
+    if !active.is_empty() {
+        outbounds.push(active.clone());
+    }
+    for g in state.rules.get_groups() {
+        if g.enabled {
+            outbounds.push(if g.outbound == "__default__" {
+                active.clone()
+            } else {
+                g.outbound
+            });
+        }
+    }
+    for g in state.ip_rules.get_groups() {
+        if g.enabled {
+            outbounds.push(if g.outbound == "__default__" {
+                active.clone()
+            } else {
+                g.outbound
+            });
+        }
+    }
+
+    let nodes = state.nodes.read().unwrap();
+    let groups = state.outbound_groups.read().unwrap();
+    for ob in outbounds {
+        if ob == "__direct__" || ob.is_empty() {
+            continue;
+        }
+        if let Some(og_name) = ob.strip_prefix(OUTBOUND_GROUP_PREFIX) {
+            if let Some(og) = groups.iter().find(|g| g.name == og_name) {
+                for m in &og.members {
+                    if let Some(n) = og
+                        .static_nodes
+                        .iter()
+                        .find(|n| n.tag == *m)
+                        .or_else(|| nodes.iter().find(|n| n.tag == *m))
+                    {
+                        if n.protocol == "openvpn" {
+                            keys.insert(ovpn_pool_key(n));
+                        }
+                    }
+                }
+            }
+        } else if let Some(n) = nodes.iter().find(|n| n.tag == ob) {
+            if n.protocol == "openvpn" {
+                keys.insert(ovpn_pool_key(n));
+            }
+        }
+    }
+    keys
+}
+
 /// Background scheduler that triggers urltest for OutboundGroups on interval or daily schedule.
 pub async fn run_urltest_scheduler(state: Arc<AppState>) {
     let mut ticker = tokio::time::interval(Duration::from_secs(20));
@@ -1396,13 +1481,17 @@ pub async fn run_urltest_scheduler(state: Arc<AppState>) {
             let groups = state.outbound_groups.read().unwrap();
             groups
                 .iter()
-                .filter(|g| is_group_due_for_urltest(g, now))
+                .filter(|g| {
+                    is_group_due_for_urltest(g, now) && is_outbound_group_in_use(&state, &g.name)
+                })
                 .map(|g| g.name.clone())
                 .collect()
         };
         for name in due_names {
             let _ = run_urltest_for_group(&state, &name).await;
         }
+        let keep_ovpn = collect_referenced_ovpn_keys(&state);
+        crate::protocol::openvpn::close_idle_unreferenced_tunnels(&keep_ovpn).await;
     }
 }
 
@@ -1508,7 +1597,8 @@ async fn relay_target(
                     );
                     let mut counted =
                         CountingStream::new(&mut inbound, &state.bytes_up, &state.bytes_down);
-                    let _ = copy_bidirectional(&mut counted, &mut outbound).await;
+                    let _ = copy_bidirectional_with_sizes(&mut counted, &mut outbound, 4096, 4096)
+                        .await;
                 }
                 Err(e) => {
                     state.failed_conns.fetch_add(1, Ordering::Relaxed);
@@ -1536,7 +1626,8 @@ async fn relay_target(
                     );
                     let mut counted =
                         CountingStream::new(&mut inbound, &state.bytes_up, &state.bytes_down);
-                    let _ = copy_bidirectional(&mut counted, &mut outbound).await;
+                    let _ = copy_bidirectional_with_sizes(&mut counted, &mut outbound, 4096, 4096)
+                        .await;
                 }
                 Err(e) => {
                     state.failed_conns.fetch_add(1, Ordering::Relaxed);
@@ -1793,7 +1884,8 @@ async fn handle_mixed_client(
                         );
                         let mut counted =
                             CountingStream::new(&mut stream, &state.bytes_up, &state.bytes_down);
-                        let _ = copy_bidirectional(&mut counted, &mut out).await;
+                        let _ =
+                            copy_bidirectional_with_sizes(&mut counted, &mut out, 4096, 4096).await;
                     } else {
                         state.failed_conns.fetch_add(1, Ordering::Relaxed);
                     }
@@ -1813,7 +1905,8 @@ async fn handle_mixed_client(
                         );
                         let mut counted =
                             CountingStream::new(&mut stream, &state.bytes_up, &state.bytes_down);
-                        let _ = copy_bidirectional(&mut counted, &mut out).await;
+                        let _ =
+                            copy_bidirectional_with_sizes(&mut counted, &mut out, 4096, 4096).await;
                     } else {
                         state.failed_conns.fetch_add(1, Ordering::Relaxed);
                     }
@@ -2849,5 +2942,67 @@ mod tests {
         );
         assert_eq!(st.recent_conns_lease_until_ms.load(Ordering::Relaxed), 0);
         assert!(st.recent_conns.read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_disabled_groups_skip_urltest_and_ovpn_keep_keys() {
+        let mut ovpn_node = dummy_node("OVPN-1");
+        ovpn_node.protocol = "openvpn".to_string();
+        ovpn_node.server = "10.0.0.1".to_string();
+        ovpn_node.server_port = 1194;
+        ovpn_node.username = "alice".to_string();
+
+        let og = OutboundGroup {
+            name: "G-OVPN".to_string(),
+            group_mode: "urltest".to_string(),
+            members: vec!["OVPN-1".to_string()],
+            selected: Some("OVPN-1".to_string()),
+            static_nodes: vec![],
+            auto_prune_deleted: false,
+            dyn_sub_id: String::new(),
+            dyn_name_keyword: String::new(),
+            dyn_host_keyword: String::new(),
+            dyn_update_trigger: "any_sub".to_string(),
+            dyn_trigger_sub_id: String::new(),
+            interval_secs: 60,
+            schedule_mode: "interval".to_string(),
+            daily_time: "04:00".to_string(),
+            last_tested_unix: 0,
+        };
+
+        let dg_disabled = crate::config::DomainGroup {
+            name: "Corp".to_string(),
+            outbound: "group:G-OVPN".to_string(),
+            domains: vec!["corp.example.com".to_string()],
+            enabled: false,
+            fallback: "direct".to_string(),
+        };
+
+        let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096));
+        let st = AppState::new(
+            vec![dummy_node("N1"), ovpn_node],
+            vec![og],
+            vec![],
+            Some("N1".into()),
+            String::new(),
+            pool,
+            Arc::new(DomainRules::new(vec![dg_disabled])),
+            "br0".into(),
+            15353,
+            12345,
+            2334,
+            None,
+        );
+
+        assert!(!is_outbound_group_in_use(&st, "G-OVPN"));
+        assert!(collect_referenced_ovpn_keys(&st).is_empty());
+
+        // Enable the domain group -> now both urltest and ovpn keep keys include it
+        let mut groups = st.rules.get_groups();
+        groups[0].enabled = true;
+        st.rules.set_groups(groups);
+
+        assert!(is_outbound_group_in_use(&st, "G-OVPN"));
+        assert_eq!(collect_referenced_ovpn_keys(&st).len(), 1);
     }
 }

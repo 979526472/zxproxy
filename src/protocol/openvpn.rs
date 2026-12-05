@@ -1564,6 +1564,7 @@ enum TunnelCmd {
         host: String,
         reply: oneshot::Sender<io::Result<Vec<IpAddr>>>,
     },
+    ShutdownIfIdle,
 }
 
 struct StreamBridge {
@@ -1587,7 +1588,21 @@ struct OvpnTunnelHandle {
     notify: Arc<Notify>,
 }
 
-type OvpnPoolKey = (String, u16, String, String);
+pub type OvpnPoolKey = (String, u16, String, String);
+
+pub fn ovpn_pool_key(node: &ProxyNode) -> OvpnPoolKey {
+    let proto = node
+        .openvpn
+        .as_ref()
+        .map(|o| o.proto.clone())
+        .unwrap_or_else(|| "udp".to_string());
+    (
+        node.server.clone(),
+        node.server_port,
+        proto,
+        node.username.clone(),
+    )
+}
 
 fn tunnel_pool() -> &'static Mutex<HashMap<OvpnPoolKey, Arc<OvpnTunnelHandle>>> {
     static POOL: OnceLock<Mutex<HashMap<OvpnPoolKey, Arc<OvpnTunnelHandle>>>> = OnceLock::new();
@@ -1723,9 +1738,9 @@ async fn run_tunnel_loop(
             _ = tokio::time::sleep(wait_dur) => {}
             cmd = cmd_rx.recv() => {
                 let Some(cmd) = cmd else { break; };
-                last_activity = Instant::now();
                 match cmd {
                     TunnelCmd::ConnectTcp { dst, reply } => {
+                        last_activity = Instant::now();
                         let rx_buf = TcpSocketBuffer::new(vec![0u8; 32768]);
                         let tx_buf = TcpSocketBuffer::new(vec![0u8; 32768]);
                         let mut sock = TcpSocket::new(rx_buf, tx_buf);
@@ -1771,6 +1786,7 @@ async fn run_tunnel_loop(
                         });
                     }
                     TunnelCmd::LookupDns { host, reply } => {
+                        last_activity = Instant::now();
                         if sess.push.dns_servers.is_empty() {
                             let _ = reply.send(Err(io::Error::new(io::ErrorKind::NotFound, "no pushed DNS")));
                             continue;
@@ -1797,6 +1813,11 @@ async fn run_tunnel_loop(
                             reply: Some(reply),
                             deadline: Instant::now() + Duration::from_secs(4),
                         });
+                    }
+                    TunnelCmd::ShutdownIfIdle => {
+                        if streams.is_empty() && dns_queries.is_empty() {
+                            return;
+                        }
                     }
                 }
             }
@@ -1956,21 +1977,24 @@ fn tunnel_connect_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
+pub async fn close_idle_unreferenced_tunnels(keep_keys: &std::collections::HashSet<OvpnPoolKey>) {
+    let Ok(mut pool) = tunnel_pool().try_lock() else {
+        return;
+    };
+    pool.retain(|_, h| !h.cmd_tx.is_closed());
+    for (k, h) in pool.iter() {
+        if !keep_keys.contains(k) {
+            let _ = h.cmd_tx.try_send(TunnelCmd::ShutdownIfIdle);
+            h.notify.notify_one();
+        }
+    }
+}
+
 async fn get_or_connect_tunnel(
     node: &ProxyNode,
     global_pref: IpPreference,
 ) -> io::Result<Arc<OvpnTunnelHandle>> {
-    let proto = node
-        .openvpn
-        .as_ref()
-        .map(|o| o.proto.clone())
-        .unwrap_or_else(|| "udp".to_string());
-    let key: OvpnPoolKey = (
-        node.server.clone(),
-        node.server_port,
-        proto,
-        node.username.clone(),
-    );
+    let key = ovpn_pool_key(node);
 
     {
         let pool = tunnel_pool().lock().await;
@@ -2001,6 +2025,7 @@ async fn get_or_connect_tunnel(
     tokio::spawn(run_tunnel_loop(sess, cmd_rx, notify));
 
     let mut pool = tunnel_pool().lock().await;
+    pool.retain(|_, h| !h.cmd_tx.is_closed());
     pool.insert(key, handle.clone());
     Ok(handle)
 }

@@ -84,6 +84,15 @@ impl TargetAddr {
     }
 }
 
+pub fn shared_root_store() -> Arc<RootCertStore> {
+    static ROOT_STORE: OnceLock<Arc<RootCertStore>> = OnceLock::new();
+    Arc::clone(ROOT_STORE.get_or_init(|| {
+        let mut root_store = RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        Arc::new(root_store)
+    }))
+}
+
 fn build_tls_config(insecure: bool, alpn: Vec<Vec<u8>>) -> ClientConfig {
     let mut provider = rustls::crypto::ring::default_provider();
     provider.cipher_suites = vec![
@@ -104,12 +113,10 @@ fn build_tls_config(insecure: bool, alpn: Vec<Vec<u8>>) -> ClientConfig {
             .with_custom_certificate_verifier(Arc::new(NoCertVerify))
             .with_no_client_auth()
     } else {
-        let mut root_store = RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         ClientConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
             .expect("valid TLS protocol versions")
-            .with_root_certificates(root_store)
+            .with_root_certificates(shared_root_store())
             .with_no_client_auth()
     };
     cfg.alpn_protocols = alpn;

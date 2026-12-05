@@ -636,7 +636,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RealityStream<S> {
             plain_in_pos: 0,
             read_direct: false,
             eof: false,
-            raw_out: Vec::with_capacity(16384),
+            raw_out: Vec::with_capacity(4096),
             raw_out_pos: 0,
         })
     }
@@ -651,9 +651,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RealityStream<S> {
         if self.raw_in_pos < self.raw_in.len() {
             self.plain_in
                 .extend_from_slice(&self.raw_in[self.raw_in_pos..]);
-            self.raw_in.clear();
             self.raw_in_pos = 0;
         }
+        // Release raw_in capacity once switched to direct passthrough.
+        self.raw_in = Vec::new();
     }
 
     fn process_in_records(&mut self) -> io::Result<()> {
