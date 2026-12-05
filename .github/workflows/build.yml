@@ -250,7 +250,7 @@ jobs:
           <!-- zxproxy-install-start -->
           ## 安装与升级（\`${{ env.TARGET }}\`）
 
-          > **前置条件**：请先为路由器开启持久化 SSH 登录，参见 [ZTE-WenTian-SR7410-telnet-ssh](https://github.com/geekdex/ZTE-WenTian-SR7410-telnet-ssh)。
+          > **前置条件**：请先为路由器开启持久化 SSH 登录，参见 [ZTE-router-telnet-ssh](https://github.com/geekdex/ZTE-router-telnet-ssh)。
 
           下载附件 \`${ARCHIVE}\` 并解压（内含 \`zxproxy\`、\`zxproxy.sh\`）：
 
