@@ -87,6 +87,8 @@ pub fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+pub const MAX_RECENT_CONNS: usize = 100;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ConnRecord {
     pub ts_secs: u64,
@@ -257,7 +259,7 @@ impl AppState {
             bytes_up: AtomicU64::new(0),
             bytes_down: AtomicU64::new(0),
             tproxy_enabled: AtomicBool::new(false),
-            recent_conns: RwLock::new(VecDeque::with_capacity(32)),
+            recent_conns: RwLock::new(VecDeque::with_capacity(MAX_RECENT_CONNS)),
         }
     }
 
@@ -1159,7 +1161,7 @@ impl AppState {
         status: String,
     ) {
         let mut q = self.recent_conns.write().unwrap();
-        if q.len() >= 30 {
+        while q.len() >= MAX_RECENT_CONNS {
             q.pop_front();
         }
         q.push_back(ConnRecord {
@@ -2656,5 +2658,38 @@ mod tests {
                 .unwrap(),
             RouteDecision::Direct(_)
         ));
+    }
+
+    #[test]
+    fn test_recent_conns_limit_100() {
+        let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096));
+        let st = AppState::new(
+            vec![dummy_node("N1")],
+            vec![],
+            vec![],
+            Some("N1".into()),
+            String::new(),
+            pool,
+            Arc::new(DomainRules::new(Vec::new())),
+            "br0".into(),
+            15353,
+            12345,
+            2334,
+            None,
+        );
+        for i in 0..125 {
+            st.push_conn(
+                "mixed",
+                format!("192.168.0.{}", i % 250),
+                format!("host{}.example.com:443", i),
+                "__default__".into(),
+                "N1".into(),
+                "ok".into(),
+            );
+        }
+        let logs = st.recent_conns.read().unwrap();
+        assert_eq!(logs.len(), MAX_RECENT_CONNS);
+        assert_eq!(logs.front().unwrap().target, "host25.example.com:443");
+        assert_eq!(logs.back().unwrap().target, "host124.example.com:443");
     }
 }

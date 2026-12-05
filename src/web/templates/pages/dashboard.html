@@ -49,8 +49,13 @@
 
   <div class="card">
     <div class="card-head">
-      <div class="card-title">📜 近期连接日志</div>
+      <div class="card-title">📜 近期连接日志 <span class="badge" id="recent-conns-count">0</span></div>
       <button class="sm sec" onclick="refreshStatus()">刷新</button>
+    </div>
+    <div class="toolbar">
+      <input type="text" id="conn-filter-peer" class="toolbar-search" placeholder="按来源模糊搜索（如 192.168）..." oninput="renderRecentConns(STATE)" autocomplete="off">
+      <input type="text" id="conn-filter-target" class="toolbar-search" placeholder="按目标模糊搜索（如 google / 443）..." oninput="renderRecentConns(STATE)" autocomplete="off">
+      <button type="button" class="sm sec" id="conn-filter-clear" onclick="clearRecentConnFilters()" style="display:none;">清空筛选</button>
     </div>
     <div class="table-wrap">
       <table>

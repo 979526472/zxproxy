@@ -256,13 +256,53 @@ function renderDashboard(s) {
   document.getElementById('st-rss').textContent = `${(s.rss_kb / 1024).toFixed(1)} MB`;
   document.getElementById('st-load').textContent = s.sys_load_1m != null ? s.sys_load_1m.toFixed(2) : '-';
   recordMetrics(s);
+  renderRecentConns(s);
+}
 
+function matchesConnFilter(text, query) {
+  if (!query) return true;
+  const hay = String(text || '').toLowerCase();
+  const tokens = query.split(/\s+/).filter(Boolean);
+  return tokens.every(tok => hay.includes(tok));
+}
+
+function clearRecentConnFilters() {
+  const peerEl = document.getElementById('conn-filter-peer');
+  const targetEl = document.getElementById('conn-filter-target');
+  if (peerEl) peerEl.value = '';
+  if (targetEl) targetEl.value = '';
+  renderRecentConns(STATE);
+}
+
+function renderRecentConns(s) {
   const tb = document.getElementById('recent-conns-body');
-  if (!s.recent_conns || !s.recent_conns.length) {
+  if (!tb) return;
+  const allConns = Array.isArray(s && s.recent_conns) ? s.recent_conns.slice(0, 100) : [];
+  const peerKw = (document.getElementById('conn-filter-peer')?.value || '').trim().toLowerCase();
+  const targetKw = (document.getElementById('conn-filter-target')?.value || '').trim().toLowerCase();
+  const hasFilter = Boolean(peerKw || targetKw);
+
+  const clearBtn = document.getElementById('conn-filter-clear');
+  if (clearBtn) clearBtn.style.display = hasFilter ? '' : 'none';
+
+  const filtered = hasFilter
+    ? allConns.filter(c => matchesConnFilter(c.peer, peerKw) && matchesConnFilter(c.target, targetKw))
+    : allConns;
+
+  const countEl = document.getElementById('recent-conns-count');
+  if (countEl) {
+    countEl.textContent = hasFilter ? `${filtered.length} / ${allConns.length}` : String(allConns.length);
+  }
+
+  if (!allConns.length) {
     tb.innerHTML = '<tr><td colspan="7" class="muted">暂无连接记录</td></tr>';
     return;
   }
-  tb.innerHTML = s.recent_conns.slice(0, 20).map(c => `
+  if (!filtered.length) {
+    tb.innerHTML = '<tr><td colspan="7" class="muted">没有匹配的连接记录</td></tr>';
+    return;
+  }
+  tb.innerHTML = filtered.map(c => `
     <tr>
       <td class="muted td-num">${esc(fmtUnix(c.ts_unix).slice(11))}</td>
       <td><span class="badge">${esc(c.mode)}</span></td>
