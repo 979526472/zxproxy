@@ -45,6 +45,7 @@ let NODE_SORT_MODE = (() => {
 })();
 let SPEEDTEST_POLL_TIMER = null;
 let WAS_SPEEDTEST_RUNNING = false;
+let LAST_NODES_RENDER_SIG = '';
 
 function setNodeViewMode(mode) {
   NODE_VIEW_MODE = mode === 'list' ? 'list' : 'card';
@@ -323,6 +324,25 @@ function renderNodes(s) {
     : `${allNodes.length}`;
 
   const box = document.getElementById('node-list');
+  const activeEl = document.activeElement;
+  if (activeEl && activeEl.tagName === 'SELECT' && box.contains(activeEl)) {
+    return;
+  }
+
+  const renderSig = JSON.stringify({
+    view: NODE_VIEW_MODE,
+    sort: NODE_SORT_MODE,
+    sub: subFilter,
+    kw,
+    sel: Array.from(SELECTED_NODE_TAGS),
+    subs: (s.subscriptions || []).map(x => [x.id, x.name]),
+    nodes: nodes.map(n => [n.tag, n.active, n.latency_ms, n.ip_preference, n.supported, n.transport, n.server, n.port, n.source_sub])
+  });
+  if (renderSig === LAST_NODES_RENDER_SIG) {
+    return;
+  }
+  LAST_NODES_RENDER_SIG = renderSig;
+
   if (!allNodes.length) {
     box.className = 'list-cards';
     box.innerHTML = '<div class="muted">暂无节点，请点击上方「JSON 导入」或「订阅地址导入」。</div>';
@@ -530,6 +550,233 @@ async function runSubUrlImport(overrideMode) {
       refreshStatus();
     }
   } catch (e) { toast(e.message, 'err'); }
+}
+
+let PARSED_OVPN = null;
+let OVPN_FILE_NAME = '';
+
+function openOvpnImportModal() {
+  PARSED_OVPN = null;
+  OVPN_FILE_NAME = '';
+  document.getElementById('ovpn-file-input').value = '';
+  document.getElementById('ovpn-raw').value = '';
+  document.getElementById('ovpn-tag').value = '';
+  document.getElementById('ovpn-username').value = '';
+  document.getElementById('ovpn-password').value = '';
+  document.getElementById('ovpn-remote-wrap').style.display = 'none';
+  document.getElementById('ovpn-auth-box').style.display = 'none';
+  document.getElementById('ovpn-parsed-summary').textContent = '请选择或粘贴 .ovpn 配置文件。';
+  openModal('modal-ovpn-import');
+}
+
+function onOvpnFileSelected(input) {
+  const file = input.files && input.files[0];
+  if (!file) return;
+  OVPN_FILE_NAME = file.name.replace(/\.(ovpn|conf|txt)$/i, '');
+  const reader = new FileReader();
+  reader.onload = () => {
+    document.getElementById('ovpn-raw').value = String(reader.result || '');
+    parseOvpnInBrowser();
+  };
+  reader.readAsText(file);
+}
+
+function parseOvpnConfig(raw, fileName) {
+  const extractBlock = (tag) => {
+    const re = new RegExp(`<${tag}>\\s*([\\s\\S]*?)\\s*</${tag}>`, 'i');
+    const m = raw.match(re);
+    return m ? m[1].trim() : '';
+  };
+
+  const ca = extractBlock('ca');
+  const cert = extractBlock('cert');
+  const key = extractBlock('key');
+  const tls_auth = extractBlock('tls-auth');
+  const tls_crypt = extractBlock('tls-crypt');
+
+  // Strip inline XML blocks before line-by-line directive parsing
+  const stripped = raw.replace(/<(ca|cert|key|tls-auth|tls-crypt)>[\s\S]*?<\/\1>/gi, '');
+
+  let defaultProto = 'udp';
+  let cipher = 'AES-256-CBC';
+  let auth = 'SHA1';
+  let key_direction = null;
+  let auth_user_pass = false;
+  let comp_lzo = '';
+  let suggested_username = '';
+  let suggested_profile = '';
+  const rawRemotes = [];
+
+  for (const line of stripped.split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t) continue;
+    if (t.startsWith('#') || t.startsWith(';')) {
+      const uMatch = t.match(/OVPN_ACCESS_SERVER_USERNAME\s*=\s*(\S+)/i);
+      if (uMatch) suggested_username = uMatch[1];
+      const pMatch = t.match(/OVPN_ACCESS_SERVER_PROFILE\s*=\s*(\S+)/i);
+      if (pMatch) suggested_profile = pMatch[1];
+      continue;
+    }
+    const parts = t.split(/\s+/);
+    const cmd = parts[0].toLowerCase();
+    if (cmd === 'proto' && parts[1]) {
+      defaultProto = parts[1].toLowerCase().startsWith('tcp') ? 'tcp' : 'udp';
+    } else if (cmd === 'remote' && parts[1]) {
+      const host = parts[1];
+      const port = parts[2] ? parseInt(parts[2], 10) || 1194 : 1194;
+      const proto = parts[3] ? (parts[3].toLowerCase().startsWith('tcp') ? 'tcp' : 'udp') : null;
+      rawRemotes.push({ host, port, proto });
+    } else if ((cmd === 'cipher' || cmd === 'data-ciphers') && parts[1]) {
+      cipher = parts[1].split(':')[0].trim();
+    } else if (cmd === 'auth' && parts[1]) {
+      auth = parts[1].trim().toUpperCase();
+    } else if (cmd === 'key-direction' && parts[1] !== undefined) {
+      const kd = parseInt(parts[1], 10);
+      if (kd === 0 || kd === 1) key_direction = kd;
+    } else if (cmd === 'auth-user-pass') {
+      auth_user_pass = true;
+    } else if (cmd === 'comp-lzo') {
+      comp_lzo = parts[1] || 'yes';
+    }
+  }
+
+  const seen = new Set();
+  const remotes = [];
+  for (const r of rawRemotes) {
+    const proto = r.proto || defaultProto;
+    const k = `${r.host}:${r.port}/${proto}`;
+    if (!seen.has(k)) {
+      seen.add(k);
+      remotes.push({ host: r.host, port: r.port, proto });
+    }
+  }
+
+  const suggested_tag = fileName || suggested_profile || (remotes[0] ? `OpenVPN-${remotes[0].host}` : 'OpenVPN');
+  return {
+    remotes,
+    cipher,
+    auth,
+    ca,
+    cert,
+    key,
+    tls_auth,
+    tls_crypt,
+    key_direction,
+    auth_user_pass,
+    comp_lzo,
+    suggested_tag,
+    suggested_username
+  };
+}
+
+function parseOvpnInBrowser() {
+  const raw = document.getElementById('ovpn-raw').value;
+  if (!raw.trim()) {
+    PARSED_OVPN = null;
+    document.getElementById('ovpn-remote-wrap').style.display = 'none';
+    document.getElementById('ovpn-auth-box').style.display = 'none';
+    document.getElementById('ovpn-parsed-summary').textContent = '请选择或粘贴 .ovpn 配置文件。';
+    return;
+  }
+
+  const parsed = parseOvpnConfig(raw, OVPN_FILE_NAME);
+  PARSED_OVPN = parsed;
+
+  const tagInput = document.getElementById('ovpn-tag');
+  if (!tagInput.value.trim() && parsed.suggested_tag) {
+    tagInput.value = parsed.suggested_tag;
+  }
+
+  const remoteWrap = document.getElementById('ovpn-remote-wrap');
+  const remoteSel = document.getElementById('ovpn-remote-select');
+  if (parsed.remotes.length > 0) {
+    remoteSel.innerHTML = parsed.remotes
+      .map((r, idx) => `<option value="${idx}">${esc(r.host)}:${r.port} (${r.proto.toUpperCase()})</option>`)
+      .join('');
+    remoteWrap.style.display = 'block';
+  } else {
+    remoteSel.innerHTML = '';
+    remoteWrap.style.display = 'none';
+  }
+
+  const authBox = document.getElementById('ovpn-auth-box');
+  authBox.style.display = parsed.auth_user_pass ? 'block' : 'none';
+  if (parsed.auth_user_pass) {
+    const userEl = document.getElementById('ovpn-username');
+    if (!userEl.value.trim() && parsed.suggested_username) {
+      userEl.value = parsed.suggested_username;
+    }
+  }
+
+  updateOvpnSummary();
+}
+
+function updateOvpnSummary() {
+  const box = document.getElementById('ovpn-parsed-summary');
+  if (!PARSED_OVPN) return;
+  const idx = parseInt(document.getElementById('ovpn-remote-select').value || '0', 10);
+  const r = PARSED_OVPN.remotes[idx];
+  const endpoint = r ? `${r.host}:${r.port} (${r.proto.toUpperCase()})` : '未检测到 remote';
+  const items = [
+    `服务器: <strong>${esc(endpoint)}</strong>`,
+    `加密: ${esc(PARSED_OVPN.cipher)} / ${esc(PARSED_OVPN.auth)}`,
+    `CA 证书: ${PARSED_OVPN.ca ? '✓ 已读取' : '✗ 缺失'}`,
+    `客户端证书/私钥: ${PARSED_OVPN.cert && PARSED_OVPN.key ? '✓ 已读取' : '未包含'}`,
+    `TLS-Auth: ${PARSED_OVPN.tls_auth ? `✓ 已读取 (key-direction ${PARSED_OVPN.key_direction ?? '双向'})` : '未启用'}`,
+    `账号密码认证: ${PARSED_OVPN.auth_user_pass ? '需要' : '不需要'}`
+  ];
+  box.innerHTML = items.join(' · ');
+}
+
+async function runOvpnImport() {
+  if (!PARSED_OVPN) return toast('请先选择或粘贴 .ovpn 配置', 'err');
+  const tag = document.getElementById('ovpn-tag').value.trim();
+  if (!tag) return toast('请输入节点名称', 'err');
+  const idx = parseInt(document.getElementById('ovpn-remote-select').value || '0', 10);
+  const remote = PARSED_OVPN.remotes[idx];
+  if (!remote) return toast('未检测到有效的 remote 服务器地址', 'err');
+  if (!PARSED_OVPN.ca) return toast('配置文件缺少 <ca> 证书内容', 'err');
+
+  let username = '';
+  let password = '';
+  if (PARSED_OVPN.auth_user_pass) {
+    username = document.getElementById('ovpn-username').value.trim();
+    password = document.getElementById('ovpn-password').value;
+    if (!username || !password) return toast('请填写 OpenVPN 用户名和密码', 'err');
+  }
+
+  const outbound = {
+    type: 'openvpn',
+    tag,
+    server: remote.host,
+    server_port: remote.port,
+    username,
+    password,
+    openvpn: {
+      proto: remote.proto,
+      cipher: PARSED_OVPN.cipher,
+      auth: PARSED_OVPN.auth,
+      ca: PARSED_OVPN.ca,
+      cert: PARSED_OVPN.cert,
+      key: PARSED_OVPN.key,
+      tls_auth: PARSED_OVPN.tls_auth,
+      tls_crypt: PARSED_OVPN.tls_crypt,
+      key_direction: PARSED_OVPN.key_direction,
+      auth_user_pass: PARSED_OVPN.auth_user_pass,
+      comp_lzo: PARSED_OVPN.comp_lzo
+    }
+  };
+  const raw = JSON.stringify({ outbounds: [outbound] });
+  const mode = document.getElementById('ovpn-import-mode').value;
+  try {
+    const r = await api('/api/nodes/import', { method: 'POST', body: JSON.stringify({ raw, mode }) });
+    const sm = r.summary;
+    closeModal('modal-ovpn-import');
+    toast(`OpenVPN 导入完成：新增 ${sm.added}，覆盖 ${sm.overwritten}，跳过 ${sm.skipped}`);
+    refreshStatus();
+  } catch (e) {
+    toast(e.message, 'err');
+  }
 }
 
 bootPage(renderNodes);

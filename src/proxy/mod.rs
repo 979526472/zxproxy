@@ -1825,6 +1825,7 @@ mod tests {
             supported: true,
             source_sub: None,
             ip_preference: None,
+            openvpn: None,
         }
     }
 
@@ -2489,5 +2490,122 @@ mod tests {
         assert_eq!(changed, 1);
         let igs = st.ip_rules.get_groups();
         assert_eq!(igs[1].outbound, "__default__");
+    }
+
+    #[test]
+    fn test_strict_route_isolation_for_openvpn_and_other_nodes() {
+        let mut office = dummy_node("office-vpn");
+        office.protocol = "openvpn".to_string();
+        let default_n = dummy_node("hk-default");
+        let rules = Arc::new(DomainRules::new(vec![
+            DomainGroup {
+                name: "办公直连".into(),
+                outbound: "__direct__".into(),
+                domains: vec!["public.corp.example.com".into()],
+                fallback: "direct".into(),
+            },
+            DomainGroup {
+                name: "办公内网".into(),
+                outbound: "office-vpn".into(),
+                domains: vec!["corp.example.com".into()],
+                fallback: "direct".into(),
+            },
+            DomainGroup {
+                name: "日常代理".into(),
+                outbound: "__default__".into(),
+                domains: vec!["google.com".into()],
+                fallback: "direct".into(),
+            },
+        ]));
+        let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096));
+        let ip_rules = Arc::new(IpRules::new(vec![crate::config::IpGroup {
+            name: "公司网段".into(),
+            outbound: "office-vpn".into(),
+            cidrs: vec!["10.10.0.0/16".into()],
+            fallback: "direct".into(),
+        }]));
+        let st = AppState::new(
+            vec![default_n, office],
+            vec![],
+            vec![],
+            Some("hk-default".into()),
+            String::new(),
+            pool,
+            rules,
+            "br0".into(),
+            15353,
+            12345,
+            2334,
+            None,
+        )
+        .with_ip_rules(ip_rules, None);
+
+        // 1. Matched corporate domain & IP -> office-vpn
+        match st
+            .resolve_route(&TargetAddr::Domain("git.corp.example.com".into(), 443))
+            .unwrap()
+        {
+            RouteDecision::Proxy(n, g) => {
+                assert_eq!(n.tag, "office-vpn");
+                assert_eq!(g, "办公内网");
+            }
+            _ => panic!("expected office-vpn for git.corp.example.com"),
+        }
+        match st
+            .resolve_route(&TargetAddr::Ip("10.10.1.5".parse().unwrap(), 443))
+            .unwrap()
+        {
+            RouteDecision::Proxy(n, g) => {
+                assert_eq!(n.tag, "office-vpn");
+                assert_eq!(g, "公司网段");
+            }
+            _ => panic!("expected office-vpn for 10.10.1.5"),
+        }
+
+        // 2. Direct override above corporate rule -> Direct (never enters office-vpn)
+        assert!(matches!(
+            st.resolve_route(&TargetAddr::Domain("public.corp.example.com".into(), 443))
+                .unwrap(),
+            RouteDecision::Direct(_)
+        ));
+
+        // 3. Other proxy domain -> hk-default (never enters office-vpn)
+        match st
+            .resolve_route(&TargetAddr::Domain("www.google.com".into(), 443))
+            .unwrap()
+        {
+            RouteDecision::Proxy(n, _) => assert_eq!(n.tag, "hk-default"),
+            _ => panic!("expected hk-default for www.google.com"),
+        }
+
+        // 4. Unmatched domain & IP -> Direct (never enters office-vpn or hk-default)
+        assert!(matches!(
+            st.resolve_route(&TargetAddr::Domain("www.baidu.com".into(), 443))
+                .unwrap(),
+            RouteDecision::Direct(_)
+        ));
+        assert!(matches!(
+            st.resolve_route(&TargetAddr::Ip("8.8.8.8".parse().unwrap(), 443))
+                .unwrap(),
+            RouteDecision::Direct(_)
+        ));
+        assert!(matches!(
+            st.resolve_route(&TargetAddr::Ip("192.168.1.1".parse().unwrap(), 80))
+                .unwrap(),
+            RouteDecision::Direct(_)
+        ));
+
+        // 5. Deleting office-vpn with fallback="direct" -> falls back to Direct, never leaks to hk-default
+        st.delete_node_by_tag("office-vpn").unwrap();
+        assert!(matches!(
+            st.resolve_route(&TargetAddr::Domain("git.corp.example.com".into(), 443))
+                .unwrap(),
+            RouteDecision::Direct(_)
+        ));
+        assert!(matches!(
+            st.resolve_route(&TargetAddr::Ip("10.10.1.5".parse().unwrap(), 443))
+                .unwrap(),
+            RouteDecision::Direct(_)
+        ));
     }
 }

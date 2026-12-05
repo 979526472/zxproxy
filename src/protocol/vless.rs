@@ -1360,6 +1360,7 @@ mod tests {
             supported: true,
             source_sub: None,
             ip_preference: None,
+            openvpn: None,
         };
         let target = TargetAddr::Domain("example.com".into(), 80);
         let mut vs = VlessStream::connect_with_pref(&node, &target, IpPreference::PreferV4)

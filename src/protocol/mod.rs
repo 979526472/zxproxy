@@ -1,4 +1,5 @@
 pub mod hy2;
+pub mod openvpn;
 pub mod outbound;
 pub mod reality;
 pub mod trojan;

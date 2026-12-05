@@ -191,6 +191,7 @@ impl ClashProxyFields {
                     supported: reality_ok,
                     source_sub: None,
                     ip_preference: None,
+                    openvpn: None,
                 })
             }
             "trojan" => {
@@ -237,6 +238,7 @@ impl ClashProxyFields {
                     supported: true,
                     source_sub: None,
                     ip_preference: None,
+                    openvpn: None,
                 })
             }
             "hysteria2" | "hy2" => Some(ProxyNode {
@@ -262,6 +264,7 @@ impl ClashProxyFields {
                 supported: true,
                 source_sub: None,
                 ip_preference: None,
+                openvpn: None,
             }),
             "socks5" | "socks" => Some(ProxyNode {
                 protocol: "socks".to_string(),
@@ -286,6 +289,7 @@ impl ClashProxyFields {
                 supported: true,
                 source_sub: None,
                 ip_preference: None,
+                openvpn: None,
             }),
             "http" => Some(ProxyNode {
                 protocol: "http".to_string(),
@@ -310,6 +314,7 @@ impl ClashProxyFields {
                 supported: true,
                 source_sub: None,
                 ip_preference: None,
+                openvpn: None,
             }),
             _ => None,
         }

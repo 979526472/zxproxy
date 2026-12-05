@@ -18,6 +18,7 @@
         </select>
         <button class="sec" onclick="testAllNodes()" id="btn-test-all">⚡ 全部测速</button>
         <button class="pri" onclick="openJsonImportModal()">📄 JSON 导入</button>
+        <button class="pri" onclick="openOvpnImportModal()">🔐 OpenVPN 导入</button>
         <button class="pri" onclick="openSubUrlImportModal()">🔗 订阅地址导入</button>
       </div>
     </div>
@@ -65,8 +66,9 @@
         <button type="button" class="sm danger" id="btn-delete-selected" onclick="deleteSelectedNodes()" disabled>🗑 删除选中</button>
       </div>
     </div>
-    <div class="muted" style="font-size:12px;margin-bottom:12px;">
-      节点以名称作为唯一标识。支持 VLESS / Trojan / Hysteria2 / SOCKS5 / HTTP。
+    <div class="muted" style="font-size:12px;margin-bottom:12px;line-height:1.6;">
+      <div>节点以名称作为唯一标识。支持 VLESS / Trojan / Hysteria2 / SOCKS5 / HTTP / OpenVPN。</div>
+      <div><strong>IP 策略说明</strong>：<b>跟随全局</b>（沿用顶部全局设置）；<b>优先 IPv4</b>（优先走 IPv4 连接节点，最稳妥）；<b>自动竞速</b>（Happy Eyeballs 同时探测 v4/v6，谁快用谁）；<b>优先 IPv6</b>（优先走 IPv6 连接节点）。<b>测速源</b>用于选择测速探测目标站。</div>
     </div>
     <div id="node-list" class="list-cards"></div>
   </div>
@@ -133,6 +135,60 @@
       <button class="sec" onclick="closeModal('modal-suburl-import')">取消</button>
       <button class="sec" onclick="runSubUrlImport('check')">拉取预览</button>
       <button class="pri" onclick="runSubUrlImport(null)">确认导入</button>
+    </div>
+  </div>
+</div>
+
+<!-- OpenVPN 导入模态框（浏览器端解析 .ovpn） -->
+<div id="modal-ovpn-import" class="modal-mask">
+  <div class="modal">
+    <div class="modal-head">
+      <span>🔐 OpenVPN 导入节点</span>
+      <button class="sm sec" onclick="closeModal('modal-ovpn-import')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="field">
+        <label>选择 .ovpn 配置文件（在浏览器本地解析，仅保存必要参数与密钥）</label>
+        <input type="file" id="ovpn-file-input" accept=".ovpn,.conf,.txt" onchange="onOvpnFileSelected(this)">
+      </div>
+      <div class="field">
+        <label>或直接粘贴 .ovpn 配置内容</label>
+        <textarea id="ovpn-raw" rows="6" placeholder="选择文件或粘贴 OpenVPN 客户端配置内容..." oninput="parseOvpnInBrowser()"></textarea>
+      </div>
+      <div class="field">
+        <label>节点名称</label>
+        <input type="text" id="ovpn-tag" placeholder="例如 Office-VPN">
+      </div>
+      <div class="field" id="ovpn-remote-wrap" style="display:none;">
+        <label>服务器与传输协议</label>
+        <select id="ovpn-remote-select" onchange="updateOvpnSummary()"></select>
+      </div>
+      <div id="ovpn-parsed-summary" class="muted" style="font-size:12px;margin-bottom:10px;line-height:1.6;">
+        请选择或粘贴 .ovpn 配置文件。
+      </div>
+      <div id="ovpn-auth-box" style="display:none;border-top:1px solid var(--border);padding-top:10px;margin-top:6px;">
+        <div class="muted" style="font-size:12px;margin-bottom:8px;">检测到 <code>auth-user-pass</code>，请填写 OpenVPN 登录凭据：</div>
+        <div class="field">
+          <label>用户名</label>
+          <input type="text" id="ovpn-username" placeholder="OpenVPN 用户名">
+        </div>
+        <div class="field">
+          <label>密码</label>
+          <input type="password" id="ovpn-password" placeholder="OpenVPN 密码">
+        </div>
+      </div>
+      <div class="field">
+        <label>同名节点处理策略</label>
+        <select id="ovpn-import-mode">
+          <option value="overwrite">覆盖同名节点</option>
+          <option value="skip">跳过同名节点</option>
+          <option value="coexist">共存（重名追加时间戳后缀）</option>
+        </select>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="sec" onclick="closeModal('modal-ovpn-import')">取消</button>
+      <button class="pri" onclick="runOvpnImport()">确认导入</button>
     </div>
   </div>
 </div>

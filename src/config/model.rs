@@ -123,9 +123,43 @@ impl IpPreference {
     }
 }
 
+fn default_ovpn_proto() -> String {
+    "udp".to_string()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OpenVpnConfig {
+    /// "udp" | "tcp"
+    #[serde(default = "default_ovpn_proto")]
+    pub proto: String,
+    /// e.g. "AES-256-CBC" | "AES-256-GCM" | "AES-128-GCM" | "CHACHA20-POLY1305"
+    #[serde(default)]
+    pub cipher: String,
+    /// e.g. "SHA1" | "SHA256" | "SHA512"
+    #[serde(default)]
+    pub auth: String,
+    #[serde(default)]
+    pub ca: String,
+    #[serde(default)]
+    pub cert: String,
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub tls_auth: String,
+    #[serde(default)]
+    pub tls_crypt: String,
+    /// 0 | 1 | None (bidirectional)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_direction: Option<u8>,
+    #[serde(default)]
+    pub auth_user_pass: bool,
+    #[serde(default)]
+    pub comp_lzo: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProxyNode {
-    /// "vless" | "http" | "socks" | "hysteria2" | "trojan"
+    /// "vless" | "http" | "socks" | "hysteria2" | "trojan" | "openvpn"
     #[serde(default = "default_protocol")]
     pub protocol: String,
     pub tag: String,
@@ -169,6 +203,8 @@ pub struct ProxyNode {
     /// When `None`, inherits the global `ip_preference` setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ip_preference: Option<IpPreference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openvpn: Option<OpenVpnConfig>,
 }
 
 impl ProxyNode {
@@ -183,6 +219,15 @@ impl ProxyNode {
             }
             "socks" => "SOCKS5".to_string(),
             "hysteria2" => "Hysteria2".to_string(),
+            "openvpn" => {
+                let proto = self
+                    .openvpn
+                    .as_ref()
+                    .map(|o| o.proto.trim().to_ascii_uppercase())
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or_else(|| "UDP".to_string());
+                format!("OpenVPN ({})", proto)
+            }
             "trojan" => {
                 if self.ws_enabled {
                     if self.tls_enabled {
@@ -341,6 +386,17 @@ impl ProxyNode {
                             "headers": headers
                         }),
                     );
+                }
+            }
+            "openvpn" => {
+                if !self.username.is_empty() {
+                    obj.insert("username".into(), serde_json::json!(self.username));
+                }
+                if !self.password.is_empty() {
+                    obj.insert("password".into(), serde_json::json!(self.password));
+                }
+                if let Some(ref ovpn) = self.openvpn {
+                    obj.insert("openvpn".into(), serde_json::json!(ovpn));
                 }
             }
             _ => {}
@@ -637,6 +693,8 @@ pub struct SbOutbound {
     pub transport: Option<SbTransport>,
     #[serde(default)]
     pub ip_preference: Option<String>,
+    #[serde(default)]
+    pub openvpn: Option<OpenVpnConfig>,
 }
 
 #[derive(Deserialize)]
@@ -809,6 +867,7 @@ pub fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
                 supported: reality_ok,
                 source_sub: None,
                 ip_preference,
+                openvpn: None,
             })
         }
         "http" => Some(ProxyNode {
@@ -834,6 +893,7 @@ pub fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
             supported: true,
             source_sub: None,
             ip_preference,
+            openvpn: None,
         }),
         "socks" | "socks5" => Some(ProxyNode {
             protocol: "socks".to_string(),
@@ -858,6 +918,7 @@ pub fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
             supported: true,
             source_sub: None,
             ip_preference,
+            openvpn: None,
         }),
         "trojan" => {
             let (ws_enabled, ws_path, ws_host, early_data_len) = match ob.transport.as_ref() {
@@ -896,6 +957,7 @@ pub fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
                 supported: true,
                 source_sub: None,
                 ip_preference,
+                openvpn: None,
             })
         }
         "hysteria2" => Some(ProxyNode {
@@ -921,7 +983,42 @@ pub fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
             supported: true,
             source_sub: None,
             ip_preference,
+            openvpn: None,
         }),
+        "openvpn" => {
+            let mut ovpn = ob.openvpn?;
+            ovpn.proto = if ovpn.proto.trim().eq_ignore_ascii_case("tcp") {
+                "tcp".to_string()
+            } else {
+                "udp".to_string()
+            };
+            let supported = !ovpn.ca.trim().is_empty();
+            Some(ProxyNode {
+                protocol: "openvpn".to_string(),
+                tag,
+                server: ob.server,
+                server_port: ob.server_port,
+                uuid: [0u8; 16],
+                uuid_str: String::new(),
+                flow: String::new(),
+                username: ob.username,
+                password: ob.password,
+                tls_enabled: true,
+                tls_insecure,
+                sni,
+                ws_enabled: false,
+                ws_path: String::new(),
+                ws_host: String::new(),
+                early_data_len: 0,
+                is_reality: false,
+                reality_public_key: [0u8; 32],
+                reality_short_id: [0u8; 8],
+                supported,
+                source_sub: None,
+                ip_preference,
+                openvpn: Some(ovpn),
+            })
+        }
         _ => None,
     }
 }
@@ -954,6 +1051,7 @@ mod tests {
             supported: true,
             source_sub: Some("sub_1".into()),
             ip_preference: Some(IpPreference::Auto),
+            openvpn: None,
         }
     }
 
@@ -980,6 +1078,43 @@ mod tests {
         assert_eq!(j, "\"prefer_v6\"");
         let back: IpPreference = serde_json::from_str(&j).unwrap();
         assert_eq!(back, IpPreference::PreferV6);
+    }
+
+    #[test]
+    fn test_openvpn_singbox_roundtrip_and_label() {
+        let raw = serde_json::json!({
+            "type": "openvpn",
+            "tag": "Sample-OpenVPN",
+            "server": "192.0.2.1",
+            "server_port": 4911,
+            "username": "alice",
+            "password": "secret",
+            "openvpn": {
+                "proto": "udp",
+                "cipher": "AES-256-CBC",
+                "auth": "SHA1",
+                "ca": "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----",
+                "cert": "-----BEGIN CERTIFICATE-----\nBBBB\n-----END CERTIFICATE-----",
+                "key": "-----BEGIN PRIVATE KEY-----\nCCCC\n-----END PRIVATE KEY-----",
+                "tls_auth": "-----BEGIN OpenVPN Static key V1-----\n0011\n-----END OpenVPN Static key V1-----",
+                "key_direction": 1,
+                "auth_user_pass": true,
+                "comp_lzo": "no"
+            }
+        });
+        let ob: SbOutbound = serde_json::from_value(raw).unwrap();
+        let node = sb_outbound_to_node(ob).expect("openvpn node");
+        assert_eq!(node.protocol, "openvpn");
+        assert_eq!(node.transport_label(), "OpenVPN (UDP)");
+        assert!(node.supported);
+        assert_eq!(node.username, "alice");
+        assert_eq!(node.password, "secret");
+        let json = node.to_singbox_json();
+        let ob2: SbOutbound = serde_json::from_value(json).unwrap();
+        let back = sb_outbound_to_node(ob2).unwrap();
+        assert_eq!(back.openvpn, node.openvpn);
+        assert_eq!(back.username, "alice");
+        assert_eq!(back.password, "secret");
     }
 
     #[test]

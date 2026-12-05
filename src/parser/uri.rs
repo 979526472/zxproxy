@@ -167,6 +167,7 @@ impl UriSchemeParser for VlessUriParser {
             supported: reality_ok,
             source_sub: None,
             ip_preference: None,
+            openvpn: None,
         })
     }
 }
@@ -215,6 +216,7 @@ impl UriSchemeParser for Hysteria2UriParser {
             supported: true,
             source_sub: None,
             ip_preference: None,
+            openvpn: None,
         })
     }
 }
@@ -275,6 +277,7 @@ impl UriSchemeParser for TrojanUriParser {
             supported: true,
             source_sub: None,
             ip_preference: None,
+            openvpn: None,
         })
     }
 }
@@ -334,6 +337,7 @@ impl UriSchemeParser for HttpSocksUriParser {
             supported: true,
             source_sub: None,
             ip_preference: None,
+            openvpn: None,
         })
     }
 }

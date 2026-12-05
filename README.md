@@ -6,6 +6,15 @@
 
 适配 **中兴问天 BE7200 Pro+（ZXSLC SR7410）原厂固件** 的轻量级代理插件。理论上兼容其他可进入 Linux 后台的中兴系列路由器，但目前仅验证过 **问天 BE7200 Pro+（ZXSLC SR7410）**。
 
+当前已支持的出站协议类型：
+
+- **VLESS**：支持 TCP、TLS、WebSocket（含 Early Data）及 REALITY + Vision
+- **Trojan**：支持 TLS、WebSocket
+- **Hysteria2**：基于 QUIC 传输
+- **SOCKS5**：支持无认证及用户名/密码认证
+- **HTTP**：支持 HTTP 及 HTTP+TLS（CONNECT），支持用户名/密码认证
+- **OpenVPN**：支持 UDP / TCP、`tls-auth`、客户端证书/私钥及 `auth-user-pass` 认证（在节点管理页面由浏览器本地解析 `.ovpn` 导入，适合按域名分流访问内网/办公站点）
+
 > **免责声明**：这是一个业余项目，风险自负，不提供任何担保。修改设备网络行为或使用代理/VPN 可能违反运营商条款或当地法律法规。本项目不是商业产品，没有客服，也不提供任何形式的担保或技术支持；与中兴（ZTE）及任何运营商均无关联。
 
 ### 1.2 背景
