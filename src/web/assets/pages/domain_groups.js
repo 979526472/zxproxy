@@ -111,18 +111,20 @@ function renderDomainGroups(s) {
   }
   box.innerHTML = groups.map((g, idx) => {
     const doms = g.domains || [];
+    const enabled = g.enabled !== false;
     const ob = describeOutbound(g.outbound);
     const previewLimit = 6;
     const chips = doms.slice(0, previewLimit).map(d => `<span class="dg-chip" title="${esc(d)}">${esc(d)}</span>`).join('');
     const moreChip = doms.length > previewLimit ? `<span class="dg-chip more">+${doms.length - previewLimit} 个</span>` : '';
     return `
-    <div class="item-card">
+    <div class="item-card${enabled ? '' : ' disabled-item'}">
       <div class="item-top">
         <div class="item-head-main" style="display:flex;align-items:center;gap:6px;">
           <span class="badge">#${idx + 1}</span>
           <div class="item-name" title="${esc(g.name)}">${esc(g.name)}</div>
         </div>
         <div class="item-badges">
+          <span class="badge ${enabled ? 'ok' : 'warn'}">${enabled ? '已启用' : '已停用'}</span>
           <span class="badge">${doms.length} 域名</span>
         </div>
       </div>
@@ -140,6 +142,7 @@ function renderDomainGroups(s) {
         </div>
       </div>
       <div class="item-actions">
+        <button class="sm ${enabled ? 'warn' : 'ok'}" onclick="toggleDg(${idx})">${enabled ? '⏸ 停用' : '▶ 启用'}</button>
         <button class="sm sec" onclick="moveDg(${idx},-1)" ${idx === 0 ? 'disabled' : ''} title="提高优先级">↑ 上移</button>
         <button class="sm sec" onclick="moveDg(${idx},1)" ${idx === groups.length - 1 ? 'disabled' : ''} title="降低优先级">↓ 下移</button>
         <button class="sm pri" onclick="openDgModal(${idx})">编辑</button>
@@ -175,14 +178,23 @@ function saveDgModal() {
   const domains = document.getElementById('dg-edit-domains').value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
   STATE.groups = STATE.groups || [];
   if (idx < 0 || idx >= STATE.groups.length) {
-    STATE.groups.push({name, outbound, domains, fallback});
+    STATE.groups.push({name, outbound, domains, fallback, enabled: true});
   } else {
-    STATE.groups[idx] = {name, outbound, domains, fallback};
+    const enabled = STATE.groups[idx]?.enabled !== false;
+    STATE.groups[idx] = {name, outbound, domains, fallback, enabled};
   }
   DOMAIN_GROUPS_DIRTY = true;
   closeModal('modal-dg');
   renderDomainGroups(STATE);
   toast('已暂存修改，请点击「保存域名规则」使其生效');
+}
+function toggleDg(idx) {
+  const g = STATE.groups && STATE.groups[idx];
+  if (!g) return;
+  g.enabled = g.enabled === false;
+  DOMAIN_GROUPS_DIRTY = true;
+  renderDomainGroups(STATE);
+  toast(`已${g.enabled ? '启用' : '停用'}「${g.name}」，请点击「保存域名规则」使其生效`);
 }
 function moveDg(idx, delta) {
   const j = idx + delta;
@@ -204,7 +216,7 @@ function addPreset(key) {
   const p = DOMAIN_PRESETS[key];
   if (!p) return;
   STATE.groups = STATE.groups || [];
-  STATE.groups.push({name: p.name, outbound: p.outbound, domains: [...p.domains], fallback: 'direct'});
+  STATE.groups.push({name: p.name, outbound: p.outbound, domains: [...p.domains], fallback: 'direct', enabled: true});
   DOMAIN_GROUPS_DIRTY = true;
   renderDomainGroups(STATE);
   toast(`已添加「${p.name}」，请记得点击「保存域名规则」`);

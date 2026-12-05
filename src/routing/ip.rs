@@ -165,8 +165,10 @@ fn compile_all(groups: Vec<IpGroup>) -> CompiledIpState {
     let mut compiled = Vec::with_capacity(groups.len());
     for g in groups {
         let (ng, cg) = normalize_and_compile_group(g);
+        if ng.enabled {
+            compiled.push(cg);
+        }
         norm_groups.push(ng);
-        compiled.push(cg);
     }
     CompiledIpState {
         groups: norm_groups,
@@ -349,6 +351,7 @@ mod tests {
                 "telegram.org".into(),
             ],
             fallback: "direct".into(),
+            enabled: true,
         }];
         let invalid = collect_invalid_cidrs(&groups);
         assert_eq!(invalid, vec!["abc", "999.999.1.1/24", "telegram.org"]);
@@ -384,12 +387,14 @@ mod tests {
                 outbound: "__direct__".into(),
                 cidrs: vec!["91.108.1.0/24".into()],
                 fallback: "direct".into(),
+                enabled: true,
             },
             IpGroup {
                 name: "Telegram".into(),
                 outbound: "__default__".into(),
                 cidrs: tg_cidrs,
                 fallback: "direct".into(),
+                enabled: true,
             },
         ]);
 
@@ -425,17 +430,46 @@ mod tests {
                 outbound: "__default__".into(),
                 cidrs: vec!["149.154.160.0/20".into(), "1.1.1.1".into()],
                 fallback: "direct".into(),
+                enabled: true,
             },
             IpGroup {
                 name: "G2".into(),
                 outbound: "__direct__".into(),
                 cidrs: vec!["149.154.160.1/20".into()],
                 fallback: "direct".into(),
+                enabled: true,
             },
         ];
         let dups = find_duplicate_cidrs(&groups);
         assert_eq!(dups.len(), 1);
         assert_eq!(dups[0].cidr, "149.154.160.0/20");
         assert_eq!(dups[0].groups, vec!["G1", "G2"]);
+    }
+
+    #[test]
+    fn test_disabled_ip_group_excluded_from_match_and_tproxy() {
+        let rules = IpRules::new(vec![IpGroup {
+            name: "OfficeNet".into(),
+            outbound: "office-vpn".into(),
+            cidrs: vec!["10.10.0.0/16".into(), "2001:db8:1::/48".into()],
+            fallback: "direct".into(),
+            enabled: false,
+        }]);
+        assert_eq!(rules.get_groups().len(), 1);
+        assert_eq!(rules.match_group("10.10.1.5".parse().unwrap()), None);
+        assert!(!rules.is_proxy("10.10.1.5".parse().unwrap()));
+        assert!(rules.tproxy_rules_v4().is_empty());
+        assert!(rules.tproxy_rules_v6().is_empty());
+
+        // Re-enabling restores matching and tproxy rules
+        let mut g = rules.get_groups();
+        g[0].enabled = true;
+        rules.set_groups(g);
+        assert_eq!(
+            rules.match_group("10.10.1.5".parse().unwrap()),
+            Some(("OfficeNet".into(), "office-vpn".into()))
+        );
+        assert_eq!(rules.tproxy_rules_v4().len(), 1);
+        assert_eq!(rules.tproxy_rules_v6().len(), 1);
     }
 }

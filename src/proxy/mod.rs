@@ -1855,12 +1855,14 @@ mod tests {
                 outbound: "__direct__".into(),
                 domains: vec!["baidu.com".into()],
                 fallback: "direct".into(),
+                enabled: true,
             },
             DomainGroup {
                 name: "AI 服务".into(),
                 outbound: "group:高速优选".into(),
                 domains: vec!["openai.com".into()],
                 fallback: "direct".into(),
+                enabled: true,
             },
         ]));
         let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096));
@@ -1901,12 +1903,14 @@ mod tests {
                 outbound: "__default__".into(),
                 domains: vec!["openai.com".into(), "google.com".into()],
                 fallback: "direct".into(),
+                enabled: true,
             },
             DomainGroup {
                 name: "组B".into(),
                 outbound: "__default__".into(),
                 domains: vec![".OpenAI.com.".into(), "github.com".into()],
                 fallback: "direct".into(),
+                enabled: true,
             },
         ]);
         assert_eq!(dups.len(), 1);
@@ -1954,18 +1958,21 @@ mod tests {
                 outbound: "HK-1".into(),
                 domains: vec!["openai.com".into()],
                 fallback: "direct".into(),
+                enabled: true,
             },
             DomainGroup {
                 name: "DynGroupBind".into(),
                 outbound: "group:动态日本".into(),
                 domains: vec!["youtube.com".into()],
                 fallback: "direct".into(),
+                enabled: true,
             },
             DomainGroup {
                 name: "StaticGroupBind".into(),
                 outbound: "group:静态香港".into(),
                 domains: vec!["google.com".into()],
                 fallback: "direct".into(),
+                enabled: true,
             },
         ]));
         let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096));
@@ -2059,12 +2066,14 @@ mod tests {
                 outbound: "group:自动清理静态".into(),
                 domains: vec!["openai.com".into()],
                 fallback: "default".into(),
+                enabled: true,
             },
             DomainGroup {
                 name: "FallbackDirect".into(),
                 outbound: "HK-1".into(),
                 domains: vec!["google.com".into()],
                 fallback: "direct".into(),
+                enabled: true,
             },
         ]));
         let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096));
@@ -2230,12 +2239,14 @@ mod tests {
                 outbound: "SUB-HK".into(),
                 domains: vec!["openai.com".into()],
                 fallback: "direct".into(),
+                enabled: true,
             },
             DomainGroup {
                 name: "StaticSubGroup".into(),
                 outbound: "group:静态保留".into(),
                 domains: vec!["google.com".into()],
                 fallback: "direct".into(),
+                enabled: true,
             },
         ]));
         let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096));
@@ -2303,6 +2314,7 @@ mod tests {
             outbound: "TIMEOUT-1".into(),
             domains: vec!["example.com".into()],
             fallback: "direct".into(),
+            enabled: true,
         }]));
         let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096));
         let st = AppState::new(
@@ -2401,6 +2413,7 @@ mod tests {
                 outbound: "__direct__".into(),
                 cidrs: vec!["91.108.1.0/24".into()],
                 fallback: "direct".into(),
+                enabled: true,
             },
             crate::config::IpGroup {
                 name: "Telegram".into(),
@@ -2411,6 +2424,7 @@ mod tests {
                     "91.108.0.0/16".into(),
                 ],
                 fallback: "default".into(),
+                enabled: true,
             },
         ]));
         let st = AppState::new(
@@ -2503,18 +2517,21 @@ mod tests {
                 outbound: "__direct__".into(),
                 domains: vec!["public.corp.example.com".into()],
                 fallback: "direct".into(),
+                enabled: true,
             },
             DomainGroup {
                 name: "办公内网".into(),
                 outbound: "office-vpn".into(),
                 domains: vec!["corp.example.com".into()],
                 fallback: "direct".into(),
+                enabled: true,
             },
             DomainGroup {
                 name: "日常代理".into(),
                 outbound: "__default__".into(),
                 domains: vec!["google.com".into()],
                 fallback: "direct".into(),
+                enabled: true,
             },
         ]));
         let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096));
@@ -2523,6 +2540,7 @@ mod tests {
             outbound: "office-vpn".into(),
             cidrs: vec!["10.10.0.0/16".into()],
             fallback: "direct".into(),
+            enabled: true,
         }]));
         let st = AppState::new(
             vec![default_n, office],
@@ -2595,7 +2613,38 @@ mod tests {
             RouteDecision::Direct(_)
         ));
 
-        // 5. Deleting office-vpn with fallback="direct" -> falls back to Direct, never leaks to hk-default
+        // 5. Disabling domain & IP groups immediately stops routing to office-vpn without deleting them
+        let mut dgs = st.rules.get_groups();
+        dgs[1].enabled = false;
+        st.rules.set_groups(dgs);
+        let mut igs = st.ip_rules.get_groups();
+        igs[0].enabled = false;
+        st.ip_rules.set_groups(igs);
+        assert!(matches!(
+            st.resolve_route(&TargetAddr::Domain("git.corp.example.com".into(), 443))
+                .unwrap(),
+            RouteDecision::Direct(_)
+        ));
+        assert!(matches!(
+            st.resolve_route(&TargetAddr::Ip("10.10.1.5".parse().unwrap(), 443))
+                .unwrap(),
+            RouteDecision::Direct(_)
+        ));
+
+        // Re-enabling restores routing to office-vpn
+        let mut dgs = st.rules.get_groups();
+        dgs[1].enabled = true;
+        st.rules.set_groups(dgs);
+        let mut igs = st.ip_rules.get_groups();
+        igs[0].enabled = true;
+        st.ip_rules.set_groups(igs);
+        assert!(matches!(
+            st.resolve_route(&TargetAddr::Domain("git.corp.example.com".into(), 443))
+                .unwrap(),
+            RouteDecision::Proxy(ref n, _) if n.tag == "office-vpn"
+        ));
+
+        // 6. Deleting office-vpn with fallback="direct" -> falls back to Direct, never leaks to hk-default
         st.delete_node_by_tag("office-vpn").unwrap();
         assert!(matches!(
             st.resolve_route(&TargetAddr::Domain("git.corp.example.com".into(), 443))

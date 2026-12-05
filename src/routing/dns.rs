@@ -237,6 +237,7 @@ mod tests {
             outbound: "__default__".into(),
             domains: vec!["example.com".into()],
             fallback: "direct".into(),
+            enabled: true,
         }]));
         let upstream: SocketAddr = "127.0.0.1:59999".parse().unwrap();
         let srv = tokio::spawn(async move {

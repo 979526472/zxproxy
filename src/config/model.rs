@@ -648,6 +648,8 @@ pub struct DomainGroup {
     /// "direct" (default) | "default"
     #[serde(default = "default_dg_fallback")]
     pub fallback: String,
+    #[serde(default = "default_supported")]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -660,6 +662,8 @@ pub struct IpGroup {
     /// "direct" (default) | "default"
     #[serde(default = "default_dg_fallback")]
     pub fallback: String,
+    #[serde(default = "default_supported")]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone)]

@@ -173,7 +173,7 @@ impl DomainRules {
         let d = domain.trim_end_matches('.').to_ascii_lowercase();
         let guard = self.groups.read().unwrap();
         for g in guard.iter() {
-            if matches_any(&d, &g.domains) {
+            if g.enabled && matches_any(&d, &g.domains) {
                 return Some((g.name.clone(), g.outbound.clone()));
             }
         }
@@ -229,18 +229,21 @@ mod tests {
                 outbound: "__direct__".into(),
                 domains: vec!["cn".into(), "zte.home".into()],
                 fallback: "direct".into(),
+                enabled: true,
             },
             DomainGroup {
                 name: "AI".into(),
                 outbound: "JP-01".into(),
                 domains: vec!["openai.com".into(), "claude.ai".into()],
                 fallback: "direct".into(),
+                enabled: true,
             },
             DomainGroup {
                 name: "Google".into(),
                 outbound: "__default__".into(),
                 domains: vec!["google.com".into()],
                 fallback: "direct".into(),
+                enabled: true,
             },
         ]);
         assert_eq!(
@@ -285,17 +288,56 @@ mod tests {
                 outbound: "__direct__".into(),
                 domains: vec!["example.com".into(), "foo.org".into()],
                 fallback: "direct".into(),
+                enabled: true,
             },
             DomainGroup {
                 name: "G2".into(),
                 outbound: "__default__".into(),
                 domains: vec!["EXAMPLE.COM.".into(), "bar.net".into()],
                 fallback: "direct".into(),
+                enabled: true,
             },
         ];
         let dups = find_duplicate_domains(&groups);
         assert_eq!(dups.len(), 1);
         assert_eq!(dups[0].domain, "example.com");
         assert_eq!(dups[0].groups, vec!["G1", "G2"]);
+    }
+
+    #[test]
+    fn test_disabled_domain_group_is_skipped() {
+        let rules = DomainRules::new(vec![
+            DomainGroup {
+                name: "Office".into(),
+                outbound: "office-vpn".into(),
+                domains: vec!["corp.example.com".into()],
+                fallback: "direct".into(),
+                enabled: false,
+            },
+            DomainGroup {
+                name: "Proxy".into(),
+                outbound: "__default__".into(),
+                domains: vec!["example.com".into()],
+                fallback: "direct".into(),
+                enabled: true,
+            },
+        ]);
+        assert_eq!(rules.get_groups().len(), 2);
+        assert_eq!(
+            rules.match_group("git.corp.example.com"),
+            Some(("Proxy".into(), "__default__".into()))
+        );
+        assert!(rules.is_proxy("git.corp.example.com"));
+
+        // If no other group matches, disabled group produces None and is_proxy=false
+        rules.set_groups(vec![DomainGroup {
+            name: "Office".into(),
+            outbound: "office-vpn".into(),
+            domains: vec!["corp.example.com".into()],
+            fallback: "direct".into(),
+            enabled: false,
+        }]);
+        assert_eq!(rules.match_group("git.corp.example.com"), None);
+        assert!(!rules.is_proxy("git.corp.example.com"));
     }
 }

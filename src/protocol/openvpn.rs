@@ -50,6 +50,11 @@ const P_DATA_V2: u8 = 9;
 const OVPN_KEEPALIVE_PING: [u8; 16] = [
     0x2a, 0x18, 0x7b, 0xf3, 0x64, 0x1e, 0xb4, 0xcb, 0x07, 0xed, 0x2d, 0x0a, 0x98, 0x1f, 0xc7, 0x48,
 ];
+const OVPN_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+fn should_idle_disconnect(has_active: bool, idle_elapsed: Duration, limit: Duration) -> bool {
+    !has_active && idle_elapsed >= limit
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HmacAlg {
@@ -1686,8 +1691,15 @@ async fn run_tunnel_loop(
     let mut recv_buf = vec![0u8; 4096];
     let mut last_keepalive = Instant::now();
     let mut last_rx = Instant::now();
+    let mut last_activity = Instant::now();
 
     loop {
+        let has_active = !streams.is_empty() || !dns_queries.is_empty();
+        if has_active {
+            last_activity = Instant::now();
+        } else if should_idle_disconnect(false, last_activity.elapsed(), OVPN_IDLE_TIMEOUT) {
+            return;
+        }
         let now_smol = SmolInstant::now();
         let wait_dur = iface
             .poll_delay(now_smol, &sockets)
@@ -1696,8 +1708,11 @@ async fn run_tunnel_loop(
                     .clamp(Duration::from_millis(2), Duration::from_millis(50))
             })
             .unwrap_or_else(|| {
-                if streams.is_empty() && dns_queries.is_empty() {
+                if !has_active {
+                    let rem = OVPN_IDLE_TIMEOUT.saturating_sub(last_activity.elapsed());
                     Duration::from_secs(10)
+                        .min(rem)
+                        .max(Duration::from_millis(10))
                 } else {
                     Duration::from_millis(25)
                 }
@@ -1708,6 +1723,7 @@ async fn run_tunnel_loop(
             _ = tokio::time::sleep(wait_dur) => {}
             cmd = cmd_rx.recv() => {
                 let Some(cmd) = cmd else { break; };
+                last_activity = Instant::now();
                 match cmd {
                     TunnelCmd::ConnectTcp { dst, reply } => {
                         let rx_buf = TcpSocketBuffer::new(vec![0u8; 32768]);
@@ -1908,7 +1924,16 @@ async fn run_tunnel_loop(
                     return;
                 }
                 last_keepalive = Instant::now();
+                last_activity = Instant::now();
             }
+        }
+
+        if should_idle_disconnect(
+            !streams.is_empty() || !dns_queries.is_empty(),
+            last_activity.elapsed(),
+            OVPN_IDLE_TIMEOUT,
+        ) {
+            return;
         }
 
         if last_rx.elapsed() >= Duration::from_secs(60) {
@@ -2255,6 +2280,26 @@ mod tests {
         let mac = hmac_md5(b"Jefe", &[b"what do ya want for nothing?"]);
         let hex: String = mac.iter().map(|b| format!("{:02x}", b)).collect();
         assert_eq!(hex, "750c783e6ab0b503eaa86e310a5db738");
+    }
+
+    #[test]
+    fn test_idle_disconnect_threshold() {
+        let limit = Duration::from_secs(300);
+        assert!(!should_idle_disconnect(
+            true,
+            Duration::from_secs(600),
+            limit
+        ));
+        assert!(!should_idle_disconnect(
+            false,
+            Duration::from_secs(299),
+            limit
+        ));
+        assert!(should_idle_disconnect(
+            false,
+            Duration::from_secs(300),
+            limit
+        ));
     }
 
     #[tokio::test]

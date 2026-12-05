@@ -217,6 +217,7 @@ mod tests {
                 outbound: "__default__".into(),
                 cidrs: vec!["149.154.160.0/20".into()],
                 fallback: "direct".into(),
+                enabled: true,
             }],
             outbound_groups: vec![],
             subscriptions: vec![],

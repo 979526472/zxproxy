@@ -155,18 +155,20 @@ function renderIpGroups(s) {
   }
   box.innerHTML = groups.map((g, idx) => {
     const cidrs = g.cidrs || [];
+    const enabled = g.enabled !== false;
     const ob = describeOutbound(g.outbound);
     const previewLimit = 6;
     const chips = cidrs.slice(0, previewLimit).map(c => `<span class="dg-chip" title="${esc(c)}">${esc(c)}</span>`).join('');
     const moreChip = cidrs.length > previewLimit ? `<span class="dg-chip more">+${cidrs.length - previewLimit} 条</span>` : '';
     return `
-    <div class="item-card">
+    <div class="item-card${enabled ? '' : ' disabled-item'}">
       <div class="item-top">
         <div class="item-head-main" style="display:flex;align-items:center;gap:6px;">
           <span class="badge">#${idx + 1}</span>
           <div class="item-name" title="${esc(g.name)}">${esc(g.name)}</div>
         </div>
         <div class="item-badges">
+          <span class="badge ${enabled ? 'ok' : 'warn'}">${enabled ? '已启用' : '已停用'}</span>
           <span class="badge">${cidrs.length} 条 CIDR</span>
         </div>
       </div>
@@ -184,6 +186,7 @@ function renderIpGroups(s) {
         </div>
       </div>
       <div class="item-actions">
+        <button class="sm ${enabled ? 'warn' : 'ok'}" onclick="toggleIg(${idx})">${enabled ? '⏸ 停用' : '▶ 启用'}</button>
         <button class="sm sec" onclick="moveIg(${idx},-1)" ${idx === 0 ? 'disabled' : ''} title="提高优先级">↑ 上移</button>
         <button class="sm sec" onclick="moveIg(${idx},1)" ${idx === groups.length - 1 ? 'disabled' : ''} title="降低优先级">↓ 下移</button>
         <button class="sm pri" onclick="openIgModal(${idx})">编辑</button>
@@ -236,14 +239,24 @@ function saveIgModal() {
   const cidrs = document.getElementById('ig-edit-cidrs').value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
   STATE.ip_groups = STATE.ip_groups || [];
   if (idx < 0 || idx >= STATE.ip_groups.length) {
-    STATE.ip_groups.push({name, outbound, cidrs, fallback});
+    STATE.ip_groups.push({name, outbound, cidrs, fallback, enabled: true});
   } else {
-    STATE.ip_groups[idx] = {name, outbound, cidrs, fallback};
+    const enabled = STATE.ip_groups[idx]?.enabled !== false;
+    STATE.ip_groups[idx] = {name, outbound, cidrs, fallback, enabled};
   }
   IP_GROUPS_DIRTY = true;
   closeModal('modal-ig');
   renderIpGroups(STATE);
   toast('已暂存修改，请点击「保存 IP 规则」使其生效');
+}
+
+function toggleIg(idx) {
+  const g = STATE.ip_groups && STATE.ip_groups[idx];
+  if (!g) return;
+  g.enabled = g.enabled === false;
+  IP_GROUPS_DIRTY = true;
+  renderIpGroups(STATE);
+  toast(`已${g.enabled ? '启用' : '停用'}「${g.name}」，请点击「保存 IP 规则」使其生效`);
 }
 
 function moveIg(idx, delta) {
@@ -268,7 +281,7 @@ function addIpPreset(key) {
   const p = IP_PRESETS[key];
   if (!p) return;
   STATE.ip_groups = STATE.ip_groups || [];
-  STATE.ip_groups.push({name: p.name, outbound: p.outbound, cidrs: [...p.cidrs], fallback: 'direct'});
+  STATE.ip_groups.push({name: p.name, outbound: p.outbound, cidrs: [...p.cidrs], fallback: 'direct', enabled: true});
   IP_GROUPS_DIRTY = true;
   renderIpGroups(STATE);
   toast(`已添加「${p.name}」，请记得点击「保存 IP 规则」`);
