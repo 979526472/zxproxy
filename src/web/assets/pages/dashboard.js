@@ -1,7 +1,8 @@
 const METRICS_WINDOW_MS = 5 * 60 * 1000;
 const METRICS_STORAGE_KEY = 'zxproxy_metrics_v1';
 let METRICS_HISTORY = [];
-let CHART_HOVER = {active: false, clientX: 0};
+let CHART_HOVER = {active: false, clientX: 0, chartId: null};
+let CHART_METAS = {};
 let PREV_TRAFFIC_SAMPLE = null;
 
 function pruneMetrics(arr, now = Date.now()) {
@@ -36,15 +37,29 @@ function fmtClock(ts) {
   return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
+function niceStepMax(maxVal, steps) {
+  for (const s of steps) {
+    if (maxVal <= s * 0.85) return s;
+  }
+  const last = steps[steps.length - 1] || 100;
+  return Math.ceil(maxVal / last) * last || last;
+}
+
 function recordMetrics(s) {
   const now = Date.now();
   const cpu = s.sys_cpu_percent != null ? Math.max(0, Math.min(100, Number(s.sys_cpu_percent))) : 0;
   const mem = s.sys_mem_percent != null ? Math.max(0, Math.min(100, Number(s.sys_mem_percent))) : 0;
-  const temp = s.sys_cpu_temp_c != null ? Number(s.sys_cpu_temp_c) : null;
+  const load = s.sys_load_1m != null && Number.isFinite(Number(s.sys_load_1m))
+    ? Math.max(0, Number(s.sys_load_1m))
+    : null;
+  const temp = s.sys_cpu_temp_c != null && Number.isFinite(Number(s.sys_cpu_temp_c))
+    ? Number(s.sys_cpu_temp_c)
+    : null;
   METRICS_HISTORY.push({
     ts: now,
     cpu,
     mem,
+    load,
     temp,
     rssMb: Number(((s.rss_kb || 0) / 1024).toFixed(1)),
     conns: s.active_conns || 0
@@ -54,63 +69,11 @@ function recordMetrics(s) {
   renderResourceChart();
 }
 
-function renderResourceChart() {
-  if (document.hidden) return;
-  const wrap = document.getElementById('res-chart-wrap');
-  if (!wrap) return;
-  const n = METRICS_HISTORY.length;
-  const latest = n ? METRICS_HISTORY[n - 1] : null;
-  document.getElementById('ch-cpu-now').textContent = latest ? latest.cpu.toFixed(1) + '%' : '-';
-  document.getElementById('ch-mem-now').textContent = latest ? latest.mem.toFixed(0) + '%' : '-';
-  if (n > 1) {
-    const spanSec = Math.max(1, Math.round((latest.ts - METRICS_HISTORY[0].ts) / 1000));
-    const spanTxt = spanSec >= 60 ? `${Math.floor(spanSec / 60)}分${spanSec % 60}秒` : `${spanSec}秒`;
-    document.getElementById('ch-samples').textContent = `${n} 点 · ${spanTxt}`;
-  } else {
-    document.getElementById('ch-samples').textContent = '浏览器本地采样';
-  }
-  if (n < 2) {
-    wrap.className = 'chart-empty';
-    wrap.textContent = '正在采集第 1 个采样点，即将生成动态曲线...';
-    return;
-  }
-  if (wrap.clientWidth <= 0) return;
-
-  wrap.className = '';
-  wrap.style.height = '100%';
-  const W = wrap.clientWidth;
-  const H = Math.max(160, wrap.clientHeight || 180);
-  const padL = 38, padR = 12, padT = 12, padB = 22;
-  const plotW = W - padL - padR, plotH = H - padT - padB;
-  const tMin = METRICS_HISTORY[0].ts;
-  const tSpan = Math.max(1000, latest.ts - tMin);
-
-  let maxVal = 0;
-  for (const p of METRICS_HISTORY) {
-    if (p.cpu > maxVal) maxVal = p.cpu;
-    if (p.mem > maxVal) maxVal = p.mem;
-  }
-  const yMax = maxVal <= 16 ? 20 : maxVal <= 32 ? 40 : maxVal <= 48 ? 60 : maxVal <= 68 ? 80 : 100;
-  const xAt = ts => padL + ((ts - tMin) / tSpan) * plotW;
-  const yAt = v => padT + (1 - Math.max(0, Math.min(yMax, v)) / yMax) * plotH;
-
-  let grid = '';
-  for (let i = 0; i <= 4; i++) {
-    const val = Math.round((yMax * i) / 4);
-    const y = yAt(val).toFixed(1);
-    grid += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--border)" stroke-width="1" stroke-dasharray="${i === 0 ? '' : '3 3'}"/>`;
-    grid += `<text x="${padL - 6}" y="${Number(y) + 3.5}" text-anchor="end" fill="var(--muted)" font-size="11">${val}%</text>`;
-  }
-  const midTs = tMin + tSpan / 2;
-  grid += `<text x="${padL}" y="${H - 4}" text-anchor="start" fill="var(--muted)" font-size="11">${fmtClock(tMin)}</text>`;
-  grid += `<text x="${(padL + W - padR) / 2}" y="${H - 4}" text-anchor="middle" fill="var(--muted)" font-size="11">${fmtClock(midTs)}</text>`;
-  grid += `<text x="${W - padR}" y="${H - 4}" text-anchor="end" fill="var(--muted)" font-size="11">${fmtClock(latest.ts)}</text>`;
-
-  const gapThreshold = Math.max(8000, POLL_MS * 3);
+function splitChartSegments(points, gapThreshold) {
   const segments = [];
   let curSeg = [];
-  for (let i = 0; i < METRICS_HISTORY.length; i++) {
-    const p = METRICS_HISTORY[i];
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
     if (curSeg.length > 0 && p.ts - curSeg[curSeg.length - 1].ts > gapThreshold) {
       segments.push(curSeg);
       curSeg = [];
@@ -118,47 +81,198 @@ function renderResourceChart() {
     curSeg.push(p);
   }
   if (curSeg.length > 0) segments.push(curSeg);
+  return segments;
+}
 
-  const baseY = yAt(0).toFixed(1);
-  let cpuPathD = '';
-  let memPathD = '';
-  let cpuAreaD = '';
-  let singleDots = '';
-  for (const seg of segments) {
-    if (seg.length === 1) {
-      const sx = xAt(seg[0].ts).toFixed(1);
-      singleDots += `<circle cx="${sx}" cy="${yAt(seg[0].mem).toFixed(1)}" r="2.5" fill="var(--ok)"/>`;
-      singleDots += `<circle cx="${sx}" cy="${yAt(seg[0].cpu).toFixed(1)}" r="2.5" fill="var(--accent)"/>`;
-      continue;
-    }
-    cpuPathD += seg.map((p, i) => `${i === 0 ? 'M' : 'L'}${xAt(p.ts).toFixed(1)},${yAt(p.cpu).toFixed(1)}`).join(' ') + ' ';
-    memPathD += seg.map((p, i) => `${i === 0 ? 'M' : 'L'}${xAt(p.ts).toFixed(1)},${yAt(p.mem).toFixed(1)}`).join(' ') + ' ';
-    const xStart = xAt(seg[0].ts).toFixed(1);
-    const xEnd = xAt(seg[seg.length - 1].ts).toFixed(1);
-    cpuAreaD += `M${xStart},${baseY} ` + seg.map(p => `L${xAt(p.ts).toFixed(1)},${yAt(p.cpu).toFixed(1)}`).join(' ') + ` L${xEnd},${baseY} Z `;
+function renderChartPanel(cfg) {
+  const wrap = document.getElementById(cfg.wrapId);
+  if (!wrap) return;
+  const validPoints = METRICS_HISTORY.filter(p => cfg.series.some(sr => typeof p[sr.key] === 'number'));
+  if (METRICS_HISTORY.length < 2) {
+    delete CHART_METAS[cfg.id];
+    wrap.className = 'chart-empty';
+    wrap.textContent = '正在采集第 1 个采样点，即将生成动态曲线...';
+    return;
   }
-  const lx = xAt(latest.ts).toFixed(1);
-  window._CHART_META = {W, H, padL, padR, padT, padB, tMin, tSpan, yMax};
+  if (validPoints.length < 2) {
+    delete CHART_METAS[cfg.id];
+    wrap.className = 'chart-empty';
+    wrap.textContent = cfg.emptyMsg || '暂无可用采样数据';
+    return;
+  }
+  if (wrap.clientWidth <= 0) return;
+
+  wrap.className = '';
+  wrap.style.height = '100%';
+  const W = wrap.clientWidth;
+  const H = Math.max(140, wrap.clientHeight || 156);
+  const padL = cfg.padL || 40, padR = 10, padT = 10, padB = 20;
+  const plotW = W - padL - padR, plotH = H - padT - padB;
+  const tMin = METRICS_HISTORY[0].ts;
+  const latestTs = METRICS_HISTORY[METRICS_HISTORY.length - 1].ts;
+  const tSpan = Math.max(1000, latestTs - tMin);
+
+  let maxVal = 0;
+  for (const p of validPoints) {
+    for (const sr of cfg.series) {
+      const v = p[sr.key];
+      if (typeof v === 'number' && v > maxVal) maxVal = v;
+    }
+  }
+  const yMax = cfg.computeYMax(maxVal);
+  const xAt = ts => padL + ((ts - tMin) / tSpan) * plotW;
+  const yAt = v => padT + (1 - Math.max(0, Math.min(yMax, v)) / yMax) * plotH;
+
+  let grid = '';
+  for (let i = 0; i <= 4; i++) {
+    const val = (yMax * i) / 4;
+    const y = yAt(val).toFixed(1);
+    grid += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--border)" stroke-width="1" stroke-dasharray="${i === 0 ? '' : '3 3'}"/>`;
+    grid += `<text x="${padL - 5}" y="${Number(y) + 3.5}" text-anchor="end" fill="var(--muted)" font-size="10.5">${cfg.formatY(val)}</text>`;
+  }
+  const midTs = tMin + tSpan / 2;
+  grid += `<text x="${padL}" y="${H - 4}" text-anchor="start" fill="var(--muted)" font-size="10.5">${fmtClock(tMin)}</text>`;
+  grid += `<text x="${(padL + W - padR) / 2}" y="${H - 4}" text-anchor="middle" fill="var(--muted)" font-size="10.5">${fmtClock(midTs)}</text>`;
+  grid += `<text x="${W - padR}" y="${H - 4}" text-anchor="end" fill="var(--muted)" font-size="10.5">${fmtClock(latestTs)}</text>`;
+
+  const gapThreshold = Math.max(8000, POLL_MS * 3);
+  const baseY = yAt(0).toFixed(1);
+  let defs = '';
+  let areas = '';
+  let lines = '';
+  let dots = '';
+  let latestDots = '';
+  let hoverDots = '';
+
+  cfg.series.forEach((sr, idx) => {
+    const pts = METRICS_HISTORY.filter(p => typeof p[sr.key] === 'number');
+    const segs = splitChartSegments(pts, gapThreshold);
+    let pathD = '';
+    let areaD = '';
+    for (const seg of segs) {
+      if (seg.length === 1) {
+        dots += `<circle cx="${xAt(seg[0].ts).toFixed(1)}" cy="${yAt(seg[0][sr.key]).toFixed(1)}" r="2.2" fill="${sr.color}"/>`;
+        continue;
+      }
+      pathD += seg.map((p, i) => `${i === 0 ? 'M' : 'L'}${xAt(p.ts).toFixed(1)},${yAt(p[sr.key]).toFixed(1)}`).join(' ') + ' ';
+      if (sr.area) {
+        const xStart = xAt(seg[0].ts).toFixed(1);
+        const xEnd = xAt(seg[seg.length - 1].ts).toFixed(1);
+        areaD += `M${xStart},${baseY} ` + seg.map(p => `L${xAt(p.ts).toFixed(1)},${yAt(p[sr.key]).toFixed(1)}`).join(' ') + ` L${xEnd},${baseY} Z `;
+      }
+    }
+    if (sr.area && areaD) {
+      const gradId = `grad-${cfg.id}-${idx}`;
+      defs += `<linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${sr.color}" stop-opacity="0.26"/><stop offset="100%" stop-color="${sr.color}" stop-opacity="0.02"/></linearGradient>`;
+      areas += `<path d="${areaD}" fill="url(#${gradId})"/>`;
+    }
+    if (pathD) {
+      lines += `<path d="${pathD}" fill="none" stroke="${sr.color}" stroke-width="${sr.width || 2}" stroke-linejoin="round" stroke-linecap="round"/>`;
+    }
+    if (pts.length) {
+      const lp = pts[pts.length - 1];
+      latestDots += `<circle cx="${xAt(lp.ts).toFixed(1)}" cy="${yAt(lp[sr.key]).toFixed(1)}" r="3.2" fill="${sr.color}"/>`;
+    }
+    hoverDots += `<circle id="hover-${cfg.id}-${sr.key}" cx="0" cy="0" r="4" fill="${sr.color}" stroke="var(--card)" stroke-width="1.5" visibility="hidden"/>`;
+  });
+
+  CHART_METAS[cfg.id] = {
+    id: cfg.id,
+    tipId: cfg.tipId,
+    svgId: `svg-${cfg.id}`,
+    W, H, padL, padR, padT, padB, tMin, tSpan, yMax,
+    series: cfg.series,
+    formatTip: cfg.formatTip
+  };
 
   wrap.innerHTML = `
-    <svg id="res-chart-svg" class="chart-svg" viewBox="0 0 ${W} ${H}" style="touch-action:pan-y;" onmousemove="onChartHover(event)" onmouseleave="hideChartTip()" ontouchstart="onChartHover(event)" ontouchmove="onChartHover(event)" ontouchend="hideChartTip()">
-      <defs>
-        <linearGradient id="cpuGrad" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.28"/>
-          <stop offset="100%" stop-color="var(--accent)" stop-opacity="0.02"/>
-        </linearGradient>
-      </defs>
+    <svg id="svg-${cfg.id}" class="chart-svg" viewBox="0 0 ${W} ${H}" style="touch-action:pan-y;" onmousemove="onChartHover(event,'${cfg.id}')" onmouseleave="hideChartTip()" ontouchstart="onChartHover(event,'${cfg.id}')" ontouchmove="onChartHover(event,'${cfg.id}')" ontouchend="hideChartTip()">
+      ${defs ? `<defs>${defs}</defs>` : ''}
       ${grid}
-      ${cpuAreaD ? `<path d="${cpuAreaD}" fill="url(#cpuGrad)"/>` : ''}
-      ${memPathD ? `<path d="${memPathD}" fill="none" stroke="var(--ok)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>` : ''}
-      ${cpuPathD ? `<path d="${cpuPathD}" fill="none" stroke="var(--accent)" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>` : ''}
-      ${singleDots}
-      <line id="res-crosshair" x1="0" y1="${padT}" x2="0" y2="${H - padB}" stroke="var(--muted)" stroke-width="1" stroke-dasharray="3 3" visibility="hidden"/>
-      <circle cx="${lx}" cy="${yAt(latest.mem).toFixed(1)}" r="3.5" fill="var(--ok)"/>
-      <circle cx="${lx}" cy="${yAt(latest.cpu).toFixed(1)}" r="3.5" fill="var(--accent)"/>
-      <circle id="res-hover-mem" cx="0" cy="0" r="4.5" fill="var(--ok)" stroke="var(--card)" stroke-width="1.5" visibility="hidden"/>
-      <circle id="res-hover-cpu" cx="0" cy="0" r="4.5" fill="var(--accent)" stroke="var(--card)" stroke-width="1.5" visibility="hidden"/>
+      ${areas}
+      ${lines}
+      ${dots}
+      <line id="crosshair-${cfg.id}" x1="0" y1="${padT}" x2="0" y2="${H - padB}" stroke="var(--muted)" stroke-width="1" stroke-dasharray="3 3" visibility="hidden"/>
+      ${latestDots}
+      ${hoverDots}
     </svg>`;
+}
+
+function renderResourceChart() {
+  if (document.hidden) return;
+  const n = METRICS_HISTORY.length;
+  const latest = n ? METRICS_HISTORY[n - 1] : null;
+  const setTxt = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
+
+  setTxt('ch-cpu-now', latest ? latest.cpu.toFixed(1) + '%' : '-');
+  setTxt('ch-mem-now', latest ? latest.mem.toFixed(0) + '%' : '-');
+  setTxt('ch-load-now', latest && latest.load != null ? latest.load.toFixed(2) : '-');
+  setTxt('ch-temp-now', latest && latest.temp != null ? latest.temp.toFixed(1) + '°C' : '-');
+  setTxt('ch-rss-now', latest ? latest.rssMb.toFixed(1) + ' MB' : '-');
+
+  if (n > 1) {
+    const spanSec = Math.max(1, Math.round((latest.ts - METRICS_HISTORY[0].ts) / 1000));
+    const spanTxt = spanSec >= 60 ? `${Math.floor(spanSec / 60)}分${spanSec % 60}秒` : `${spanSec}秒`;
+    setTxt('ch-samples', `${n} 点 · ${spanTxt}`);
+  } else {
+    setTxt('ch-samples', '浏览器本地采样');
+  }
+
+  renderChartPanel({
+    id: 'cpu-mem',
+    wrapId: 'chart-wrap-cpu-mem',
+    tipId: 'chart-tip-cpu-mem',
+    padL: 36,
+    computeYMax: m => niceStepMax(m, [20, 40, 60, 80, 100]),
+    formatY: v => Math.round(v) + '%',
+    series: [
+      {key: 'mem', color: 'var(--ok)', area: false, width: 1.9},
+      {key: 'cpu', color: 'var(--accent)', area: true, width: 2.1}
+    ],
+    formatTip: p => `${fmtClock(p.ts)} · CPU ${p.cpu.toFixed(1)}% · 内存 ${p.mem.toFixed(0)}%`
+  });
+
+  renderChartPanel({
+    id: 'load',
+    wrapId: 'chart-wrap-load',
+    tipId: 'chart-tip-load',
+    padL: 36,
+    emptyMsg: '暂无 CPU 负载数据',
+    computeYMax: m => niceStepMax(m, [0.4, 1, 2, 4, 8, 16]),
+    formatY: v => v >= 10 ? v.toFixed(0) : v.toFixed(2).replace(/\.?0+$/, ''),
+    series: [
+      {key: 'load', color: 'var(--info)', area: true, width: 2.1}
+    ],
+    formatTip: p => `${fmtClock(p.ts)} · 负载 ${p.load != null ? p.load.toFixed(2) : '-'}`
+  });
+
+  renderChartPanel({
+    id: 'temp',
+    wrapId: 'chart-wrap-temp',
+    tipId: 'chart-tip-temp',
+    padL: 36,
+    emptyMsg: '当前设备暂未上报温度传感器数据',
+    computeYMax: m => niceStepMax(m, [60, 80, 100, 120]),
+    formatY: v => Math.round(v) + '°',
+    series: [
+      {key: 'temp', color: 'var(--warn)', area: true, width: 2.1}
+    ],
+    formatTip: p => `${fmtClock(p.ts)} · 温度 ${p.temp != null ? p.temp.toFixed(1) + '°C' : '-'}`
+  });
+
+  renderChartPanel({
+    id: 'rss',
+    wrapId: 'chart-wrap-rss',
+    tipId: 'chart-tip-rss',
+    padL: 42,
+    computeYMax: m => niceStepMax(m, [8, 16, 32, 64, 128, 256, 512, 1024]),
+    formatY: v => (v >= 100 ? Math.round(v) : v.toFixed(1).replace(/\.0$/, '')) + 'M',
+    series: [
+      {key: 'rssMb', color: '#8b5cf6', area: true, width: 2.1}
+    ],
+    formatTip: p => `${fmtClock(p.ts)} · 进程内存 ${p.rssMb.toFixed(1)} MB`
+  });
+
   if (CHART_HOVER.active) {
     applyChartHover();
   }
@@ -167,23 +281,24 @@ function renderResourceChart() {
 window.addEventListener('resize', () => {
   if (METRICS_HISTORY.length >= 2) renderResourceChart();
 });
-function onChartHover(e) {
+function onChartHover(e, chartId) {
   const clientX = (e.touches && e.touches.length) ? e.touches[0].clientX : e.clientX;
   if (clientX == null) return;
   CHART_HOVER.active = true;
   CHART_HOVER.clientX = clientX;
+  CHART_HOVER.chartId = chartId;
   applyChartHover();
 }
 function applyChartHover() {
-  const m = window._CHART_META;
-  const svg = document.getElementById('res-chart-svg');
-  if (!CHART_HOVER.active || !m || !svg || METRICS_HISTORY.length < 2) return;
-  const rect = svg.getBoundingClientRect();
+  const srcMeta = CHART_METAS[CHART_HOVER.chartId];
+  const srcSvg = srcMeta ? document.getElementById(srcMeta.svgId) : null;
+  if (!CHART_HOVER.active || !srcMeta || !srcSvg || METRICS_HISTORY.length < 2) return;
+  const rect = srcSvg.getBoundingClientRect();
   if (rect.width <= 0) return;
-  const svgX = ((CHART_HOVER.clientX - rect.left) / rect.width) * m.W;
-  const plotW = m.W - m.padL - m.padR;
-  const ratio = Math.max(0, Math.min(1, (svgX - m.padL) / Math.max(1, plotW)));
-  const targetTs = m.tMin + ratio * m.tSpan;
+  const svgX = ((CHART_HOVER.clientX - rect.left) / rect.width) * srcMeta.W;
+  const srcPlotW = srcMeta.W - srcMeta.padL - srcMeta.padR;
+  const ratio = Math.max(0, Math.min(1, (svgX - srcMeta.padL) / Math.max(1, srcPlotW)));
+  const targetTs = srcMeta.tMin + ratio * srcMeta.tSpan;
   let bestIdx = 0;
   let bestDist = Infinity;
   for (let i = 0; i < METRICS_HISTORY.length; i++) {
@@ -191,31 +306,50 @@ function applyChartHover() {
     if (d < bestDist) { bestDist = d; bestIdx = i; }
   }
   const p = METRICS_HISTORY[bestIdx];
-  const plotH = m.H - m.padT - m.padB;
-  const px = (m.padL + ((p.ts - m.tMin) / m.tSpan) * plotW).toFixed(1);
-  const pyCpu = (m.padT + (1 - Math.max(0, Math.min(m.yMax, p.cpu)) / m.yMax) * plotH).toFixed(1);
-  const pyMem = (m.padT + (1 - Math.max(0, Math.min(m.yMax, p.mem)) / m.yMax) * plotH).toFixed(1);
 
-  const line = document.getElementById('res-crosshair');
-  const dCpu = document.getElementById('res-hover-cpu');
-  const dMem = document.getElementById('res-hover-mem');
-  if (line) { line.setAttribute('x1', px); line.setAttribute('x2', px); line.setAttribute('visibility', 'visible'); }
-  if (dCpu) { dCpu.setAttribute('cx', px); dCpu.setAttribute('cy', pyCpu); dCpu.setAttribute('visibility', 'visible'); }
-  if (dMem) { dMem.setAttribute('cx', px); dMem.setAttribute('cy', pyMem); dMem.setAttribute('visibility', 'visible'); }
-
-  const tip = document.getElementById('res-chart-tip');
-  tip.style.display = 'block';
-  const tempTxt = p.temp != null ? ` · ${p.temp.toFixed(1)}°C` : '';
-  tip.textContent = `${fmtClock(p.ts)} · CPU ${p.cpu.toFixed(1)}%${tempTxt} · 内存 ${p.mem.toFixed(0)}% · 进程 ${p.rssMb.toFixed(1)} MB · 活跃 ${p.conns}`;
+  for (const m of Object.values(CHART_METAS)) {
+    const plotW = m.W - m.padL - m.padR;
+    const plotH = m.H - m.padT - m.padB;
+    const px = (m.padL + ((p.ts - m.tMin) / m.tSpan) * plotW).toFixed(1);
+    const line = document.getElementById(`crosshair-${m.id}`);
+    if (line) { line.setAttribute('x1', px); line.setAttribute('x2', px); line.setAttribute('visibility', 'visible'); }
+    for (const sr of m.series) {
+      const dot = document.getElementById(`hover-${m.id}-${sr.key}`);
+      if (!dot) continue;
+      const val = p[sr.key];
+      if (typeof val === 'number') {
+        const py = (m.padT + (1 - Math.max(0, Math.min(m.yMax, val)) / m.yMax) * plotH).toFixed(1);
+        dot.setAttribute('cx', px);
+        dot.setAttribute('cy', py);
+        dot.setAttribute('visibility', 'visible');
+      } else {
+        dot.setAttribute('visibility', 'hidden');
+      }
+    }
+    const tip = document.getElementById(m.tipId);
+    if (tip) {
+      if (m.id === CHART_HOVER.chartId) {
+        tip.style.display = 'block';
+        tip.textContent = m.formatTip(p);
+      } else {
+        tip.style.display = 'none';
+      }
+    }
+  }
 }
 function hideChartTip() {
   CHART_HOVER.active = false;
-  const tip = document.getElementById('res-chart-tip');
-  if (tip) tip.style.display = 'none';
-  ['res-crosshair', 'res-hover-cpu', 'res-hover-mem'].forEach(id => {
-    const el = document.getElementById(id);
-    if (el) el.setAttribute('visibility', 'hidden');
-  });
+  CHART_HOVER.chartId = null;
+  for (const m of Object.values(CHART_METAS)) {
+    const tip = document.getElementById(m.tipId);
+    if (tip) tip.style.display = 'none';
+    const line = document.getElementById(`crosshair-${m.id}`);
+    if (line) line.setAttribute('visibility', 'hidden');
+    for (const sr of m.series) {
+      const dot = document.getElementById(`hover-${m.id}-${sr.key}`);
+      if (dot) dot.setAttribute('visibility', 'hidden');
+    }
+  }
 }
 
 function calcTrafficRates(upBytes, downBytes) {
@@ -259,6 +393,82 @@ function renderDashboard(s) {
   renderRecentConns(s);
 }
 
+const CONN_LIMIT_STORAGE_KEY = 'zxproxy_conn_limit';
+const VALID_CONN_LIMITS = [10, 20, 50, 100];
+let CONN_LOG_LIMIT = loadConnLimit();
+let LOGS_PAUSED = false;
+let FROZEN_LOGS = [];
+
+function loadConnLimit() {
+  try {
+    const v = Number(localStorage.getItem(CONN_LIMIT_STORAGE_KEY));
+    return VALID_CONN_LIMITS.includes(v) ? v : 100;
+  } catch {
+    return 100;
+  }
+}
+
+function syncConnLimitSelect() {
+  const sel = document.getElementById('conn-limit-sel');
+  if (sel) sel.value = String(CONN_LOG_LIMIT);
+}
+
+function getDashboardStatusUrl() {
+  return LOGS_PAUSED ? '/api/status' : `/api/status?logs=1&log_limit=${CONN_LOG_LIMIT}`;
+}
+
+function updateCaptureBadgeUi() {
+  const badge = document.getElementById('logs-capture-badge');
+  const btn = document.getElementById('conn-capture-btn');
+  if (badge) {
+    badge.textContent = LOGS_PAUSED ? '已暂停' : '实时捕获中';
+    badge.className = LOGS_PAUSED ? 'badge warn' : 'badge ok';
+  }
+  if (btn) {
+    btn.textContent = LOGS_PAUSED ? '▶ 恢复捕获' : '⏸ 暂停捕获';
+    btn.className = LOGS_PAUSED ? 'sm pri' : 'sm sec';
+  }
+}
+
+function onConnLimitChange(val) {
+  const v = Number(val);
+  CONN_LOG_LIMIT = VALID_CONN_LIMITS.includes(v) ? v : 100;
+  try { localStorage.setItem(CONN_LIMIT_STORAGE_KEY, String(CONN_LOG_LIMIT)); } catch {}
+  if (LOGS_PAUSED) {
+    renderRecentConns(STATE);
+  } else {
+    refreshStatus();
+  }
+}
+
+async function toggleConnCapture() {
+  if (!LOGS_PAUSED) {
+    FROZEN_LOGS = Array.isArray(STATE && STATE.recent_conns) ? STATE.recent_conns.slice(0, 100) : [];
+    LOGS_PAUSED = true;
+    updateCaptureBadgeUi();
+    renderRecentConns(STATE);
+    try {
+      await api('/api/logs/pause', {method: 'POST'});
+    } catch (e) {
+      toast(e.message, 'err');
+    }
+  } else {
+    LOGS_PAUSED = false;
+    FROZEN_LOGS = [];
+    updateCaptureBadgeUi();
+    await refreshStatus();
+  }
+}
+
+function notifyPauseLogsOnLeave() {
+  if (navigator.sendBeacon) {
+    navigator.sendBeacon('/api/logs/pause');
+  } else {
+    fetch('/api/logs/pause', {method: 'POST', keepalive: true}).catch(() => {});
+  }
+}
+window.addEventListener('pagehide', notifyPauseLogsOnLeave);
+
 function matchesConnFilter(text, query) {
   if (!query) return true;
   const hay = String(text || '').toLowerCase();
@@ -277,7 +487,10 @@ function clearRecentConnFilters() {
 function renderRecentConns(s) {
   const tb = document.getElementById('recent-conns-body');
   if (!tb) return;
-  const allConns = Array.isArray(s && s.recent_conns) ? s.recent_conns.slice(0, 100) : [];
+  const sourceLogs = LOGS_PAUSED
+    ? FROZEN_LOGS
+    : (Array.isArray(s && s.recent_conns) ? s.recent_conns : []);
+  const allConns = sourceLogs.slice(0, CONN_LOG_LIMIT);
   const peerKw = (document.getElementById('conn-filter-peer')?.value || '').trim().toLowerCase();
   const targetKw = (document.getElementById('conn-filter-target')?.value || '').trim().toLowerCase();
   const hasFilter = Boolean(peerKw || targetKw);
@@ -295,7 +508,8 @@ function renderRecentConns(s) {
   }
 
   if (!allConns.length) {
-    tb.innerHTML = '<tr><td colspan="7" class="muted">暂无连接记录</td></tr>';
+    const emptyTxt = LOGS_PAUSED ? '已暂停日志捕获（路由器未缓存连接日志）' : '暂无连接记录';
+    tb.innerHTML = `<tr><td colspan="7" class="muted">${emptyTxt}</td></tr>`;
     return;
   }
   if (!filtered.length) {
@@ -317,4 +531,6 @@ function renderRecentConns(s) {
 
 loadMetricsHistory();
 renderResourceChart();
-bootPage(renderDashboard);
+syncConnLimitSelect();
+updateCaptureBadgeUi();
+bootPage(renderDashboard, null, getDashboardStatusUrl);

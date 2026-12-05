@@ -80,7 +80,30 @@ struct StatusResponse {
     ip_groups: Vec<IpGroup>,
     duplicate_cidrs: Vec<DuplicateCidr>,
     total_cidrs: usize,
+    logs_capturing: bool,
     recent_conns: Vec<ConnRecord>,
+}
+
+fn parse_status_log_params(raw_path: &str) -> (bool, usize) {
+    let query = match raw_path.split_once('?') {
+        Some((_, q)) => q,
+        None => return (false, crate::proxy::MAX_RECENT_CONNS),
+    };
+    let mut with_logs = false;
+    let mut limit = crate::proxy::MAX_RECENT_CONNS;
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        match k {
+            "logs" => with_logs = v == "1" || v.eq_ignore_ascii_case("true"),
+            "log_limit" => {
+                if let Ok(n) = v.parse::<usize>() {
+                    limit = n.clamp(1, crate::proxy::MAX_RECENT_CONNS);
+                }
+            }
+            _ => {}
+        }
+    }
+    (with_logs, limit)
 }
 
 #[derive(Deserialize)]
@@ -717,14 +740,27 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
             let ip_groups = state.ip_rules.get_groups();
             let duplicate_cidrs = find_duplicate_cidrs(&ip_groups);
             let total_cidrs = state.ip_rules.total_cidrs();
-            let recent: Vec<ConnRecord> = state
-                .recent_conns
-                .read()
-                .unwrap()
-                .iter()
-                .rev()
-                .cloned()
-                .collect();
+            let (with_logs, log_limit) = parse_status_log_params(raw_path);
+            let recent: Vec<ConnRecord> = if with_logs {
+                state.renew_conn_capture(log_limit);
+                state
+                    .recent_conns
+                    .read()
+                    .unwrap()
+                    .iter()
+                    .rev()
+                    .take(log_limit)
+                    .cloned()
+                    .collect()
+            } else {
+                if !state.is_conn_capture_active()
+                    && state.recent_conns_lease_until_ms.load(Ordering::Relaxed) != 0
+                {
+                    state.pause_conn_capture();
+                }
+                Vec::new()
+            };
+            let logs_capturing = state.is_conn_capture_active();
             let resp = StatusResponse {
                 version: crate::VERSION,
                 release_time: crate::RELEASE_TIME,
@@ -759,10 +795,15 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                 ip_groups,
                 duplicate_cidrs,
                 total_cidrs,
+                logs_capturing,
                 recent_conns: recent,
             };
             let json = serde_json::to_vec(&resp).unwrap_or_default();
             write_response(&mut stream, "200 OK", "application/json", &json).await
+        }
+        ("POST", "/api/logs/pause") => {
+            state.pause_conn_capture();
+            write_response(&mut stream, "200 OK", "application/json", br#"{"ok":true}"#).await
         }
         ("POST", "/api/node") => match serde_json::from_slice::<TagReq>(body) {
             Ok(req) => match state.select_node_by_tag(&req.tag) {
@@ -1724,6 +1765,63 @@ mod tests {
         assert!(v["sys_mem_used_kb"].is_u64());
         assert!(v["sys_mem_percent"].is_f64());
         assert!(v["rss_kb"].is_u64());
+        assert_eq!(v["logs_capturing"], false);
+        assert_eq!(v["recent_conns"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_api_status_logs_on_demand_and_pause() {
+        let state = make_test_state();
+        let sid = state.create_session();
+
+        // 1. Default /api/status without logs=1 does not enable capture
+        state.push_conn(
+            "tproxy",
+            "192.168.0.5".into(),
+            "ignored.example.com:443".into(),
+            "__default__".into(),
+            "N1".into(),
+            "ok".into(),
+        );
+        assert!(state.recent_conns.read().unwrap().is_empty());
+
+        // 2. Request with logs=1&log_limit=10 enables capture and returns logs
+        let req_logs = format!(
+            "GET /api/status?logs=1&log_limit=10 HTTP/1.1\r\nHost: localhost\r\nCookie: {}={}\r\n\r\n",
+            SESSION_COOKIE_NAME, sid
+        );
+        let resp = send_raw_http(Arc::clone(&state), &req_logs).await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        let (_, body) = resp.split_once("\r\n\r\n").expect("http body");
+        let v: serde_json::Value = serde_json::from_str(body).expect("json");
+        assert_eq!(v["logs_capturing"], true);
+
+        for i in 0..15 {
+            state.push_conn(
+                "tproxy",
+                "192.168.0.5".into(),
+                format!("site{}.example.com:443", i),
+                "__default__".into(),
+                "N1".into(),
+                "ok".into(),
+            );
+        }
+        let resp2 = send_raw_http(Arc::clone(&state), &req_logs).await;
+        let (_, body2) = resp2.split_once("\r\n\r\n").expect("http body");
+        let v2: serde_json::Value = serde_json::from_str(body2).expect("json");
+        let arr = v2["recent_conns"].as_array().unwrap();
+        assert_eq!(arr.len(), 10);
+        assert_eq!(arr[0]["target"], "site14.example.com:443");
+
+        // 3. POST /api/logs/pause stops capture and frees buffer immediately
+        let req_pause = format!(
+            "POST /api/logs/pause HTTP/1.1\r\nHost: localhost\r\nCookie: {}={}\r\nContent-Length: 0\r\n\r\n",
+            SESSION_COOKIE_NAME, sid
+        );
+        let resp_pause = send_raw_http(Arc::clone(&state), &req_pause).await;
+        assert!(resp_pause.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(!state.is_conn_capture_active());
+        assert!(state.recent_conns.read().unwrap().is_empty());
     }
 
     #[test]

@@ -318,8 +318,19 @@ mod tests {
             "id=\"st-mem\"",
             "id=\"st-rss\"",
             "id=\"st-load\"",
-            "id=\"res-chart-wrap\"",
-            "id=\"res-chart-tip\"",
+            "id=\"chart-wrap-cpu-mem\"",
+            "id=\"chart-tip-cpu-mem\"",
+            "id=\"chart-wrap-load\"",
+            "id=\"chart-tip-load\"",
+            "id=\"chart-wrap-temp\"",
+            "id=\"chart-tip-temp\"",
+            "id=\"chart-wrap-rss\"",
+            "id=\"chart-tip-rss\"",
+            "id=\"conn-filter-peer\"",
+            "id=\"conn-filter-target\"",
+            "id=\"conn-limit-sel\"",
+            "id=\"conn-capture-btn\"",
+            "id=\"logs-capture-badge\"",
         ] {
             assert!(dash_html.contains(id), "dashboard missing {}", id);
         }

@@ -14,7 +14,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -88,6 +88,8 @@ pub fn now_unix_secs() -> u64 {
 }
 
 pub const MAX_RECENT_CONNS: usize = 100;
+/// Lease TTL for on-demand connection log capture (covers up to 10s poll intervals).
+pub const RECENT_CONNS_LEASE_TTL_MS: u64 = 20_000;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ConnRecord {
@@ -190,6 +192,8 @@ pub struct AppState {
     pub bytes_down: AtomicU64,
     pub tproxy_enabled: AtomicBool,
     pub recent_conns: RwLock<VecDeque<ConnRecord>>,
+    pub recent_conns_lease_until_ms: AtomicU64,
+    pub recent_conns_limit: AtomicUsize,
 }
 
 impl AppState {
@@ -259,7 +263,9 @@ impl AppState {
             bytes_up: AtomicU64::new(0),
             bytes_down: AtomicU64::new(0),
             tproxy_enabled: AtomicBool::new(false),
-            recent_conns: RwLock::new(VecDeque::with_capacity(MAX_RECENT_CONNS)),
+            recent_conns: RwLock::new(VecDeque::new()),
+            recent_conns_lease_until_ms: AtomicU64::new(0),
+            recent_conns_limit: AtomicUsize::new(MAX_RECENT_CONNS),
         }
     }
 
@@ -1151,6 +1157,38 @@ impl AppState {
         }
     }
 
+    pub fn is_conn_capture_active(&self) -> bool {
+        let until = self.recent_conns_lease_until_ms.load(Ordering::Relaxed);
+        if until == 0 {
+            return false;
+        }
+        let now_ms = self.started_at.elapsed().as_millis() as u64;
+        now_ms <= until
+    }
+
+    pub fn renew_conn_capture(&self, limit: usize) {
+        let clamped = limit.clamp(1, MAX_RECENT_CONNS);
+        self.recent_conns_limit.store(clamped, Ordering::Relaxed);
+        let now_ms = self.started_at.elapsed().as_millis() as u64;
+        self.recent_conns_lease_until_ms.store(
+            now_ms.saturating_add(RECENT_CONNS_LEASE_TTL_MS),
+            Ordering::Relaxed,
+        );
+        let mut q = self.recent_conns.write().unwrap();
+        while q.len() > clamped {
+            q.pop_front();
+        }
+    }
+
+    pub fn pause_conn_capture(&self) {
+        self.recent_conns_lease_until_ms.store(0, Ordering::Relaxed);
+        let mut q = self.recent_conns.write().unwrap();
+        if !q.is_empty() || q.capacity() > 0 {
+            q.clear();
+            q.shrink_to_fit();
+        }
+    }
+
     pub fn push_conn(
         &self,
         mode: &str,
@@ -1160,8 +1198,18 @@ impl AppState {
         node: String,
         status: String,
     ) {
+        if !self.is_conn_capture_active() {
+            if self.recent_conns_lease_until_ms.load(Ordering::Relaxed) != 0 {
+                self.pause_conn_capture();
+            }
+            return;
+        }
+        let limit = self
+            .recent_conns_limit
+            .load(Ordering::Relaxed)
+            .clamp(1, MAX_RECENT_CONNS);
         let mut q = self.recent_conns.write().unwrap();
-        while q.len() >= MAX_RECENT_CONNS {
+        while q.len() >= limit {
             q.pop_front();
         }
         q.push_back(ConnRecord {
@@ -2486,7 +2534,8 @@ mod tests {
         assert_eq!(chk_unmatched.action, "unmatched_direct");
         assert!(st.check_ip("not-an-ip").is_err());
 
-        // Connection log records IP access
+        // Connection log records IP access when capture is active
+        st.renew_conn_capture(MAX_RECENT_CONNS);
         st.push_conn(
             "tproxy",
             "192.168.0.10".into(),
@@ -2677,6 +2726,7 @@ mod tests {
             2334,
             None,
         );
+        st.renew_conn_capture(MAX_RECENT_CONNS);
         for i in 0..125 {
             st.push_conn(
                 "mixed",
@@ -2691,5 +2741,113 @@ mod tests {
         assert_eq!(logs.len(), MAX_RECENT_CONNS);
         assert_eq!(logs.front().unwrap().target, "host25.example.com:443");
         assert_eq!(logs.back().unwrap().target, "host124.example.com:443");
+    }
+
+    #[test]
+    fn test_recent_conns_capture_disabled_by_default_and_pause_frees() {
+        let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096));
+        let st = AppState::new(
+            vec![dummy_node("N1")],
+            vec![],
+            vec![],
+            Some("N1".into()),
+            String::new(),
+            pool,
+            Arc::new(DomainRules::new(Vec::new())),
+            "br0".into(),
+            15353,
+            12345,
+            2334,
+            None,
+        );
+        assert!(!st.is_conn_capture_active());
+        st.push_conn(
+            "tproxy",
+            "192.168.0.10".into(),
+            "example.com:443".into(),
+            "__default__".into(),
+            "N1".into(),
+            "ok".into(),
+        );
+        assert!(st.recent_conns.read().unwrap().is_empty());
+
+        // Enable with limit 20, push 30 -> keeps latest 20
+        st.renew_conn_capture(20);
+        assert!(st.is_conn_capture_active());
+        for i in 0..30 {
+            st.push_conn(
+                "tproxy",
+                "192.168.0.10".into(),
+                format!("h{}.example.com:443", i),
+                "__default__".into(),
+                "N1".into(),
+                "ok".into(),
+            );
+        }
+        assert_eq!(st.recent_conns.read().unwrap().len(), 20);
+        assert_eq!(
+            st.recent_conns.read().unwrap().front().unwrap().target,
+            "h10.example.com:443"
+        );
+
+        // Lowering limit to 10 trims immediately
+        st.renew_conn_capture(10);
+        assert_eq!(st.recent_conns.read().unwrap().len(), 10);
+        assert_eq!(
+            st.recent_conns.read().unwrap().front().unwrap().target,
+            "h20.example.com:443"
+        );
+
+        // Pausing immediately disables capture and clears memory
+        st.pause_conn_capture();
+        assert!(!st.is_conn_capture_active());
+        assert!(st.recent_conns.read().unwrap().is_empty());
+        assert_eq!(st.recent_conns.read().unwrap().capacity(), 0);
+    }
+
+    #[test]
+    fn test_recent_conns_lease_expiry_clears_buffer() {
+        let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096));
+        let st = AppState::new(
+            vec![dummy_node("N1")],
+            vec![],
+            vec![],
+            Some("N1".into()),
+            String::new(),
+            pool,
+            Arc::new(DomainRules::new(Vec::new())),
+            "br0".into(),
+            15353,
+            12345,
+            2334,
+            None,
+        );
+        st.renew_conn_capture(50);
+        st.push_conn(
+            "socks5",
+            "192.168.0.2".into(),
+            "a.com:443".into(),
+            "__default__".into(),
+            "N1".into(),
+            "ok".into(),
+        );
+        assert_eq!(st.recent_conns.read().unwrap().len(), 1);
+
+        // Simulate expired lease (non-zero deadline already in the past)
+        std::thread::sleep(Duration::from_millis(5));
+        st.recent_conns_lease_until_ms.store(1, Ordering::Relaxed);
+        assert!(!st.is_conn_capture_active());
+
+        // Next push_conn sees expired lease, clears stale logs, and does not record
+        st.push_conn(
+            "socks5",
+            "192.168.0.2".into(),
+            "b.com:443".into(),
+            "__default__".into(),
+            "N1".into(),
+            "ok".into(),
+        );
+        assert_eq!(st.recent_conns_lease_until_ms.load(Ordering::Relaxed), 0);
+        assert!(st.recent_conns.read().unwrap().is_empty());
     }
 }

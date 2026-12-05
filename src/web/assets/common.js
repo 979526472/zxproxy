@@ -12,6 +12,7 @@ let POLL_MS = 5000;
 let APP_BOOTED = false;
 let ON_STATUS_UPDATE = null;
 let CAN_POLL_FN = null;
+let STATUS_URL_FN = null;
 
 function fmtTs(d = new Date()) {
   const pad = n => String(n).padStart(2, '0');
@@ -187,7 +188,8 @@ function renderHeader(s) {
 
 async function refreshStatus() {
   try {
-    const s = await api('/api/status');
+    const url = typeof STATUS_URL_FN === 'function' ? STATUS_URL_FN() : '/api/status';
+    const s = await api(url);
     STATE = s;
     renderHeader(s);
     if (typeof ON_STATUS_UPDATE === 'function') {
@@ -411,11 +413,12 @@ function handleLegacyHashRedirect() {
   return false;
 }
 
-function bootPage(onStatusUpdate, canPollFn = null) {
+function bootPage(onStatusUpdate, canPollFn = null, statusUrlFn = null) {
   if (handleLegacyHashRedirect()) return;
   APP_BOOTED = true;
   ON_STATUS_UPDATE = onStatusUpdate;
   CAN_POLL_FN = canPollFn;
+  STATUS_URL_FN = statusUrlFn;
   POLL_MS = getPollMs();
   syncPollSelect();
   const host = window.location.hostname || '192.168.0.1';
