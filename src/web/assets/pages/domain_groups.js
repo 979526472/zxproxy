@@ -4,22 +4,27 @@ const DOMAIN_PRESETS = {
   google: {
     name: 'Google全家桶',
     outbound: '__default__',
-    domains: ['google.com', 'googleapis.com', 'gstatic.com', 'googleusercontent.com', 'googlevideo.com', 'youtube.com', 'youtu.be', 'ytimg.com', 'ggpht.com', 'gmail.com', 'android.com']
+    domains: ['google.com', 'google.com.hk', 'googleapis.com', 'gstatic.com', 'googleusercontent.com', 'googlevideo.com', 'gvt1.com', 'gvt2.com', 'gvt3.com', 'xn--ngstr-lra8j.com', 'pki.goog', 'recaptcha.net', 'g.co', 'goo.gl', 'googlemail.com', 'appspot.com', 'youtube.com', 'youtu.be', 'ytimg.com', 'youtube-nocookie.com', 'ggpht.com', 'gmail.com', 'android.com']
   },
   openai: {
     name: 'Openai',
     outbound: '__default__',
-    domains: ['openai.com', 'chatgpt.com', 'oaistatic.com', 'oaiusercontent.com', 'auth0.com']
+    domains: ['openai.com', 'chatgpt.com', 'oaistatic.com', 'oaiusercontent.com', 'sora.com', 'auth0.com', 'arkoselabs.com', 'livekit.cloud']
   },
   meta: {
     name: 'Meta',
     outbound: '__default__',
-    domains: ['facebook.com', 'fbcdn.net', 'instagram.com', 'cdninstagram.com', 'messenger.com', 'whatsapp.com', 'whatsapp.net', 'threads.net', 'meta.com', 'muse.ai']
+    domains: ['facebook.com', 'fb.com', 'fb.me', 'fbcdn.net', 'fbsbx.com', 'instagram.com', 'cdninstagram.com', 'messenger.com', 'm.me', 'whatsapp.com', 'whatsapp.net', 'wa.me', 'threads.net', 'threads.com', 'meta.com', 'meta.ai', 'muse.ai']
   },
   x: {
     name: 'X',
     outbound: '__default__',
-    domains: ['x.com', 'twitter.com', 'twimg.com', 't.co']
+    domains: ['x.com', 'twitter.com', 'twimg.com', 't.co', 'x.ai', 'grok.com', 'pscp.tv']
+  },
+  tiktok: {
+    name: 'TikTok',
+    outbound: '__default__',
+    domains: ['tiktok.com', 'tiktokv.com', 'tiktokv.us', 'tiktokv.eu', 'tiktokcdn.com', 'tiktokcdn-us.com', 'tiktokcdn-eu.com', 'ttwstatic.com', 'ttlivecdn.com', 'byteoversea.com', 'ibytedtos.com', 'ibyteimg.com', 'muscdn.com', 'musical.ly', 'tik-tokapi.com']
   }
 };
 
