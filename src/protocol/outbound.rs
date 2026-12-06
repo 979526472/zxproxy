@@ -411,6 +411,16 @@ pub async fn test_node_latency_with_target(
     test_node_latency_with_target_and_pref(node, target_id, IpPreference::default()).await
 }
 
+pub fn is_valid_204_response(text: &str) -> bool {
+    let first_line = text.lines().next().unwrap_or("").trim();
+    if !first_line.starts_with("HTTP/") {
+        return false;
+    }
+    let mut parts = first_line.split_whitespace();
+    let _version = parts.next();
+    matches!(parts.next(), Some("204") | Some("200"))
+}
+
 pub async fn test_node_latency_with_target_and_pref(
     node: &ProxyNode,
     target_id: &str,
@@ -448,7 +458,7 @@ pub async fn test_node_latency_with_target_and_pref(
         .map_err(|_| "read timeout".to_string())?
         .map_err(|e| e.to_string())?;
     let text = std::str::from_utf8(&resp[..n]).unwrap_or("");
-    if text.contains("204") || text.contains("200") {
+    if is_valid_204_response(text) {
         Ok(start.elapsed().as_millis() as u64)
     } else {
         Err(format!(
@@ -497,6 +507,17 @@ mod tests {
         assert_eq!(normalize_speedtest_target(" CLOUDFLARE "), "cloudflare");
         assert_eq!(normalize_speedtest_target("google"), "google");
         assert_eq!(normalize_speedtest_target("anything"), "google");
+    }
+
+    #[test]
+    fn test_is_valid_204_response() {
+        assert!(is_valid_204_response("HTTP/1.1 204 No Content\r\n\r\n"));
+        assert!(is_valid_204_response("HTTP/1.0 200 OK\r\n\r\n"));
+        assert!(!is_valid_204_response(
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 200\r\n\r\n204"
+        ));
+        assert!(!is_valid_204_response("<html>200</html>"));
+        assert!(!is_valid_204_response(""));
     }
 
     #[tokio::test]

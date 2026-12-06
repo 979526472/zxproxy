@@ -341,6 +341,7 @@ mod tests {
         assert!(nodes_html.contains("http://www.gstatic.com/generate_204"));
         assert!(nodes_html.contains("http://cp.cloudflare.com/generate_204"));
         assert!(nodes_html.contains("id=\"node-pager\""));
+        assert!(nodes_html.contains("id=\"btn-test-selected\""));
 
         let og_html = render_page("/outbound-groups").expect("outbound-groups must render");
         assert!(og_html.contains("id=\"og-dyn-speedtest\""));
@@ -435,5 +436,11 @@ mod tests {
             std::str::from_utf8(lookup_asset("/assets/pages/ip_groups.js").unwrap().1).unwrap();
         assert!(ig_js.contains("STATE.ip_groups.unshift("));
         assert!(!ig_js.contains("STATE.ip_groups.push("));
+
+        let nodes_js =
+            std::str::from_utf8(lookup_asset("/assets/pages/nodes.js").unwrap().1).unwrap();
+        assert!(nodes_js.contains("testSingleNode"));
+        assert!(nodes_js.contains("testSelectedNodes"));
+        assert!(nodes_js.contains("!PAGER_FORCE_UPDATE"));
     }
 }

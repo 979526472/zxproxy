@@ -202,6 +202,14 @@ struct SpeedtestTargetReq {
     target: String,
 }
 
+#[derive(Deserialize, Default)]
+struct TestNodesReq {
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+}
+
 #[derive(Deserialize)]
 struct IpPreferenceReq {
     ip_preference: String,
@@ -1349,9 +1357,12 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
             }
         }
         ("POST", "/api/test") => {
-            if let Ok(req) = serde_json::from_slice::<SpeedtestTargetReq>(body) {
-                state.set_speedtest_target(&req.target);
-                state.persist_state();
+            let req = serde_json::from_slice::<TestNodesReq>(body).unwrap_or_default();
+            if let Some(ref target) = req.target {
+                if !target.trim().is_empty() {
+                    state.set_speedtest_target(target);
+                    state.persist_state();
+                }
             }
             let cur_prog = state.speedtest_progress.read().unwrap().clone();
             if cur_prog.running {
@@ -1366,12 +1377,20 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
             }
             let target_id = state.get_speedtest_target();
             let global_pref = state.get_ip_preference();
+            let tag_filter: Option<std::collections::HashSet<String>> =
+                req.tags.map(|v| v.into_iter().collect());
             let nodes_to_test: Vec<_> = state
                 .nodes
                 .read()
                 .unwrap()
                 .iter()
-                .filter(|n| n.supported)
+                .filter(|n| {
+                    n.supported
+                        && tag_filter
+                            .as_ref()
+                            .map(|set| set.contains(&n.tag))
+                            .unwrap_or(true)
+                })
                 .cloned()
                 .collect();
             let total = nodes_to_test.len();
@@ -1954,5 +1973,63 @@ mod tests {
         let resp_get = send_raw_http(Arc::clone(&state), &get_req).await;
         assert!(resp_get.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(resp_get.contains("149.154.160.0/20"));
+    }
+
+    #[tokio::test]
+    async fn test_api_test_single_and_batch_tags_filter() {
+        let state = make_test_state();
+        let parsed =
+            crate::parser::parse_nodes_import("socks://127.0.0.1:1#N-A\nsocks://127.0.0.1:2#N-B")
+                .expect("parse mock nodes");
+        *state.nodes.write().unwrap() = parsed;
+        let sid = state.create_session();
+
+        // Unknown tag -> 0 nodes started
+        let empty_body = serde_json::json!({"tags": ["MISSING"]}).to_string();
+        let req_empty = format!(
+            "POST /api/test HTTP/1.1\r\nHost: localhost\r\nCookie: {}={}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            SESSION_COOKIE_NAME,
+            sid,
+            empty_body.len(),
+            empty_body
+        );
+        let resp_empty = send_raw_http(Arc::clone(&state), &req_empty).await;
+        assert!(resp_empty.contains("\"started\":false"));
+        assert!(resp_empty.contains("\"total\":0"));
+
+        // Single tag -> total: 1
+        let single_body = serde_json::json!({"tags": ["N-A"]}).to_string();
+        let req_single = format!(
+            "POST /api/test HTTP/1.1\r\nHost: localhost\r\nCookie: {}={}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            SESSION_COOKIE_NAME,
+            sid,
+            single_body.len(),
+            single_body
+        );
+        let resp_single = send_raw_http(Arc::clone(&state), &req_single).await;
+        assert!(resp_single.contains("\"started\":true"));
+        assert!(resp_single.contains("\"total\":1"));
+
+        // Wait briefly for background task to finish (port 1 fails immediately)
+        for _ in 0..40 {
+            if !state.speedtest_progress.read().unwrap().running {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(!state.speedtest_progress.read().unwrap().running);
+
+        // Batch tags -> total: 2
+        let batch_body = serde_json::json!({"tags": ["N-A", "N-B"]}).to_string();
+        let req_batch = format!(
+            "POST /api/test HTTP/1.1\r\nHost: localhost\r\nCookie: {}={}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            SESSION_COOKIE_NAME,
+            sid,
+            batch_body.len(),
+            batch_body
+        );
+        let resp_batch = send_raw_http(Arc::clone(&state), &req_batch).await;
+        assert!(resp_batch.contains("\"started\":true"));
+        assert!(resp_batch.contains("\"total\":2"));
     }
 }

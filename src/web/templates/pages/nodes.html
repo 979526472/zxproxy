@@ -61,6 +61,7 @@
         <span class="badge" id="node-selected-badge">已选 0</span>
       </div>
       <div class="batch-bar-right">
+        <button type="button" class="sm pri" id="btn-test-selected" onclick="testSelectedNodes()" disabled>⚡ 测速选中</button>
         <button type="button" class="sm sec" id="btn-select-timeout" onclick="selectTimeoutNodes()">⏱ 选中超时 (0)</button>
         <button type="button" class="sm sec" id="btn-clear-selection" onclick="clearNodeSelection()" style="display:none;">取消选择</button>
         <button type="button" class="sm danger" id="btn-delete-selected" onclick="deleteSelectedNodes()" disabled>🗑 删除选中</button>

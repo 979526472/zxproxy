@@ -218,7 +218,7 @@ function syncSpeedtestProgress(s) {
         document.getElementById('st-prog-count').textContent = `${p.completed} / ${p.total}`;
         document.getElementById('st-prog-fill').style.width = '100%';
       }
-      toast(`全部节点测速完成：成功 ${p.succeeded}，超时 ${p.failed}`);
+      toast(`测速完成：成功 ${p.succeeded}，超时 ${p.failed}`);
     } else if (box && !p.running && p.total === 0) {
       box.classList.remove('show');
     }
@@ -240,10 +240,12 @@ function stopSpeedtestPolling() {
 function syncNodeBatchBar(filteredNodes) {
   const allChk = document.getElementById('node-select-all-chk');
   const selBadge = document.getElementById('node-selected-badge');
+  const testSelBtn = document.getElementById('btn-test-selected');
   const timeoutBtn = document.getElementById('btn-select-timeout');
   const clearBtn = document.getElementById('btn-clear-selection');
   const delBtn = document.getElementById('btn-delete-selected');
 
+  const isRunning = Boolean(STATE && STATE.speedtest_progress && STATE.speedtest_progress.running);
   const totalSelected = SELECTED_NODE_TAGS.size;
   const visibleSelected = filteredNodes.filter(n => SELECTED_NODE_TAGS.has(n.tag)).length;
   const timeoutCount = filteredNodes.filter(n => n.latency_ms != null && n.latency_ms < 0).length;
@@ -256,6 +258,10 @@ function syncNodeBatchBar(filteredNodes) {
   if (selBadge) {
     selBadge.textContent = `已选 ${totalSelected}`;
     selBadge.className = totalSelected > 0 ? 'badge pri' : 'badge';
+  }
+  if (testSelBtn) {
+    testSelBtn.disabled = totalSelected === 0 || isRunning;
+    testSelBtn.textContent = totalSelected > 0 ? `⚡ 测速选中 (${totalSelected})` : '⚡ 测速选中';
   }
   if (timeoutBtn) {
     timeoutBtn.textContent = `⏱ 选中超时 (${timeoutCount})`;
@@ -349,7 +355,7 @@ function renderNodes(s) {
   const box = document.getElementById('node-list');
   const pagerEl = document.getElementById('node-pager');
   const activeEl = document.activeElement;
-  if (activeEl && activeEl.tagName === 'SELECT' && (box.contains(activeEl) || (pagerEl && pagerEl.contains(activeEl)))) {
+  if (!PAGER_FORCE_UPDATE && activeEl && activeEl.tagName === 'SELECT' && (box.contains(activeEl) || (pagerEl && pagerEl.contains(activeEl)))) {
     return;
   }
 
@@ -421,6 +427,7 @@ function renderNodes(s) {
               <td>
                 <div style="display:flex;gap:6px;flex-wrap:nowrap;align-items:center;">
                   ${ipPrefSelectHtml(n)}
+                  <button class="sm sec" onclick="testSingleNode('${esc(n.tag)}')" ${n.supported ? '' : 'disabled'} title="测试此节点延迟">⚡ 测速</button>
                   ${n.active ? '' : `<button class="sm pri" onclick="selectNode('${esc(n.tag)}')" ${n.supported ? '' : 'disabled'}>设为默认</button>`}
                   <button class="sm sec" onclick="openNodeEdit('${esc(n.tag)}')">编辑</button>
                   <button class="sm danger" onclick="deleteNode('${esc(n.tag)}')">删除</button>
@@ -470,6 +477,7 @@ function renderNodes(s) {
       </div>
       <div class="item-actions">
         ${ipPrefSelectHtml(n)}
+        <button class="sm sec" onclick="testSingleNode('${esc(n.tag)}')" ${n.supported ? '' : 'disabled'} title="测试此节点延迟">⚡ 测速</button>
         ${n.active ? '' : `<button class="sm pri" onclick="selectNode('${esc(n.tag)}')" ${n.supported ? '' : 'disabled'}>设为默认</button>`}
         <button class="sm sec" onclick="openNodeEdit('${esc(n.tag)}')">编辑</button>
         <button class="sm danger" onclick="deleteNode('${esc(n.tag)}')">删除</button>
@@ -494,11 +502,18 @@ async function deleteNode(tag) {
     refreshStatus();
   } catch (e) { toast(e.message, 'err'); }
 }
-async function testAllNodes() {
+async function startNodeSpeedtest(tags = null) {
   const btn = document.getElementById('btn-test-all');
   if (btn) btn.disabled = true;
   try {
-    const r = await api('/api/test', {method:'POST', body: '{}'});
+    const payload = Array.isArray(tags) ? {tags} : {};
+    const r = await api('/api/test', {method:'POST', body: JSON.stringify(payload)});
+    if (r.already_running) {
+      toast('已有测速任务正在进行中，请稍候');
+      startSpeedtestPolling();
+      refreshStatus();
+      return;
+    }
     if (r.total === 0) {
       toast('暂无可测速的节点');
       if (btn) btn.disabled = false;
@@ -511,6 +526,18 @@ async function testAllNodes() {
     toast(e.message, 'err');
     if (btn) btn.disabled = false;
   }
+}
+function testAllNodes() {
+  return startNodeSpeedtest(null);
+}
+function testSingleNode(tag) {
+  if (!tag) return;
+  return startNodeSpeedtest([tag]);
+}
+function testSelectedNodes() {
+  const tags = Array.from(SELECTED_NODE_TAGS);
+  if (!tags.length) return toast('请先勾选要测速的节点', 'err');
+  return startNodeSpeedtest(tags);
 }
 async function openNodeEdit(tag) {
   try {
