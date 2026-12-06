@@ -255,7 +255,7 @@ jobs:
           > **机型与 SSH 名称说明**：
           > - 下方命令中的 \`sr7410\` 为 SSH 主机别名，请替换为实际配置的 SSH 名称（如 \`sr6211\` 等）。
           > - 默认安装目录为 \`/Plugin/zxproxy\`（SR7410 等）；**SR6211（AX5400 Pro+）无 \`/Plugin\` 分区，请将命令中的 \`/Plugin/zxproxy\` 替换为 \`/status/zxproxy\`**（\`zxproxy.sh\` 会自动识别 SR6211 并使用 \`setsid\` 与 \`/owdptsplugin/bin/owdpts/start.sh\`，其余走默认逻辑）。
-          > - SR6211 处于 AP/桥接模式且未配置节点时，请勿开启全局透明代理。
+          > - AP/桥接模式下不建议开启透明代理（网桥流量可能触发 \`br0\` 拦截），建议使用 \`:2334\` 手动代理。
 
           下载附件 \`${ARCHIVE}\` 并解压（内含 \`zxproxy\`、\`zxproxy.sh\`）：
 

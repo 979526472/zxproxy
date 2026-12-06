@@ -147,7 +147,7 @@ cargo build --release --target aarch64-unknown-linux-musl
 > **通用说明**：
 > - 示例中的 `sr7410` 请替换为实际配置的 SSH 主机名称（如 `sr6211` 等）。
 > - 默认目录为 `/Plugin/zxproxy`（SR7410 等）；**SR6211（AX5400 Pro+）请将命令中的 `/Plugin/zxproxy` 替换为 `/status/zxproxy`**。`zxproxy.sh` 会自动识别 SR6211（使用 `/status/zxproxy`、`setsid` 与 `owdplugind` 钩子），其余机型走默认逻辑。
-> - SR6211 若处于 AP/桥接模式且未配置节点，请勿开启全局透明代理。
+> - AP/桥接模式下不建议开启全局透明代理（网桥流量可能触发 `br0` 防火墙拦截），此类场景建议使用 `:2334` 手动代理端口。
 
 ```bash
 # 创建目录并上传 zxproxy 二进制文件
