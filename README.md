@@ -11,6 +11,10 @@
 - 中兴问天 BE7200 Pro+（`ZXSLC SR7410`）
 - 中兴 AX5400 Pro+（`ZXSLC SR6211`）[关联issue](https://github.com/geekdex/zxproxy/issues/5)
 
+> ⚠️ 注意： 已验证型号仅代表成功运行过，不保证适用于你的设备或固件版本。其他型号请自行验证，操作存在一定风险，请谨慎尝试并自行承担风险。不了解 Linux/路由器系统的用户不建议尝试。
+
+当前已支持的出站协议类型：
+
 - VLESS
 - Trojan
 - Hysteria2
