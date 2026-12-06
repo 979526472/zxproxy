@@ -4,11 +4,12 @@
 
 ### 1.1 简介
 
-适配 **中兴问天 BE7200 Pro+（ZXSLC SR7410）原厂固件** 的轻量级分流代理：**仅命中规则的域名与 IP 经 CPU 加密代理，其余直连流量 100% 走硬件高速转发。**
+适配 **中兴路由器原厂固件** 的轻量级分流代理：**仅命中规则的域名与 IP 经 CPU 加密代理，其余直连流量 100% 走硬件高速转发。**
 
-（理论兼容其他可进 Linux 后台的中兴系列路由器，仅实测过 SR7410）
+理论兼容可进 Linux 后台的 `aarch64` 中兴系列路由器，已实测验证如下：
 
-当前已支持的出站协议类型：
+- 中兴问天 BE7200 Pro+（`ZXSLC SR7410`）
+- 中兴 AX5400 Pro+（`ZXSLC SR6211`）[关联issue](https://github.com/geekdex/zxproxy/issues/5)
 
 - VLESS
 - Trojan
@@ -34,6 +35,8 @@
 使用本项目前，需先为路由器开启 SSH 持久化权限，可以使用如下项目实现离线部署 Dropbear SSH 与开机自启
 
 [ZTE-WenTian-SR7410-telnet-ssh](https://github.com/geekdex/ZTE-WenTian-SR7410-telnet-ssh)
+
+> **SR6211（AX5400 Pro+）提示**：该机型无 `/Plugin` 分区，且重启会重置 `/dlspeedPlugin`、桥接模式下禁用 `uuplugind`，开启 SSH 与自启需改用 `/UUPlugin` 与 `owdplugind`（`/owdptsplugin/bin/owdpts/start.sh`）。
 
 ## 二、实现原理
 
@@ -111,7 +114,7 @@ flowchart TD
 
 - **不影响 NPU 加速**：未命中代理规则的流量及直连域名，100% 走原厂 NPU 硬件转发，CPU 占用近乎为 0，国内上网与满速下载不受影响。
 - **轻量高效**：纯 Rust 静态单文件约 2.7 MB，运行内存约 2 MB RSS；充分利用双核 Cortex-A53，并优先使用 `ChaCha20-Poly1305` + NEON 硬件加速。
-- **原厂系统无侵入**：无需刷机，不修改只读根分区，所有文件均位于 `/Plugin/zxproxy/`；支持局域网 Web 管理、密码认证、CPU/内存监控及一键卸载。
+- **原厂系统无侵入**：无需刷机，不修改只读根分区，所有文件均位于 `/Plugin/zxproxy/`（SR6211 为 `/status/zxproxy/`）；支持局域网 Web 管理、密码认证、CPU/内存监控及一键卸载。
 - **安全可靠**：开机默认关闭透明代理；配置与加密后的管理密码原子持久化，异常退出时自动清理防火墙规则并恢复直连。
 
 ### 3.4 自愈与安全机制
@@ -135,14 +138,16 @@ cargo build --release --target aarch64-unknown-linux-musl
 
 产物位于 `target/aarch64-unknown-linux-musl/release/zxproxy`。
 
-### 4.2 首次持久化安装到 `/Plugin/zxproxy/`
+### 4.2 首次持久化安装
+
+> **通用说明**：
+> - 示例中的 `sr7410` 请替换为实际配置的 SSH 主机名称（如 `sr6211` 等）。
+> - 默认目录为 `/Plugin/zxproxy`（SR7410 等）；**SR6211（AX5400 Pro+）请将命令中的 `/Plugin/zxproxy` 替换为 `/status/zxproxy`**。`zxproxy.sh` 会自动识别 SR6211（使用 `/status/zxproxy`、`setsid` 与 `owdplugind` 钩子），其余机型走默认逻辑。
+> - SR6211 若处于 AP/桥接模式且未配置节点，请勿开启全局透明代理。
 
 ```bash
 # 创建目录并上传 zxproxy 二进制文件
 ssh sr7410 'mkdir -p /Plugin/zxproxy && cat > /Plugin/zxproxy/zxproxy && chmod +x /Plugin/zxproxy/zxproxy' < target/aarch64-unknown-linux-musl/release/zxproxy
-
-# 上传默认配置文件
-ssh sr7410 'cat > /Plugin/zxproxy/sing-box-config.json' < sing-box-config.json
 
 # 上传守护脚本并赋予执行权限
 ssh sr7410 'cat > /Plugin/zxproxy/zxproxy.sh && chmod +x /Plugin/zxproxy/zxproxy.sh' < scripts/zxproxy.sh
@@ -183,7 +188,7 @@ ssh sr7410 '/Plugin/zxproxy/zxproxy.sh start && /Plugin/zxproxy/zxproxy.sh statu
 ssh sr7410 '/Plugin/zxproxy/zxproxy.sh autostart'
 ```
 
-> 该命令会在 `/Plugin/dlspeed_rt/dlspeed_monitor.sh` 的 `while true` 前插入一行自启钩子（执行 `uninstall` 时会自动清理）：
+> 默认机型会在 `/Plugin/dlspeed_rt/dlspeed_monitor.sh` 的 `while true` 前插入自启钩子；SR6211 会在 `/owdptsplugin/bin/owdpts/start.sh` 的 `exit 0` 前插入自启钩子（执行 `uninstall` 时自动清理）：
 >
 > ```sh
 > [ -x /Plugin/zxproxy/zxproxy.sh ] && /Plugin/zxproxy/zxproxy.sh start & # zxproxy-autostart

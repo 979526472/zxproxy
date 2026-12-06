@@ -120,6 +120,19 @@ pub fn load_singbox_config<P: AsRef<Path>>(path: P) -> Result<LoadedConfig, Stri
     })
 }
 
+/// Loads `sing-box-config.json` if present, or returns an empty config when missing.
+pub fn load_singbox_config_or_empty<P: AsRef<Path>>(path: P) -> Result<LoadedConfig, String> {
+    match fs::read_to_string(path.as_ref()) {
+        Ok(_) => load_singbox_config(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(LoadedConfig {
+            nodes: Vec::new(),
+            domain_groups: Vec::new(),
+            dns_upstream: "119.29.29.29:53".to_string(),
+        }),
+        Err(e) => Err(format!("failed to read {}: {}", path.as_ref().display(), e)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::model::{
@@ -244,6 +257,24 @@ mod tests {
         path.push(format!("zxproxy_bad_cfg_{}.json", std::process::id()));
         fs::write(&path, "{not valid json").unwrap();
         assert!(load_singbox_config(&path).is_err());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_load_singbox_config_or_empty() {
+        let cfg = load_singbox_config_or_empty("/nonexistent/zxproxy_missing.json")
+            .expect("missing config should fall back to empty");
+        assert!(cfg.nodes.is_empty());
+        assert!(cfg.domain_groups.is_empty());
+        assert_eq!(cfg.dns_upstream, "119.29.29.29:53");
+
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "zxproxy_bad_cfg_or_empty_{}.json",
+            std::process::id()
+        ));
+        fs::write(&path, "{not valid json").unwrap();
+        assert!(load_singbox_config_or_empty(&path).is_err());
         let _ = fs::remove_file(&path);
     }
 }

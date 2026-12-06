@@ -251,6 +251,11 @@ jobs:
           ## 安装与升级（\`${{ env.TARGET }}\`）
 
           > **前置条件**：请先为路由器开启持久化 SSH 登录，参见 [ZTE-router-telnet-ssh](https://github.com/geekdex/ZTE-router-telnet-ssh)。
+          >
+          > **机型与 SSH 名称说明**：
+          > - 下方命令中的 \`sr7410\` 为 SSH 主机别名，请替换为实际配置的 SSH 名称（如 \`sr6211\` 等）。
+          > - 默认安装目录为 \`/Plugin/zxproxy\`（SR7410 等）；**SR6211（AX5400 Pro+）无 \`/Plugin\` 分区，请将命令中的 \`/Plugin/zxproxy\` 替换为 \`/status/zxproxy\`**（\`zxproxy.sh\` 会自动识别 SR6211 并使用 \`setsid\` 与 \`/owdptsplugin/bin/owdpts/start.sh\`，其余走默认逻辑）。
+          > - SR6211 处于 AP/桥接模式且未配置节点时，请勿开启全局透明代理。
 
           下载附件 \`${ARCHIVE}\` 并解压（内含 \`zxproxy\`、\`zxproxy.sh\`）：
 

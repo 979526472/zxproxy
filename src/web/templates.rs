@@ -6,6 +6,19 @@ pub const ASSET_VERSION: &str = crate::VERSION;
 #[template(path = "login.html")]
 struct LoginTemplate {
     asset_version: &'static str,
+    reset_password_cmd: String,
+}
+
+fn reset_password_command() -> String {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let dir_str = dir.to_string_lossy();
+            if !dir_str.is_empty() && dir_str != "/" {
+                return format!("{}/zxproxy.sh reset-password", dir_str);
+            }
+        }
+    }
+    "/Plugin/zxproxy/zxproxy.sh reset-password".to_string()
 }
 
 #[derive(Template)]
@@ -83,6 +96,7 @@ pub fn render_page(path: &str) -> Option<String> {
     let rendered = match path {
         "/login" => LoginTemplate {
             asset_version: ASSET_VERSION,
+            reset_password_cmd: reset_password_command(),
         }
         .render(),
         "/" | "/index.html" | "/dashboard" => DashboardTemplate {

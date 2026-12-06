@@ -106,7 +106,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(e) => eprintln!("[sys] warn: raise RLIMIT_NOFILE failed: {}", e),
     }
 
-    let config_path = parse_arg(&args, "--config", "sing-box-config.json");
+    let config_path = parse_arg(&args, "--config", "");
     let state_arg = parse_arg(&args, "--state", "");
     let state_path = if state_arg.is_empty() {
         None
@@ -133,7 +133,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let loaded = config::load_singbox_config(&config_path)?;
+    let loaded = if config_path.is_empty() {
+        config::LoadedConfig {
+            nodes: Vec::new(),
+            domain_groups: Vec::new(),
+            dns_upstream: "119.29.29.29:53".to_string(),
+        }
+    } else {
+        config::load_singbox_config_or_empty(&config_path)?
+    };
     let (
         nodes,
         groups,
