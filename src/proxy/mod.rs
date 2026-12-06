@@ -1275,6 +1275,16 @@ pub fn normalize_check_domain(raw: &str) -> Option<String> {
     }
 }
 
+/// Resolve the effective speedtest target for an OutboundGroup.
+/// Dynamic groups can override the global speedtest target; static or empty overrides inherit `global_target`.
+pub fn effective_group_speedtest_target(group: &OutboundGroup, global_target: &str) -> String {
+    if group.group_mode == "dynamic" && !group.speedtest_target.trim().is_empty() {
+        normalize_speedtest_target(&group.speedtest_target).to_string()
+    } else {
+        normalize_speedtest_target(global_target).to_string()
+    }
+}
+
 /// Run urltest (204 latency) for a single OutboundGroup, selecting the lowest-latency healthy member.
 pub async fn run_urltest_for_group(
     state: &Arc<AppState>,
@@ -1291,7 +1301,7 @@ pub async fn run_urltest_for_group(
         .filter_map(|tag| state.resolve_group_member_node(&group, tag))
         .collect();
 
-    let target_id = state.get_speedtest_target();
+    let target_id = effective_group_speedtest_target(&group, &state.get_speedtest_target());
     let global_pref = state.get_ip_preference();
     let mut handles = Vec::with_capacity(target_nodes.len());
     for node in target_nodes {
@@ -1986,6 +1996,7 @@ mod tests {
             dyn_host_keyword: String::new(),
             dyn_update_trigger: "any_sub".into(),
             dyn_trigger_sub_id: String::new(),
+            speedtest_target: String::new(),
             schedule_mode: "interval".into(),
             interval_secs: 3600,
             daily_time: "04:00".into(),
@@ -2074,6 +2085,7 @@ mod tests {
             dyn_host_keyword: String::new(),
             dyn_update_trigger: "any_sub".into(),
             dyn_trigger_sub_id: String::new(),
+            speedtest_target: String::new(),
             schedule_mode: "daily".into(),
             interval_secs: 3600,
             daily_time: "04:00".into(),
@@ -2146,6 +2158,7 @@ mod tests {
                 dyn_host_keyword: String::new(),
                 dyn_update_trigger: "any_sub".into(),
                 dyn_trigger_sub_id: String::new(),
+                speedtest_target: String::new(),
                 schedule_mode: "interval".into(),
                 interval_secs: 3600,
                 daily_time: "04:00".into(),
@@ -2163,6 +2176,7 @@ mod tests {
                 dyn_host_keyword: "jp1".into(),
                 dyn_update_trigger: "any_sub".into(),
                 dyn_trigger_sub_id: String::new(),
+                speedtest_target: String::new(),
                 schedule_mode: "interval".into(),
                 interval_secs: 3600,
                 daily_time: "04:00".into(),
@@ -2246,6 +2260,7 @@ mod tests {
             dyn_host_keyword: String::new(),
             dyn_update_trigger: "any_sub".into(),
             dyn_trigger_sub_id: String::new(),
+            speedtest_target: String::new(),
             schedule_mode: "interval".into(),
             interval_secs: 3600,
             daily_time: "04:00".into(),
@@ -2306,6 +2321,7 @@ mod tests {
             dyn_host_keyword: String::new(),
             dyn_update_trigger: "any_sub".into(),
             dyn_trigger_sub_id: String::new(),
+            speedtest_target: String::new(),
             schedule_mode: "interval".into(),
             interval_secs: 3600,
             daily_time: "04:00".into(),
@@ -2325,6 +2341,7 @@ mod tests {
             dyn_host_keyword: String::new(),
             dyn_update_trigger: "any_sub".into(),
             dyn_trigger_sub_id: String::new(),
+            speedtest_target: String::new(),
             schedule_mode: "interval".into(),
             interval_secs: 3600,
             daily_time: "04:00".into(),
@@ -2346,6 +2363,7 @@ mod tests {
             dyn_host_keyword: String::new(),
             dyn_update_trigger: "any_sub".into(),
             dyn_trigger_sub_id: String::new(),
+            speedtest_target: String::new(),
             schedule_mode: "interval".into(),
             interval_secs: 3600,
             daily_time: "04:00".into(),
@@ -2419,6 +2437,7 @@ mod tests {
             dyn_host_keyword: String::new(),
             dyn_update_trigger: "any_sub".into(),
             dyn_trigger_sub_id: String::new(),
+            speedtest_target: String::new(),
             schedule_mode: "interval".into(),
             interval_secs: 3600,
             daily_time: "04:00".into(),
@@ -2964,6 +2983,7 @@ mod tests {
             dyn_host_keyword: String::new(),
             dyn_update_trigger: "any_sub".to_string(),
             dyn_trigger_sub_id: String::new(),
+            speedtest_target: String::new(),
             interval_secs: 60,
             schedule_mode: "interval".to_string(),
             daily_time: "04:00".to_string(),
@@ -3004,5 +3024,39 @@ mod tests {
 
         assert!(is_outbound_group_in_use(&st, "G-OVPN"));
         assert_eq!(collect_referenced_ovpn_keys(&st).len(), 1);
+    }
+
+    #[test]
+    fn test_effective_group_speedtest_target() {
+        let mut g = OutboundGroup {
+            name: "dyn".into(),
+            members: vec![],
+            group_mode: "dynamic".into(),
+            static_nodes: vec![],
+            auto_prune_deleted: false,
+            dyn_sub_id: String::new(),
+            dyn_name_keyword: String::new(),
+            dyn_host_keyword: String::new(),
+            dyn_update_trigger: "any_sub".into(),
+            dyn_trigger_sub_id: String::new(),
+            speedtest_target: "cloudflare".into(),
+            schedule_mode: "interval".into(),
+            interval_secs: 3600,
+            daily_time: "04:00".into(),
+            selected: None,
+            last_tested_unix: 0,
+        };
+        assert_eq!(effective_group_speedtest_target(&g, "google"), "cloudflare");
+
+        g.speedtest_target.clear();
+        assert_eq!(
+            effective_group_speedtest_target(&g, "cloudflare"),
+            "cloudflare"
+        );
+        assert_eq!(effective_group_speedtest_target(&g, "anything"), "google");
+
+        g.group_mode = "static".into();
+        g.speedtest_target = "cloudflare".into();
+        assert_eq!(effective_group_speedtest_target(&g, "google"), "google");
     }
 }

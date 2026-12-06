@@ -178,6 +178,7 @@ mod tests {
             dyn_host_keyword: String::new(),
             dyn_update_trigger: "any_sub".into(),
             dyn_trigger_sub_id: String::new(),
+            speedtest_target: String::new(),
             schedule_mode: "interval".into(),
             interval_secs: 60, // below min 300
             daily_time: "25:99".into(),

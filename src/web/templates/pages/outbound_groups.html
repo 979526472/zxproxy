@@ -6,7 +6,11 @@
   <div class="card">
     <div class="card-head">
       <div class="card-title">🧩 节点组合管理 <span class="badge" id="og-count-badge">0</span></div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <div class="seg-group" role="group" aria-label="视图切换">
+          <button type="button" class="seg-btn active" id="og-view-card-btn" onclick="setOgViewMode('card')">卡片</button>
+          <button type="button" class="seg-btn" id="og-view-list-btn" onclick="setOgViewMode('list')">列表</button>
+        </div>
         <button class="sec" onclick="testOutboundGroup('')">⚡ 全部组合测速</button>
         <button class="pri" onclick="openOgModal(null)">+ 新建节点组合</button>
       </div>
@@ -15,6 +19,7 @@
       <b>静态组合</b>：保存节点独立配置快照，删除全局节点不影响已加入组合的节点；<b>动态组合</b>：按订阅/名称关键词/Host关键词自动筛选并随订阅更新联动。
     </div>
     <div id="og-list" class="list-cards"></div>
+    <div id="og-pager" class="pager-bar"></div>
   </div>
 </section>
 {% endblock %}
@@ -75,6 +80,14 @@
         <div id="og-dyn-trigger-sub-box" class="field" style="display:none;">
           <label>指定触发订阅</label>
           <select id="og-dyn-trigger-sub"></select>
+        </div>
+        <div class="field">
+          <label>目标测速站（204 延迟探测）</label>
+          <select id="og-dyn-speedtest">
+            <option value="">跟随全局测速源</option>
+            <option value="google">Google (http://www.gstatic.com/generate_204)</option>
+            <option value="cloudflare">Cloudflare (http://cp.cloudflare.com/generate_204)</option>
+          </select>
         </div>
         <div class="row2">
           <div class="field">

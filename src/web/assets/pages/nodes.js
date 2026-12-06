@@ -32,10 +32,7 @@ const JSON_IMPORT_EXAMPLE = JSON.stringify({
   ]
 }, null, 2);
 
-let NODE_VIEW_MODE = (() => {
-  try { return localStorage.getItem('zxproxy_node_view') === 'list' ? 'list' : 'card'; }
-  catch { return 'card'; }
-})();
+let NODE_VIEW_MODE = getViewMode('zxproxy_node_view');
 const SELECTED_NODE_TAGS = new Set();
 let NODE_SORT_MODE = (() => {
   try {
@@ -43,13 +40,27 @@ let NODE_SORT_MODE = (() => {
     return (v === 'lat_asc' || v === 'lat_desc') ? v : 'default';
   } catch { return 'default'; }
 })();
+let NODE_PAGE = 1;
+let NODE_PAGE_SIZE = getPageSize('zxproxy_node_page_size', 20);
 let SPEEDTEST_POLL_TIMER = null;
 let WAS_SPEEDTEST_RUNNING = false;
 let LAST_NODES_RENDER_SIG = '';
 
 function setNodeViewMode(mode) {
-  NODE_VIEW_MODE = mode === 'list' ? 'list' : 'card';
-  try { localStorage.setItem('zxproxy_node_view', NODE_VIEW_MODE); } catch {}
+  NODE_VIEW_MODE = saveViewMode('zxproxy_node_view', mode);
+  renderNodes(STATE);
+}
+function setNodePage(p) {
+  NODE_PAGE = Math.max(1, Number(p) || 1);
+  renderNodes(STATE);
+}
+function setNodePageSize(sz) {
+  NODE_PAGE_SIZE = savePageSize('zxproxy_node_page_size', sz, 20);
+  NODE_PAGE = 1;
+  renderNodes(STATE);
+}
+function onNodeFilterChange() {
+  NODE_PAGE = 1;
   renderNodes(STATE);
 }
 async function onIpPreferenceChange(val) {
@@ -86,7 +97,9 @@ async function onSpeedtestTargetChange(val) {
   try {
     await api('/api/speedtest-target', {method:'POST', body: JSON.stringify({target: val})});
     STATE.speedtest_target = val;
-    toast('测速目标站已切换为 ' + (val === 'cloudflare' ? 'Cloudflare' : 'Google (gstatic)'));
+    toast('测速目标站已切换为 ' + (val === 'cloudflare'
+      ? 'Cloudflare (http://cp.cloudflare.com/generate_204)'
+      : 'Google (http://www.gstatic.com/generate_204)'));
   } catch (e) { toast(e.message, 'err'); }
 }
 function syncNodeToolbar(s) {
@@ -98,10 +111,7 @@ function syncNodeToolbar(s) {
   if (targetSel && document.activeElement !== targetSel) {
     targetSel.value = s.speedtest_target === 'cloudflare' ? 'cloudflare' : 'google';
   }
-  const cBtn = document.getElementById('node-view-card-btn');
-  const lBtn = document.getElementById('node-view-list-btn');
-  if (cBtn) cBtn.classList.toggle('active', NODE_VIEW_MODE === 'card');
-  if (lBtn) lBtn.classList.toggle('active', NODE_VIEW_MODE === 'list');
+  syncViewModeBtns('node-view-card-btn', 'node-view-list-btn', NODE_VIEW_MODE);
 
   const subSel = document.getElementById('node-filter-sub');
   if (subSel && document.activeElement !== subSel) {
@@ -120,6 +130,7 @@ function syncNodeToolbar(s) {
 function setNodeSortMode(mode) {
   NODE_SORT_MODE = (mode === 'lat_asc' || mode === 'lat_desc') ? mode : 'default';
   try { localStorage.setItem('zxproxy_node_sort', NODE_SORT_MODE); } catch {}
+  NODE_PAGE = 1;
   renderNodes(STATE);
 }
 function cycleNodeSortMode() {
@@ -271,6 +282,15 @@ function toggleSelectAllNodes(checked) {
   }
   renderNodes(STATE);
 }
+function toggleSelectPageNodes(checked) {
+  const nodes = getFilteredNodes(STATE);
+  const paged = paginateItems(nodes, NODE_PAGE, NODE_PAGE_SIZE);
+  for (const n of paged.slice) {
+    if (checked) SELECTED_NODE_TAGS.add(n.tag);
+    else SELECTED_NODE_TAGS.delete(n.tag);
+  }
+  renderNodes(STATE);
+}
 function selectTimeoutNodes() {
   const nodes = getFilteredNodes(STATE);
   const timeouts = nodes.filter(n => n.latency_ms != null && n.latency_ms < 0);
@@ -318,20 +338,26 @@ function renderNodes(s) {
   const kw = (document.getElementById('node-filter-kw')?.value || '').trim().toLowerCase();
   const nodes = getFilteredNodes(s);
   syncNodeBatchBar(nodes);
+  const paged = paginateItems(nodes, NODE_PAGE, NODE_PAGE_SIZE);
+  NODE_PAGE = paged.page;
+  const pageNodes = paged.slice;
 
   document.getElementById('node-count-badge').textContent = (subFilter || kw)
     ? `${nodes.length} / ${allNodes.length}`
     : `${allNodes.length}`;
 
   const box = document.getElementById('node-list');
+  const pagerEl = document.getElementById('node-pager');
   const activeEl = document.activeElement;
-  if (activeEl && activeEl.tagName === 'SELECT' && box.contains(activeEl)) {
+  if (activeEl && activeEl.tagName === 'SELECT' && (box.contains(activeEl) || (pagerEl && pagerEl.contains(activeEl)))) {
     return;
   }
 
   const renderSig = JSON.stringify({
     view: NODE_VIEW_MODE,
     sort: NODE_SORT_MODE,
+    page: paged.page,
+    pageSize: NODE_PAGE_SIZE,
     sub: subFilter,
     kw,
     sel: Array.from(SELECTED_NODE_TAGS),
@@ -346,11 +372,13 @@ function renderNodes(s) {
   if (!allNodes.length) {
     box.className = 'list-cards';
     box.innerHTML = '<div class="muted">暂无节点，请点击上方「JSON 导入」或「订阅地址导入」。</div>';
+    renderPagerBar('node-pager', null, 'setNodePage', 'setNodePageSize');
     return;
   }
   if (!nodes.length) {
     box.className = 'list-cards';
     box.innerHTML = '<div class="muted">当前筛选条件下无匹配节点。</div>';
+    renderPagerBar('node-pager', null, 'setNodePage', 'setNodePageSize');
     return;
   }
 
@@ -359,20 +387,20 @@ function renderNodes(s) {
     : (n.latency_ms < 0 ? '<span class="badge err">超时</span>' : `<span class="badge ok">${n.latency_ms} ms</span>`);
 
   if (NODE_VIEW_MODE === 'list') {
-    const visibleSelected = nodes.filter(n => SELECTED_NODE_TAGS.has(n.tag)).length;
-    const tblAllChecked = nodes.length > 0 && visibleSelected === nodes.length;
+    const pageSelected = pageNodes.filter(n => SELECTED_NODE_TAGS.has(n.tag)).length;
+    const tblAllChecked = pageNodes.length > 0 && pageSelected === pageNodes.length;
     const sortMark = NODE_SORT_MODE === 'lat_asc' ? ' ↑' : (NODE_SORT_MODE === 'lat_desc' ? ' ↓' : ' ↕');
     box.className = 'table-wrap';
     box.innerHTML = `
       <table>
         <thead>
           <tr>
-            <th style="width:36px;"><input type="checkbox" id="node-table-select-all" class="node-chk" ${tblAllChecked ? 'checked' : ''} onchange="toggleSelectAllNodes(this.checked)" title="全选当前"></th>
+            <th style="width:36px;"><input type="checkbox" id="node-table-select-all" class="node-chk" ${tblAllChecked ? 'checked' : ''} onchange="toggleSelectPageNodes(this.checked)" title="全选当前页"></th>
             <th>节点名称</th><th>类型 / 来源</th><th>地址</th><th class="th-sort" onclick="cycleNodeSortMode()" title="点击切换延迟排序">延迟${sortMark}</th><th>操作</th>
           </tr>
         </thead>
         <tbody>
-          ${nodes.map(n => {
+          ${pageNodes.map(n => {
             const checked = SELECTED_NODE_TAGS.has(n.tag);
             const subTag = n.source_sub ? `<span class="badge">${esc(subNameById(n.source_sub))}</span>` : '';
             const hostPort = `${n.server}:${n.port}`;
@@ -403,12 +431,13 @@ function renderNodes(s) {
         </tbody>
       </table>`;
     const tblChk = document.getElementById('node-table-select-all');
-    if (tblChk) tblChk.indeterminate = visibleSelected > 0 && visibleSelected < nodes.length;
+    if (tblChk) tblChk.indeterminate = pageSelected > 0 && pageSelected < pageNodes.length;
+    renderPagerBar('node-pager', paged, 'setNodePage', 'setNodePageSize');
     return;
   }
 
   box.className = 'list-cards';
-  box.innerHTML = nodes.map(n => {
+  box.innerHTML = pageNodes.map(n => {
     const checked = SELECTED_NODE_TAGS.has(n.tag);
     const lat = n.latency_ms == null ? '' : latHtml(n);
     const subTag = n.source_sub ? `<span class="badge">${esc(subNameById(n.source_sub))}</span>` : '';
@@ -447,6 +476,7 @@ function renderNodes(s) {
       </div>
     </div>`;
   }).join('');
+  renderPagerBar('node-pager', paged, 'setNodePage', 'setNodePageSize');
 }
 
 async function selectNode(tag) {

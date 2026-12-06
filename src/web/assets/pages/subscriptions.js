@@ -1,3 +1,21 @@
+let SUB_VIEW_MODE = getViewMode('zxproxy_sub_view');
+let SUB_PAGE = 1;
+let SUB_PAGE_SIZE = getPageSize('zxproxy_sub_page_size', 20);
+
+function setSubViewMode(mode) {
+  SUB_VIEW_MODE = saveViewMode('zxproxy_sub_view', mode);
+  renderSubscriptions(STATE);
+}
+function setSubPage(p) {
+  SUB_PAGE = Math.max(1, Number(p) || 1);
+  renderSubscriptions(STATE);
+}
+function setSubPageSize(sz) {
+  SUB_PAGE_SIZE = savePageSize('zxproxy_sub_page_size', sz, 20);
+  SUB_PAGE = 1;
+  renderSubscriptions(STATE);
+}
+
 function dupLabel(m) {
   return m === 'skip' ? '跳过' : (m === 'coexist' ? '共存' : '覆盖');
 }
@@ -10,14 +28,61 @@ function subSchedLabel(s) {
   return '关闭';
 }
 function renderSubscriptions(s) {
+  syncViewModeBtns('sub-view-card-btn', 'sub-view-list-btn', SUB_VIEW_MODE);
   const list = s.subscriptions || [];
   document.getElementById('sub-count-badge').textContent = list.length;
   const box = document.getElementById('sub-list');
   if (!list.length) {
+    box.className = 'list-cards';
     box.innerHTML = '<div class="muted">暂无订阅，点击右上角「+ 添加订阅」开始配置。</div>';
+    renderPagerBar('sub-pager', null, 'setSubPage', 'setSubPageSize');
     return;
   }
-  box.innerHTML = list.map(sub => {
+  const paged = paginateItems(list, SUB_PAGE, SUB_PAGE_SIZE);
+  SUB_PAGE = paged.page;
+  const pageList = paged.slice;
+
+  if (SUB_VIEW_MODE === 'list') {
+    box.className = 'table-wrap';
+    box.innerHTML = `
+      <table>
+        <thead>
+          <tr>
+            <th>订阅名称</th><th>状态</th><th>订阅地址</th><th>重名 / 自动更新</th><th>上次更新</th><th>操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${pageList.map(sub => {
+            const stBadge = sub.last_status === 'ok'
+              ? `<span class="badge ok">正常 · ${sub.node_count} 节点</span>`
+              : (sub.last_status === 'error' ? `<span class="badge err" title="${esc(sub.last_error)}">失败</span>` : `<span class="badge">未更新</span>`);
+            return `
+            <tr>
+              <td class="td-ellipsis" title="${esc(sub.name)}" style="max-width:160px;font-weight:600;">${esc(sub.name)}</td>
+              <td>${stBadge}</td>
+              <td class="td-ellipsis mono muted" title="${esc(sub.url)}" style="max-width:240px;font-size:12px;">${esc(sub.url)}</td>
+              <td style="font-size:12px;">${dupLabel(sub.dup_strategy)} · ${subSchedLabel(sub)}</td>
+              <td class="td-num muted" style="font-size:12px;">
+                ${fmtUnix(sub.last_updated_unix)}
+                ${sub.last_error ? `<div class="err-text" style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(sub.last_error)}">${esc(sub.last_error)}</div>` : ''}
+              </td>
+              <td>
+                <div style="display:flex;gap:6px;flex-wrap:nowrap;align-items:center;">
+                  <button class="sm pri" onclick="updateSubNow('${esc(sub.id)}', this)">🔄 立即更新</button>
+                  <button class="sm sec" onclick="openSubModal('${esc(sub.id)}')">编辑</button>
+                  <button class="sm danger" onclick="deleteSub('${esc(sub.id)}')">删除</button>
+                </div>
+              </td>
+            </tr>`;
+          }).join('')}
+        </tbody>
+      </table>`;
+    renderPagerBar('sub-pager', paged, 'setSubPage', 'setSubPageSize');
+    return;
+  }
+
+  box.className = 'list-cards';
+  box.innerHTML = pageList.map(sub => {
     const stBadge = sub.last_status === 'ok'
       ? `<span class="badge ok">正常 · ${sub.node_count} 节点</span>`
       : (sub.last_status === 'error' ? `<span class="badge err" title="${esc(sub.last_error)}">失败</span>` : `<span class="badge">未更新</span>`);
@@ -42,6 +107,7 @@ function renderSubscriptions(s) {
       </div>
     </div>`;
   }).join('');
+  renderPagerBar('sub-pager', paged, 'setSubPage', 'setSubPageSize');
 }
 function onSubSchedModeChange() {
   const m = document.getElementById('sub-sched-mode').value;

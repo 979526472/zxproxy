@@ -18,7 +18,11 @@
   <div class="card">
     <div class="card-head">
       <div class="card-title">🛡 代理域名配置 <span class="badge" id="dg-count-badge">0</span></div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <div class="seg-group" role="group" aria-label="视图切换">
+          <button type="button" class="seg-btn active" id="dg-view-card-btn" onclick="setDgViewMode('card')">卡片</button>
+          <button type="button" class="seg-btn" id="dg-view-list-btn" onclick="setDgViewMode('list')">列表</button>
+        </div>
         <button class="sec" onclick="addCustomDomainGroup()">+ 新建分组</button>
         <button id="btn-save-dg" class="pri" onclick="saveDomainGroups()">💾 保存域名规则</button>
       </div>
@@ -40,6 +44,7 @@
       按序号从上到下后缀匹配（仅需填写二级域名如 <code>openai.com</code>，不支持 IP/CIDR）。命中后代理其 TCP 流量（HTTP/HTTPS/WebSocket 等，UDP/443 QUIC 自动回落 TCP）；未命中或设为直连的流量 100% 走原厂硬件高速通道。
     </div>
     <div id="dg-list" class="list-cards"></div>
+    <div id="dg-pager" class="pager-bar"></div>
   </div>
 </section>
 {% endblock %}

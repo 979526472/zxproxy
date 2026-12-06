@@ -13,8 +13,8 @@
           <option value="prefer_v6">IP: 优先 IPv6</option>
         </select>
         <select id="speedtest-target-sel" onchange="onSpeedtestTargetChange(this.value)" title="选择延迟测速目标站" style="width:auto;padding:6px 10px;font-size:12px;">
-          <option value="google">测速源: Google</option>
-          <option value="cloudflare">测速源: Cloudflare</option>
+          <option value="google">测速源: Google (http://www.gstatic.com/generate_204)</option>
+          <option value="cloudflare">测速源: Cloudflare (http://cp.cloudflare.com/generate_204)</option>
         </select>
         <button class="sec" onclick="testAllNodes()" id="btn-test-all">⚡ 全部测速</button>
         <button class="pri" onclick="openJsonImportModal()">📄 JSON 导入</button>
@@ -23,8 +23,8 @@
       </div>
     </div>
     <div class="toolbar">
-      <input type="text" id="node-filter-kw" class="toolbar-search" placeholder="搜索节点名称 / Host / 协议..." oninput="renderNodes(STATE)">
-      <select id="node-filter-sub" class="toolbar-select" onchange="renderNodes(STATE)">
+      <input type="text" id="node-filter-kw" class="toolbar-search" placeholder="搜索节点名称 / Host / 协议..." oninput="onNodeFilterChange()">
+      <select id="node-filter-sub" class="toolbar-select" onchange="onNodeFilterChange()">
         <option value="">全部来源</option>
       </select>
       <select id="node-sort-mode" class="toolbar-select" onchange="setNodeSortMode(this.value)" title="排序方式">
@@ -71,6 +71,7 @@
       <div><strong>IP 策略说明</strong>：<b>跟随全局</b>（沿用顶部全局设置）；<b>优先 IPv4</b>（优先走 IPv4 连接节点，最稳妥）；<b>自动竞速</b>（Happy Eyeballs 同时探测 v4/v6，谁快用谁）；<b>优先 IPv6</b>（优先走 IPv6 连接节点）。<b>测速源</b>用于选择测速探测目标站。</div>
     </div>
     <div id="node-list" class="list-cards"></div>
+    <div id="node-pager" class="pager-bar"></div>
   </div>
 </section>
 {% endblock %}

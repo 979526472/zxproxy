@@ -491,6 +491,9 @@ pub struct OutboundGroup {
     /// Subscription ID when dyn_update_trigger == "specific_sub"
     #[serde(default)]
     pub dyn_trigger_sub_id: String,
+    /// Optional speedtest target override for dynamic groups: "" (follow global) | "google" | "cloudflare"
+    #[serde(default)]
+    pub speedtest_target: String,
     /// "interval" | "daily"
     #[serde(default = "default_schedule_mode")]
     pub schedule_mode: String,
@@ -587,6 +590,12 @@ pub fn normalize_outbound_group(mut g: OutboundGroup) -> OutboundGroup {
         "any_sub".to_string()
     };
     g.dyn_trigger_sub_id = g.dyn_trigger_sub_id.trim().to_string();
+    let st = g.speedtest_target.trim();
+    g.speedtest_target = if g.group_mode == "dynamic" && !st.is_empty() {
+        crate::protocol::normalize_speedtest_target(st).to_string()
+    } else {
+        String::new()
+    };
 
     let mut members: Vec<String> = Vec::new();
     for m in g.members {
@@ -1175,6 +1184,7 @@ mod tests {
             dyn_host_keyword: "EXAMPLE.COM".into(),
             dyn_update_trigger: "any_sub".into(),
             dyn_trigger_sub_id: String::new(),
+            speedtest_target: String::new(),
             schedule_mode: "interval".into(),
             interval_secs: 3600,
             daily_time: "04:00".into(),
@@ -1208,5 +1218,28 @@ mod tests {
         let norm = normalize_outbound_group(g);
         assert_eq!(norm.dyn_name_keyword, "");
         assert_eq!(norm.dyn_host_keyword, "");
+    }
+
+    #[test]
+    fn test_outbound_group_speedtest_target_normalize_and_serde() {
+        let legacy_json = r#"{"name":"legacy","group_mode":"dynamic","members":[]}"#;
+        let parsed: OutboundGroup = serde_json::from_str(legacy_json).expect("legacy json");
+        assert_eq!(parsed.speedtest_target, "");
+
+        let mut dyn_cf = parsed.clone();
+        dyn_cf.speedtest_target = " CLOUDFLARE ".into();
+        let norm_cf = normalize_outbound_group(dyn_cf);
+        assert_eq!(norm_cf.speedtest_target, "cloudflare");
+
+        let mut dyn_unknown = parsed.clone();
+        dyn_unknown.speedtest_target = "custom".into();
+        let norm_google = normalize_outbound_group(dyn_unknown);
+        assert_eq!(norm_google.speedtest_target, "google");
+
+        let mut static_grp = parsed;
+        static_grp.group_mode = "static".into();
+        static_grp.speedtest_target = "cloudflare".into();
+        let norm_static = normalize_outbound_group(static_grp);
+        assert_eq!(norm_static.speedtest_target, "");
     }
 }

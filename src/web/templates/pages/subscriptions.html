@@ -6,7 +6,11 @@
   <div class="card">
     <div class="card-head">
       <div class="card-title">📡 订阅管理 <span class="badge" id="sub-count-badge">0</span></div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <div class="seg-group" role="group" aria-label="视图切换">
+          <button type="button" class="seg-btn active" id="sub-view-card-btn" onclick="setSubViewMode('card')">卡片</button>
+          <button type="button" class="seg-btn" id="sub-view-list-btn" onclick="setSubViewMode('list')">列表</button>
+        </div>
         <button class="pri" onclick="openSubModal(null)">+ 添加订阅</button>
       </div>
     </div>
@@ -14,6 +18,7 @@
       支持 Sing-box JSON、Clash YAML/JSON、Base64、分享链接等自适应格式；支持配置同名节点处理策略与自动更新计划。
     </div>
     <div id="sub-list" class="list-cards"></div>
+    <div id="sub-pager" class="pager-bar"></div>
   </div>
 </section>
 {% endblock %}

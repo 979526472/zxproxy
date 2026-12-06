@@ -398,6 +398,37 @@ const VALID_CONN_LIMITS = [10, 20, 50, 100];
 let CONN_LOG_LIMIT = loadConnLimit();
 let LOGS_PAUSED = false;
 let FROZEN_LOGS = [];
+let IS_HOVERING_LOGS = false;
+let IS_SELECTING_LOGS = false;
+let LOGS_RENDER_DEFERRED = false;
+
+function hasRecentConnsSelection() {
+  const tb = document.getElementById('recent-conns-body');
+  if (!tb) return false;
+  const sel = window.getSelection ? window.getSelection() : null;
+  if (!sel || sel.isCollapsed || !sel.toString()) return false;
+  const anchorIn = sel.anchorNode && tb.contains(sel.anchorNode);
+  const focusIn = sel.focusNode && tb.contains(sel.focusNode);
+  return Boolean(anchorIn || focusIn);
+}
+
+function isRecentConnsFrozenForInteraction() {
+  return !LOGS_PAUSED && (IS_HOVERING_LOGS || IS_SELECTING_LOGS || hasRecentConnsSelection());
+}
+
+function flushDeferredRecentConns() {
+  if (LOGS_RENDER_DEFERRED && !isRecentConnsFrozenForInteraction()) {
+    LOGS_RENDER_DEFERRED = false;
+    renderRecentConns(STATE);
+  } else {
+    updateCaptureBadgeUi();
+  }
+}
+
+function copyLogTarget(btn) {
+  const val = btn && btn.dataset ? btn.dataset.copy : '';
+  if (val) copyText(val, '目标');
+}
 
 function loadConnLimit() {
   try {
@@ -421,8 +452,19 @@ function updateCaptureBadgeUi() {
   const badge = document.getElementById('logs-capture-badge');
   const btn = document.getElementById('conn-capture-btn');
   if (badge) {
-    badge.textContent = LOGS_PAUSED ? '已暂停' : '实时捕获中';
-    badge.className = LOGS_PAUSED ? 'badge warn' : 'badge ok';
+    if (LOGS_PAUSED) {
+      badge.textContent = '已暂停';
+      badge.className = 'badge warn';
+    } else if (IS_SELECTING_LOGS || hasRecentConnsSelection()) {
+      badge.textContent = '选择中·已暂停刷新';
+      badge.className = 'badge warn';
+    } else if (IS_HOVERING_LOGS) {
+      badge.textContent = '悬停冻结中';
+      badge.className = 'badge pri';
+    } else {
+      badge.textContent = '实时捕获中';
+      badge.className = 'badge ok';
+    }
   }
   if (btn) {
     btn.textContent = LOGS_PAUSED ? '▶ 恢复捕获' : '⏸ 暂停捕获';
@@ -484,9 +526,16 @@ function clearRecentConnFilters() {
   renderRecentConns(STATE);
 }
 
-function renderRecentConns(s) {
+function renderRecentConns(s, force = false) {
   const tb = document.getElementById('recent-conns-body');
   if (!tb) return;
+  if (!force && isRecentConnsFrozenForInteraction()) {
+    LOGS_RENDER_DEFERRED = true;
+    updateCaptureBadgeUi();
+    return;
+  }
+  LOGS_RENDER_DEFERRED = false;
+  updateCaptureBadgeUi();
   const sourceLogs = LOGS_PAUSED
     ? FROZEN_LOGS
     : (Array.isArray(s && s.recent_conns) ? s.recent_conns : []);
@@ -521,7 +570,12 @@ function renderRecentConns(s) {
       <td class="muted td-num">${esc(fmtUnix(c.ts_unix).slice(11))}</td>
       <td><span class="badge">${esc(c.mode)}</span></td>
       <td class="muted td-num">${esc(c.peer)}</td>
-      <td class="td-ellipsis" title="${esc(c.target)}">${esc(c.target)}</td>
+      <td>
+        <div class="target-cell">
+          <span class="td-ellipsis" title="${esc(c.target)}">${esc(c.target)}</span>
+          <button type="button" class="copy-mini-btn" data-copy="${esc(c.target)}" onclick="copyLogTarget(this)" title="复制目标">复制</button>
+        </div>
+      </td>
       <td>${esc(c.group)}</td>
       <td>${esc(c.node)}</td>
       <td><span class="badge ${c.status === 'ok' ? 'ok' : 'err'}">${esc(c.status)}</span></td>
@@ -529,8 +583,39 @@ function renderRecentConns(s) {
   `).join('');
 }
 
+function bindRecentConnsInteractionHandlers() {
+  const tb = document.getElementById('recent-conns-body');
+  if (!tb) return;
+  tb.addEventListener('mouseenter', () => {
+    IS_HOVERING_LOGS = true;
+    updateCaptureBadgeUi();
+  });
+  tb.addEventListener('mouseleave', () => {
+    IS_HOVERING_LOGS = false;
+    flushDeferredRecentConns();
+  });
+  tb.addEventListener('mousedown', () => {
+    IS_SELECTING_LOGS = true;
+    updateCaptureBadgeUi();
+  });
+  window.addEventListener('mouseup', () => {
+    if (!IS_SELECTING_LOGS) return;
+    IS_SELECTING_LOGS = false;
+    setTimeout(flushDeferredRecentConns, 0);
+  });
+  document.addEventListener('selectionchange', () => {
+    if (IS_SELECTING_LOGS) return;
+    if (!hasRecentConnsSelection() && LOGS_RENDER_DEFERRED) {
+      flushDeferredRecentConns();
+    } else if (hasRecentConnsSelection()) {
+      updateCaptureBadgeUi();
+    }
+  });
+}
+
 loadMetricsHistory();
 renderResourceChart();
 syncConnLimitSelect();
 updateCaptureBadgeUi();
+bindRecentConnsInteractionHandlers();
 bootPage(renderDashboard, null, getDashboardStatusUrl);

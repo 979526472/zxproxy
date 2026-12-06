@@ -44,6 +44,139 @@ function subNameById(id) {
   return found ? found.name : id;
 }
 
+async function copyText(text, label = '') {
+  const val = String(text ?? '');
+  if (!val) return;
+  let ok = false;
+  if (window.isSecureContext && navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      await navigator.clipboard.writeText(val);
+      ok = true;
+    } catch {}
+  }
+  if (!ok) {
+    const ta = document.createElement('textarea');
+    ta.value = val;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0;';
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, val.length);
+    try { ok = document.execCommand('copy'); } catch { ok = false; }
+    document.body.removeChild(ta);
+  }
+  if (ok) {
+    const shortVal = val.length > 48 ? val.slice(0, 48) + '…' : val;
+    toast(`已复制${label ? label + ': ' : ': '}${shortVal}`);
+  } else {
+    toast('复制失败，请手动选中后按 Ctrl+C', 'err');
+  }
+}
+
+function getViewMode(storageKey, defaultMode = 'card') {
+  try {
+    const v = localStorage.getItem(storageKey);
+    return (v === 'list' || v === 'card') ? v : defaultMode;
+  } catch { return defaultMode; }
+}
+function saveViewMode(storageKey, mode) {
+  const norm = mode === 'list' ? 'list' : 'card';
+  try { localStorage.setItem(storageKey, norm); } catch {}
+  return norm;
+}
+function syncViewModeBtns(cardBtnId, listBtnId, mode) {
+  const cBtn = document.getElementById(cardBtnId);
+  const lBtn = document.getElementById(listBtnId);
+  if (cBtn) cBtn.classList.toggle('active', mode === 'card');
+  if (lBtn) lBtn.classList.toggle('active', mode === 'list');
+}
+
+const VALID_PAGE_SIZES = [10, 20, 50, 100];
+let PAGER_FORCE_UPDATE = false;
+function getPageSize(storageKey, defaultSize = 20) {
+  try {
+    const v = Number(localStorage.getItem(storageKey));
+    return VALID_PAGE_SIZES.includes(v) ? v : defaultSize;
+  } catch { return defaultSize; }
+}
+function savePageSize(storageKey, val, defaultSize = 20) {
+  const v = Number(val);
+  const norm = VALID_PAGE_SIZES.includes(v) ? v : defaultSize;
+  try { localStorage.setItem(storageKey, String(norm)); } catch {}
+  PAGER_FORCE_UPDATE = true;
+  return norm;
+}
+function paginateItems(items, page, pageSize) {
+  const total = Array.isArray(items) ? items.length : 0;
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const curPage = Math.max(1, Math.min(totalPages, Number(page) || 1));
+  const start = (curPage - 1) * pageSize;
+  return {
+    total,
+    totalPages,
+    page: curPage,
+    pageSize,
+    start,
+    slice: (items || []).slice(start, start + pageSize)
+  };
+}
+function buildPageNumbers(cur, total) {
+  if (total <= 7) {
+    return Array.from({length: total}, (_, i) => i + 1);
+  }
+  const pages = [1];
+  let s = Math.max(2, cur - 1);
+  let e = Math.min(total - 1, cur + 1);
+  if (cur <= 3) e = Math.min(total - 1, 4);
+  if (cur >= total - 2) s = Math.max(2, total - 3);
+  if (s > 2) pages.push('...');
+  for (let i = s; i <= e; i++) pages.push(i);
+  if (e < total - 1) pages.push('...');
+  pages.push(total);
+  return pages;
+}
+function renderPagerBar(containerId, meta, onPageFn, onSizeFn) {
+  const el = document.getElementById(containerId);
+  if (!el) return;
+  const force = PAGER_FORCE_UPDATE;
+  PAGER_FORCE_UPDATE = false;
+  if (!meta || meta.total === 0) {
+    el.dataset.pagerSig = '';
+    el.style.display = 'none';
+    el.innerHTML = '';
+    return;
+  }
+  const {total, totalPages, page, pageSize} = meta;
+  const sig = `${total}|${totalPages}|${page}|${pageSize}|${onPageFn}|${onSizeFn}`;
+  if (el.dataset.pagerSig === sig) {
+    return;
+  }
+  if (!force && isInteractingInside(el)) {
+    return;
+  }
+  el.dataset.pagerSig = sig;
+  el.style.display = 'flex';
+  const nums = buildPageNumbers(page, totalPages);
+  const pageBtns = nums.map(n => n === '...'
+    ? '<span class="pager-ellipsis">…</span>'
+    : `<button type="button" class="sm ${n === page ? 'pri' : 'sec'}" onclick="${onPageFn}(${n})" ${n === page ? 'aria-current="page"' : ''}>${n}</button>`
+  ).join('');
+  const sizeOpts = VALID_PAGE_SIZES.map(sz =>
+    `<option value="${sz}" ${sz === pageSize ? 'selected' : ''}>${sz} 条/页</option>`
+  ).join('');
+  el.innerHTML = `
+    <div class="pager-info muted">共 <b>${total}</b> 条 · 第 <b>${page}</b> / ${totalPages} 页</div>
+    <div class="pager-controls">
+      <select class="pager-size-sel" onchange="${onSizeFn}(this.value)" title="每页显示条数">${sizeOpts}</select>
+      <button type="button" class="sm sec" onclick="${onPageFn}(1)" ${page <= 1 ? 'disabled' : ''} title="首页">«</button>
+      <button type="button" class="sm sec" onclick="${onPageFn}(${page - 1})" ${page <= 1 ? 'disabled' : ''} title="上一页">‹</button>
+      <div class="pager-nums">${pageBtns}</div>
+      <button type="button" class="sm sec" onclick="${onPageFn}(${page + 1})" ${page >= totalPages ? 'disabled' : ''} title="下一页">›</button>
+      <button type="button" class="sm sec" onclick="${onPageFn}(${totalPages})" ${page >= totalPages ? 'disabled' : ''} title="末页">»</button>
+    </div>
+  `;
+}
+
 function toast(msg, type = 'ok') {
   const el = document.getElementById('toast');
   if (!el) return;

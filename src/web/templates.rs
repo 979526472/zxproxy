@@ -336,6 +336,45 @@ mod tests {
         }
 
         assert!(render_page("/nonexistent").is_none());
+
+        let nodes_html = render_page("/nodes").expect("nodes must render");
+        assert!(nodes_html.contains("http://www.gstatic.com/generate_204"));
+        assert!(nodes_html.contains("http://cp.cloudflare.com/generate_204"));
+        assert!(nodes_html.contains("id=\"node-pager\""));
+
+        let og_html = render_page("/outbound-groups").expect("outbound-groups must render");
+        assert!(og_html.contains("id=\"og-dyn-speedtest\""));
+        assert!(og_html.contains("http://www.gstatic.com/generate_204"));
+        assert!(og_html.contains("http://cp.cloudflare.com/generate_204"));
+        assert!(og_html.contains("id=\"og-view-card-btn\""));
+        assert!(og_html.contains("id=\"og-view-list-btn\""));
+        assert!(og_html.contains("id=\"og-pager\""));
+
+        for (route, card_id, list_id, pager_id) in [
+            (
+                "/subscriptions",
+                "id=\"sub-view-card-btn\"",
+                "id=\"sub-view-list-btn\"",
+                "id=\"sub-pager\"",
+            ),
+            (
+                "/domain-groups",
+                "id=\"dg-view-card-btn\"",
+                "id=\"dg-view-list-btn\"",
+                "id=\"dg-pager\"",
+            ),
+            (
+                "/ip-groups",
+                "id=\"ig-view-card-btn\"",
+                "id=\"ig-view-list-btn\"",
+                "id=\"ig-pager\"",
+            ),
+        ] {
+            let html = render_page(route).unwrap();
+            assert!(html.contains(card_id), "{} missing {}", route, card_id);
+            assert!(html.contains(list_id), "{} missing {}", route, list_id);
+            assert!(html.contains(pager_id), "{} missing {}", route, pager_id);
+        }
     }
 
     #[test]
@@ -374,5 +413,27 @@ mod tests {
 
         assert!(lookup_asset("/assets/missing.js").is_none());
         assert!(lookup_asset("/assets/../mod.rs").is_none());
+
+        let common_js = std::str::from_utf8(lookup_asset("/assets/common.js").unwrap().1).unwrap();
+        assert!(common_js.contains("paginateItems"));
+        assert!(common_js.contains("renderPagerBar"));
+        assert!(common_js.contains("copyText"));
+        assert!(common_js.contains("pagerSig"));
+        assert!(common_js.contains("isInteractingInside(el)"));
+
+        let dash_js =
+            std::str::from_utf8(lookup_asset("/assets/pages/dashboard.js").unwrap().1).unwrap();
+        assert!(dash_js.contains("hasRecentConnsSelection"));
+        assert!(dash_js.contains("isRecentConnsFrozenForInteraction"));
+
+        let dg_js =
+            std::str::from_utf8(lookup_asset("/assets/pages/domain_groups.js").unwrap().1).unwrap();
+        assert!(dg_js.contains("STATE.groups.unshift("));
+        assert!(!dg_js.contains("STATE.groups.push("));
+
+        let ig_js =
+            std::str::from_utf8(lookup_asset("/assets/pages/ip_groups.js").unwrap().1).unwrap();
+        assert!(ig_js.contains("STATE.ip_groups.unshift("));
+        assert!(!ig_js.contains("STATE.ip_groups.push("));
     }
 }

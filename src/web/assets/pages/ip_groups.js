@@ -1,4 +1,21 @@
 let IP_GROUPS_DIRTY = false;
+let IG_VIEW_MODE = getViewMode('zxproxy_ig_view');
+let IG_PAGE = 1;
+let IG_PAGE_SIZE = getPageSize('zxproxy_ig_page_size', 20);
+
+function setIgViewMode(mode) {
+  IG_VIEW_MODE = saveViewMode('zxproxy_ig_view', mode);
+  renderIpGroups(STATE);
+}
+function setIgPage(p) {
+  IG_PAGE = Math.max(1, Number(p) || 1);
+  renderIpGroups(STATE);
+}
+function setIgPageSize(sz) {
+  IG_PAGE_SIZE = savePageSize('zxproxy_ig_page_size', sz, 20);
+  IG_PAGE = 1;
+  renderIpGroups(STATE);
+}
 
 const IP_PRESETS = {
   telegram: {
@@ -128,6 +145,7 @@ function updateIgDirtyUI() {
 }
 
 function renderIpGroups(s) {
+  syncViewModeBtns('ig-view-card-btn', 'ig-view-list-btn', IG_VIEW_MODE);
   const groups = s.ip_groups || [];
   document.getElementById('ig-count-badge').textContent = groups.length;
   updateIgDirtyUI();
@@ -150,10 +168,65 @@ function renderIpGroups(s) {
   }
   const box = document.getElementById('ig-list');
   if (!groups.length) {
+    box.className = 'list-cards';
     box.innerHTML = '<div class="muted">当前暂无代理 IP 分组，所有纯 IP 流量均走硬件直连；可点击上方「+ 新建分组」或「+ Telegram」。</div>';
+    renderPagerBar('ig-pager', null, 'setIgPage', 'setIgPageSize');
     return;
   }
-  box.innerHTML = groups.map((g, idx) => {
+  const paged = paginateItems(groups, IG_PAGE, IG_PAGE_SIZE);
+  IG_PAGE = paged.page;
+  const pageGroups = paged.slice;
+
+  if (IG_VIEW_MODE === 'list') {
+    box.className = 'table-wrap';
+    box.innerHTML = `
+      <table>
+        <thead>
+          <tr>
+            <th style="width:52px;">序号</th><th>分组名称</th><th>状态</th><th>出站 / 回退</th><th>CIDR 预览</th><th>操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${pageGroups.map((g, i) => {
+            const idx = paged.start + i;
+            const cidrs = g.cidrs || [];
+            const enabled = g.enabled !== false;
+            const ob = describeOutbound(g.outbound);
+            const preview = cidrs.slice(0, 3).join(', ') + (cidrs.length > 3 ? ` 等 ${cidrs.length} 条` : '');
+            return `
+            <tr ${enabled ? '' : 'style="opacity:.65;"'}>
+              <td class="td-num"><span class="badge">#${idx + 1}</span></td>
+              <td class="td-ellipsis" title="${esc(g.name)}" style="max-width:160px;font-weight:600;">${esc(g.name)}</td>
+              <td><span class="badge ${enabled ? 'ok' : 'warn'}">${enabled ? '已启用' : '已停用'}</span></td>
+              <td>
+                <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap;">
+                  <span class="badge ${ob.cls}">${esc(ob.label)}</span>
+                  <span class="badge">${g.fallback === 'default' ? '回退:默认' : '回退:直连'}</span>
+                </div>
+              </td>
+              <td class="td-ellipsis mono muted" title="${esc(cidrs.join(', '))}" style="max-width:240px;font-size:12px;">
+                ${cidrs.length ? `${esc(preview)} (${cidrs.length})` : '暂无 CIDR'}
+              </td>
+              <td>
+                <div style="display:flex;gap:6px;flex-wrap:nowrap;align-items:center;">
+                  <button class="sm ${enabled ? 'warn' : 'ok'}" onclick="toggleIg(${idx})">${enabled ? '⏸ 停用' : '▶ 启用'}</button>
+                  <button class="sm sec" onclick="moveIg(${idx},-1)" ${idx === 0 ? 'disabled' : ''} title="提高优先级">↑</button>
+                  <button class="sm sec" onclick="moveIg(${idx},1)" ${idx === groups.length - 1 ? 'disabled' : ''} title="降低优先级">↓</button>
+                  <button class="sm pri" onclick="openIgModal(${idx})">编辑</button>
+                  <button class="sm danger" onclick="removeIg(${idx})">删除</button>
+                </div>
+              </td>
+            </tr>`;
+          }).join('')}
+        </tbody>
+      </table>`;
+    renderPagerBar('ig-pager', paged, 'setIgPage', 'setIgPageSize');
+    return;
+  }
+
+  box.className = 'list-cards';
+  box.innerHTML = pageGroups.map((g, i) => {
+    const idx = paged.start + i;
     const cidrs = g.cidrs || [];
     const enabled = g.enabled !== false;
     const ob = describeOutbound(g.outbound);
@@ -194,6 +267,7 @@ function renderIpGroups(s) {
       </div>
     </div>`;
   }).join('');
+  renderPagerBar('ig-pager', paged, 'setIgPage', 'setIgPageSize');
 }
 
 function updateIgEditCount() {
@@ -239,7 +313,8 @@ function saveIgModal() {
   const cidrs = document.getElementById('ig-edit-cidrs').value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
   STATE.ip_groups = STATE.ip_groups || [];
   if (idx < 0 || idx >= STATE.ip_groups.length) {
-    STATE.ip_groups.push({name, outbound, cidrs, fallback, enabled: true});
+    STATE.ip_groups.unshift({name, outbound, cidrs, fallback, enabled: true});
+    IG_PAGE = 1;
   } else {
     const enabled = STATE.ip_groups[idx]?.enabled !== false;
     STATE.ip_groups[idx] = {name, outbound, cidrs, fallback, enabled};
@@ -281,10 +356,11 @@ function addIpPreset(key) {
   const p = IP_PRESETS[key];
   if (!p) return;
   STATE.ip_groups = STATE.ip_groups || [];
-  STATE.ip_groups.push({name: p.name, outbound: p.outbound, cidrs: [...p.cidrs], fallback: 'direct', enabled: true});
+  STATE.ip_groups.unshift({name: p.name, outbound: p.outbound, cidrs: [...p.cidrs], fallback: 'direct', enabled: true});
+  IG_PAGE = 1;
   IP_GROUPS_DIRTY = true;
   renderIpGroups(STATE);
-  toast(`已添加「${p.name}」，请记得点击「保存 IP 规则」`);
+  toast(`已添加「${p.name}」到首位，请记得点击「保存 IP 规则」`);
 }
 
 function addCustomIpGroup() {
@@ -318,7 +394,8 @@ window.addEventListener('beforeunload', e => {
 bootPage(
   s => {
     const igBox = document.getElementById('ig-list');
-    if (!IP_GROUPS_DIRTY && !isInteractingInside(igBox)) {
+    const igPager = document.getElementById('ig-pager');
+    if (!IP_GROUPS_DIRTY && !isInteractingInside(igBox) && !isInteractingInside(igPager)) {
       renderIpGroups(s);
     }
   },

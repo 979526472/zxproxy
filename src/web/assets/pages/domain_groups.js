@@ -1,4 +1,21 @@
 let DOMAIN_GROUPS_DIRTY = false;
+let DG_VIEW_MODE = getViewMode('zxproxy_dg_view');
+let DG_PAGE = 1;
+let DG_PAGE_SIZE = getPageSize('zxproxy_dg_page_size', 20);
+
+function setDgViewMode(mode) {
+  DG_VIEW_MODE = saveViewMode('zxproxy_dg_view', mode);
+  renderDomainGroups(STATE);
+}
+function setDgPage(p) {
+  DG_PAGE = Math.max(1, Number(p) || 1);
+  renderDomainGroups(STATE);
+}
+function setDgPageSize(sz) {
+  DG_PAGE_SIZE = savePageSize('zxproxy_dg_page_size', sz, 20);
+  DG_PAGE = 1;
+  renderDomainGroups(STATE);
+}
 
 const DOMAIN_PRESETS = {
   google: {
@@ -94,6 +111,7 @@ function updateDgDirtyUI() {
   if (btn) btn.textContent = DOMAIN_GROUPS_DIRTY ? '💾 保存域名规则 *' : '💾 保存域名规则';
 }
 function renderDomainGroups(s) {
+  syncViewModeBtns('dg-view-card-btn', 'dg-view-list-btn', DG_VIEW_MODE);
   const groups = s.groups || [];
   document.getElementById('dg-count-badge').textContent = groups.length;
   updateDgDirtyUI();
@@ -106,10 +124,65 @@ function renderDomainGroups(s) {
   }
   const box = document.getElementById('dg-list');
   if (!groups.length) {
+    box.className = 'list-cards';
     box.innerHTML = '<div class="muted">当前暂无代理域名分组，所有流量均走硬件直连；可点击上方「+ 新建分组」或快速预设。</div>';
+    renderPagerBar('dg-pager', null, 'setDgPage', 'setDgPageSize');
     return;
   }
-  box.innerHTML = groups.map((g, idx) => {
+  const paged = paginateItems(groups, DG_PAGE, DG_PAGE_SIZE);
+  DG_PAGE = paged.page;
+  const pageGroups = paged.slice;
+
+  if (DG_VIEW_MODE === 'list') {
+    box.className = 'table-wrap';
+    box.innerHTML = `
+      <table>
+        <thead>
+          <tr>
+            <th style="width:52px;">序号</th><th>分组名称</th><th>状态</th><th>出站 / 回退</th><th>域名预览</th><th>操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${pageGroups.map((g, i) => {
+            const idx = paged.start + i;
+            const doms = g.domains || [];
+            const enabled = g.enabled !== false;
+            const ob = describeOutbound(g.outbound);
+            const preview = doms.slice(0, 3).join(', ') + (doms.length > 3 ? ` 等 ${doms.length} 个` : '');
+            return `
+            <tr ${enabled ? '' : 'style="opacity:.65;"'}>
+              <td class="td-num"><span class="badge">#${idx + 1}</span></td>
+              <td class="td-ellipsis" title="${esc(g.name)}" style="max-width:160px;font-weight:600;">${esc(g.name)}</td>
+              <td><span class="badge ${enabled ? 'ok' : 'warn'}">${enabled ? '已启用' : '已停用'}</span></td>
+              <td>
+                <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap;">
+                  <span class="badge ${ob.cls}">${esc(ob.label)}</span>
+                  <span class="badge">${g.fallback === 'default' ? '回退:默认' : '回退:直连'}</span>
+                </div>
+              </td>
+              <td class="td-ellipsis mono muted" title="${esc(doms.join(', '))}" style="max-width:240px;font-size:12px;">
+                ${doms.length ? `${esc(preview)} (${doms.length})` : '暂无域名'}
+              </td>
+              <td>
+                <div style="display:flex;gap:6px;flex-wrap:nowrap;align-items:center;">
+                  <button class="sm ${enabled ? 'warn' : 'ok'}" onclick="toggleDg(${idx})">${enabled ? '⏸ 停用' : '▶ 启用'}</button>
+                  <button class="sm sec" onclick="moveDg(${idx},-1)" ${idx === 0 ? 'disabled' : ''} title="提高优先级">↑</button>
+                  <button class="sm sec" onclick="moveDg(${idx},1)" ${idx === groups.length - 1 ? 'disabled' : ''} title="降低优先级">↓</button>
+                  <button class="sm pri" onclick="openDgModal(${idx})">编辑</button>
+                  <button class="sm danger" onclick="removeDg(${idx})">删除</button>
+                </div>
+              </td>
+            </tr>`;
+          }).join('')}
+        </tbody>
+      </table>`;
+    renderPagerBar('dg-pager', paged, 'setDgPage', 'setDgPageSize');
+    return;
+  }
+
+  box.className = 'list-cards';
+  box.innerHTML = pageGroups.map((g, i) => {
+    const idx = paged.start + i;
     const doms = g.domains || [];
     const enabled = g.enabled !== false;
     const ob = describeOutbound(g.outbound);
@@ -150,6 +223,7 @@ function renderDomainGroups(s) {
       </div>
     </div>`;
   }).join('');
+  renderPagerBar('dg-pager', paged, 'setDgPage', 'setDgPageSize');
 }
 function updateDgEditCount() {
   const lines = document.getElementById('dg-edit-domains').value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
@@ -178,7 +252,8 @@ function saveDgModal() {
   const domains = document.getElementById('dg-edit-domains').value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
   STATE.groups = STATE.groups || [];
   if (idx < 0 || idx >= STATE.groups.length) {
-    STATE.groups.push({name, outbound, domains, fallback, enabled: true});
+    STATE.groups.unshift({name, outbound, domains, fallback, enabled: true});
+    DG_PAGE = 1;
   } else {
     const enabled = STATE.groups[idx]?.enabled !== false;
     STATE.groups[idx] = {name, outbound, domains, fallback, enabled};
@@ -216,10 +291,11 @@ function addPreset(key) {
   const p = DOMAIN_PRESETS[key];
   if (!p) return;
   STATE.groups = STATE.groups || [];
-  STATE.groups.push({name: p.name, outbound: p.outbound, domains: [...p.domains], fallback: 'direct', enabled: true});
+  STATE.groups.unshift({name: p.name, outbound: p.outbound, domains: [...p.domains], fallback: 'direct', enabled: true});
+  DG_PAGE = 1;
   DOMAIN_GROUPS_DIRTY = true;
   renderDomainGroups(STATE);
-  toast(`已添加「${p.name}」，请记得点击「保存域名规则」`);
+  toast(`已添加「${p.name}」到首位，请记得点击「保存域名规则」`);
 }
 function addCustomDomainGroup() {
   openDgModal(-1);
@@ -243,7 +319,8 @@ window.addEventListener('beforeunload', e => {
 bootPage(
   s => {
     const dgBox = document.getElementById('dg-list');
-    if (!DOMAIN_GROUPS_DIRTY && !isInteractingInside(dgBox)) {
+    const dgPager = document.getElementById('dg-pager');
+    if (!DOMAIN_GROUPS_DIRTY && !isInteractingInside(dgBox) && !isInteractingInside(dgPager)) {
       renderDomainGroups(s);
     }
   },
