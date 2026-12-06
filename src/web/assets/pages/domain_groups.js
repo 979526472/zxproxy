@@ -42,6 +42,11 @@ const DOMAIN_PRESETS = {
     name: 'TikTok',
     outbound: '__default__',
     domains: ['tiktok.com', 'tiktokv.com', 'tiktokv.us', 'tiktokv.eu', 'tiktokcdn.com', 'tiktokcdn-us.com', 'tiktokcdn-eu.com', 'ttwstatic.com', 'ttlivecdn.com', 'byteoversea.com', 'ibytedtos.com', 'ibyteimg.com', 'muscdn.com', 'musical.ly', 'tik-tokapi.com']
+  },
+  spotify: {
+    name: 'Spotify',
+    outbound: '__default__',
+    domains: ['spotify.com', 'scdn.co', 'spotifycdn.com', 'pscdn.co', 'spoti.fi', 'spotify.link', 'byspotify.com', 'spotilocal.com', 'tospotify.com', 'spotifycharts.com', 'spotify.design', 'spotifyjobs.com']
   }
 };
 
