@@ -114,9 +114,9 @@ case "$1" in
         fi
         rm -f "$STOP_FLAG"
         if (which setsid >/dev/null 2>&1) || (command -v setsid >/dev/null 2>&1); then
-            setsid "$SELF" _watchdog >/dev/null 2>&1 </dev/null &
+            setsid /bin/sh "$SELF" _watchdog >/dev/null 2>&1 </dev/null &
         else
-            ("$SELF" _watchdog >/dev/null 2>&1 </dev/null &)
+            (/bin/sh "$SELF" _watchdog >/dev/null 2>&1 </dev/null &)
         fi
         sleep 1
         echo "zxproxy started (self-healing enabled, zero disk log)"
@@ -133,9 +133,9 @@ case "$1" in
         echo "zxproxy stopped and iptables cleaned"
         ;;
     restart)
-        "$SELF" stop
+        /bin/sh "$SELF" stop
         sleep 1
-        "$SELF" start
+        /bin/sh "$SELF" start
         ;;
     status)
         if is_wd_running; then
@@ -186,12 +186,12 @@ case "$1" in
     reset-password)
         "$BIN" --reset-password --state "$STATE" || exit 1
         if is_wd_running; then
-            "$SELF" restart
+            /bin/sh "$SELF" restart
         fi
         echo "admin password has been reset to default: admin"
         ;;
     uninstall)
-        "$SELF" stop
+        /bin/sh "$SELF" stop
         if [ -f "$HOOK_FILE" ]; then
             grep -v "zxproxy-autostart" "$HOOK_FILE" > "${HOOK_FILE}.tmp" || true
             mv "${HOOK_FILE}.tmp" "$HOOK_FILE" && chmod +x "$HOOK_FILE" || rm -f "${HOOK_FILE}.tmp"
