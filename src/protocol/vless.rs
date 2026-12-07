@@ -663,7 +663,7 @@ pub async fn dial_tcp_addrs(addrs: Vec<SocketAddr>, pref: IpPreference) -> io::R
     }
     if ordered.len() == 1 {
         let addr = ordered[0];
-        return tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(addr))
+        return tokio::time::timeout(Duration::from_secs(6), crate::sys::connect_tcp_marked(addr))
             .await
             .map_err(|_| {
                 io::Error::new(io::ErrorKind::TimedOut, format!("connect {} timeout", addr))
@@ -678,7 +678,7 @@ pub async fn dial_tcp_addrs(addrs: Vec<SocketAddr>, pref: IpPreference) -> io::R
                          tx: tokio::sync::mpsc::Sender<io::Result<TcpStream>>,
                          handles: &mut Vec<tokio::task::JoinHandle<()>>| {
         handles.push(tokio::spawn(async move {
-            let res = TcpStream::connect(addr).await;
+            let res = crate::sys::connect_tcp_marked(addr).await;
             let _ = tx.send(res).await;
         }));
     };
@@ -797,7 +797,7 @@ pub async fn dial_tcp_with_pref(
 ) -> io::Result<TcpStream> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         let addr = SocketAddr::new(ip, port);
-        return tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(addr))
+        return tokio::time::timeout(Duration::from_secs(6), crate::sys::connect_tcp_marked(addr))
             .await
             .map_err(|_| {
                 io::Error::new(io::ErrorKind::TimedOut, format!("connect {} timeout", addr))

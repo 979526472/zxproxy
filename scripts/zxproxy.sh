@@ -1,9 +1,10 @@
 #!/bin/sh
-# ZXProxy self-healing service script for ZTE routers (SR7410 default, SR6211 compatible)
+# ZXProxy unified self-healing service & installer script (ZTE routers + generic Linux)
 # - Zero persistent logs (stdout/stderr -> /dev/null; recent conns kept in RAM only)
-# - Self-healing: if zxproxy crashes, immediately clears ZXPROXY iptables (<0.1s) then restarts
-# - Boot default: global transparent proxy is always OFF until manually enabled in Web UI
-# - One-command clean uninstall: <install-dir>/zxproxy.sh uninstall
+# - Self-healing: if zxproxy exits unexpectedly, immediately cleans firewall rules (<0.1s) then restarts
+# - Boot default: transparent proxy is OFF until enabled in Web UI; :2334 mixed proxy is OFF by default
+# - Usage (ZTE): /Plugin/zxproxy/zxproxy.sh {start|stop|restart|status|autostart|reset-password|uninstall}
+# - Usage (Linux): sudo ./scripts/zxproxy.sh {install|upgrade|start|stop|restart|status|autostart|reset-password|uninstall}
 
 case "$0" in
     */*)
@@ -28,18 +29,36 @@ if [ -n "$ZXPROXY_DIR" ]; then
     if [ "$DIR" = "/status/zxproxy" ]; then
         MODEL="sr6211"
         HOOK_FILE="/owdptsplugin/bin/owdpts/start.sh"
-    else
+    elif [ -d /Plugin ]; then
         MODEL="default"
         HOOK_FILE="/Plugin/dlspeed_rt/dlspeed_monitor.sh"
+    else
+        MODEL="linux"
+        HOOK_FILE=""
     fi
 elif [ "$SCRIPT_DIR" = "/status/zxproxy" ] || { [ ! -d /Plugin ] && [ -d /status ]; }; then
     MODEL="sr6211"
     DIR="/status/zxproxy"
     HOOK_FILE="/owdptsplugin/bin/owdpts/start.sh"
-else
+elif [ -d /Plugin ]; then
     MODEL="default"
     DIR="/Plugin/zxproxy"
     HOOK_FILE="/Plugin/dlspeed_rt/dlspeed_monitor.sh"
+else
+    MODEL="linux"
+    case "${1:-}" in
+        install|upgrade)
+            DIR="/opt/zxproxy"
+            ;;
+        *)
+            if [ -x "$SCRIPT_DIR/zxproxy" ]; then
+                DIR="$SCRIPT_DIR"
+            else
+                DIR="/opt/zxproxy"
+            fi
+            ;;
+    esac
+    HOOK_FILE=""
 fi
 
 [ -n "$ZXPROXY_HOOK_FILE" ] && HOOK_FILE="$ZXPROXY_HOOK_FILE"
@@ -47,19 +66,55 @@ fi
 BIN="$DIR/zxproxy"
 CFG="$DIR/sing-box-config.json"
 STATE="$DIR/state.json"
-WD_PID="/var/zxproxy-wd.pid"
-STOP_FLAG="/var/zxproxy.stop"
+
+if [ "$MODEL" = "linux" ]; then
+    if [ -d /var/run ]; then
+        WD_PID="/var/run/zxproxy-wd.pid"
+        STOP_FLAG="/var/run/zxproxy.stop"
+    else
+        WD_PID="/tmp/zxproxy-wd.pid"
+        STOP_FLAG="/tmp/zxproxy.stop"
+    fi
+else
+    WD_PID="/var/zxproxy-wd.pid"
+    STOP_FLAG="/var/zxproxy.stop"
+fi
 
 cleanup_tproxy() {
-    for bin in iptables ip6tables; do
-        while $bin -t nat -D PREROUTING -i br0 -j ZXPROXY 2>/dev/null; do :; done
-        $bin -t nat -F ZXPROXY 2>/dev/null
-        $bin -t nat -X ZXPROXY 2>/dev/null
-        while $bin -D FORWARD -i br0 -j ZXPROXY_FWD 2>/dev/null; do :; done
-        $bin -F ZXPROXY_FWD 2>/dev/null
-        $bin -X ZXPROXY_FWD 2>/dev/null
-    done
-    while iptables -D FORWARD -i br0 -p udp -d 198.19.240.0/20 --dport 443 -j REJECT 2>/dev/null; do :; done
+    if [ -x "$BIN" ]; then
+        "$BIN" --cleanup >/dev/null 2>&1 || true
+    fi
+    if command -v nft >/dev/null 2>&1; then
+        nft delete table inet zxproxy >/dev/null 2>&1 || true
+    fi
+    if command -v iptables >/dev/null 2>&1; then
+        for bin in iptables ip6tables; do
+            command -v "$bin" >/dev/null 2>&1 || continue
+            # Fast-path: only scan interfaces if ZXPROXY/ZXPROXY_FWD chains actually exist
+            if $bin -t nat -L ZXPROXY -n >/dev/null 2>&1 || $bin -L ZXPROXY_FWD -n >/dev/null 2>&1; then
+                for iface_path in /sys/class/net/*; do
+                    iface=${iface_path##*/}
+                    [ "$iface" = "lo" ] && continue
+                    while $bin -t nat -D PREROUTING -i "$iface" -j ZXPROXY 2>/dev/null; do :; done
+                    while $bin -D FORWARD -i "$iface" -j ZXPROXY_FWD 2>/dev/null; do :; done
+                done
+                $bin -t nat -F ZXPROXY 2>/dev/null
+                $bin -t nat -X ZXPROXY 2>/dev/null
+                $bin -F ZXPROXY_FWD 2>/dev/null
+                $bin -X ZXPROXY_FWD 2>/dev/null
+            fi
+            if $bin -t nat -L ZXPROXY_OUT -n >/dev/null 2>&1; then
+                while $bin -t nat -D OUTPUT -j ZXPROXY_OUT 2>/dev/null; do :; done
+                $bin -t nat -F ZXPROXY_OUT 2>/dev/null
+                $bin -t nat -X ZXPROXY_OUT 2>/dev/null
+            fi
+            if $bin -L ZXPROXY_OUT_FWD -n >/dev/null 2>&1; then
+                while $bin -D OUTPUT -j ZXPROXY_OUT_FWD 2>/dev/null; do :; done
+                $bin -F ZXPROXY_OUT_FWD 2>/dev/null
+                $bin -X ZXPROXY_OUT_FWD 2>/dev/null
+            fi
+        done
+    fi
 }
 
 is_wd_running() {
@@ -72,26 +127,62 @@ is_wd_running() {
     return 1
 }
 
+kill_zxproxy_procs() {
+    if command -v pkill >/dev/null 2>&1; then
+        pkill -x zxproxy 2>/dev/null || true
+    elif command -v killall >/dev/null 2>&1; then
+        killall zxproxy 2>/dev/null || true
+    fi
+}
+
+check_linux_env() {
+    OS=$(uname -s)
+    if [ "$OS" != "Linux" ]; then
+        echo "[error] 仅支持 Linux 系统 (当前: $OS)" >&2
+        exit 1
+    fi
+    if [ "$(id -u)" -ne 0 ]; then
+        echo "[error] 需要 root 权限执行（请使用 sudo 运行）" >&2
+        exit 1
+    fi
+    if ! command -v iptables >/dev/null 2>&1 && ! command -v nft >/dev/null 2>&1; then
+        echo "[error] 缺少 iptables 或 nftables (nft)，无法启用透明代理，请先安装" >&2
+        exit 1
+    fi
+}
+
+find_source_bin() {
+    for candidate in \
+        "$SCRIPT_DIR/zxproxy" \
+        "$SCRIPT_DIR/../target/release/zxproxy" \
+        "./zxproxy" \
+        "./target/release/zxproxy"; do
+        if [ -x "$candidate" ]; then
+            echo "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
 watchdog_loop() {
     echo $$ > "$WD_PID"
     rm -f "$STOP_FLAG"
     while [ ! -f "$STOP_FLAG" ]; do
         if [ -f "$CFG" ]; then
-            "$BIN" --config "$CFG" --state "$STATE" --lan-if br0 \
+            "$BIN" --config "$CFG" --state "$STATE" \
                 --web-listen 0.0.0.0:9090 \
                 --mixed-listen 0.0.0.0:2334 \
-                --dns-listen 0.0.0.0:15353 \
                 --tcp-listen 0.0.0.0:12345 \
                 >/dev/null 2>&1
         else
-            "$BIN" --state "$STATE" --lan-if br0 \
+            "$BIN" --state "$STATE" \
                 --web-listen 0.0.0.0:9090 \
                 --mixed-listen 0.0.0.0:2334 \
-                --dns-listen 0.0.0.0:15353 \
                 --tcp-listen 0.0.0.0:12345 \
                 >/dev/null 2>&1
         fi
-        # Immediately restore stock DNS/FFE if zxproxy exited for any reason
+        # Immediately restore stock DNS/FFE or clean host rules if zxproxy exited
         cleanup_tproxy
         [ -f "$STOP_FLAG" ] && break
         sleep 2
@@ -102,6 +193,26 @@ watchdog_loop() {
 case "$1" in
     _watchdog)
         watchdog_loop
+        ;;
+    install|upgrade)
+        check_linux_env
+        SRC_BIN=$(find_source_bin) || {
+            echo "[error] 未找到可执行二进制文件（请先编译 cargo build --release --locked 或将 zxproxy 放在同目录）" >&2
+            exit 1
+        }
+        mkdir -p "$DIR"
+        if [ "$1" = "upgrade" ] && [ -x "$DIR/zxproxy.sh" ]; then
+            /bin/sh "$DIR/zxproxy.sh" stop || true
+        fi
+        cp "$SRC_BIN" "$DIR/zxproxy.new"
+        chmod +x "$DIR/zxproxy.new"
+        mv "$DIR/zxproxy.new" "$DIR/zxproxy"
+        if [ "$SELF" != "$DIR/zxproxy.sh" ]; then
+            cp "$SELF" "$DIR/zxproxy.sh"
+            chmod +x "$DIR/zxproxy.sh"
+        fi
+        /bin/sh "$DIR/zxproxy.sh" start
+        /bin/sh "$DIR/zxproxy.sh" status
         ;;
     start)
         if [ ! -x "$BIN" ]; then
@@ -114,9 +225,9 @@ case "$1" in
         fi
         rm -f "$STOP_FLAG"
         if (which setsid >/dev/null 2>&1) || (command -v setsid >/dev/null 2>&1); then
-            setsid /bin/sh "$SELF" _watchdog >/dev/null 2>&1 </dev/null &
+            setsid /bin/sh "$DIR/zxproxy.sh" _watchdog >/dev/null 2>&1 </dev/null &
         else
-            (/bin/sh "$SELF" _watchdog >/dev/null 2>&1 </dev/null &)
+            (/bin/sh "$DIR/zxproxy.sh" _watchdog >/dev/null 2>&1 </dev/null &)
         fi
         sleep 1
         echo "zxproxy started (self-healing enabled, zero disk log)"
@@ -127,10 +238,10 @@ case "$1" in
             P=$(cat "$WD_PID" 2>/dev/null)
             [ -n "$P" ] && kill "$P" 2>/dev/null
         fi
-        killall zxproxy 2>/dev/null || true
+        kill_zxproxy_procs
         cleanup_tproxy
         rm -f "$WD_PID"
-        echo "zxproxy stopped and iptables cleaned"
+        echo "zxproxy stopped and firewall rules cleaned"
         ;;
     restart)
         /bin/sh "$SELF" stop
@@ -143,14 +254,52 @@ case "$1" in
         else
             echo "watchdog: stopped"
         fi
-        ps | grep "zxproxy" | grep -v grep | grep -v "zxproxy.sh" || echo "zxproxy: stopped"
-        if iptables -t nat -C PREROUTING -i br0 -j ZXPROXY 2>/dev/null; then
+        if [ "$MODEL" = "linux" ] && command -v pgrep >/dev/null 2>&1; then
+            PIDS=$(pgrep -x zxproxy 2>/dev/null || true)
+            if [ -n "$PIDS" ]; then
+                echo "zxproxy: running (pid $PIDS)"
+            else
+                echo "zxproxy: stopped"
+            fi
+        else
+            ps | grep "zxproxy" | grep -v grep | grep -v "zxproxy.sh" || echo "zxproxy: stopped"
+        fi
+        if (command -v nft >/dev/null 2>&1 && nft list table inet zxproxy >/dev/null 2>&1) \
+            || (command -v iptables >/dev/null 2>&1 && { iptables -t nat -L ZXPROXY_OUT -n >/dev/null 2>&1 || iptables -t nat -L ZXPROXY -n >/dev/null 2>&1; }); then
             echo "tproxy: ENABLED"
         else
             echo "tproxy: disabled"
         fi
         ;;
     autostart)
+        if [ "$MODEL" = "linux" ]; then
+            HOOK_LINE="$DIR/zxproxy.sh start # zxproxy-autostart"
+            if [ -f /etc/rc.local ]; then
+                if grep -q "zxproxy-autostart" /etc/rc.local 2>/dev/null; then
+                    echo "zxproxy autostart already configured in /etc/rc.local"
+                    exit 0
+                fi
+                if grep -q "^exit 0" /etc/rc.local 2>/dev/null; then
+                    awk -v line="$HOOK_LINE" '!done && /^exit 0/ { print line; done=1 } { print }' /etc/rc.local > /etc/rc.local.tmp \
+                        && mv /etc/rc.local.tmp /etc/rc.local
+                else
+                    printf '%s\n' "$HOOK_LINE" >> /etc/rc.local
+                fi
+                chmod +x /etc/rc.local
+                echo "zxproxy autostart configured in /etc/rc.local"
+            elif command -v crontab >/dev/null 2>&1; then
+                if crontab -l 2>/dev/null | grep -q "zxproxy-autostart"; then
+                    echo "zxproxy autostart already configured in crontab"
+                    exit 0
+                fi
+                (crontab -l 2>/dev/null; echo "@reboot $HOOK_LINE") | crontab -
+                echo "zxproxy autostart configured in crontab (@reboot)"
+            else
+                echo "no /etc/rc.local or crontab found; please run '$DIR/zxproxy.sh start' on boot" >&2
+                exit 1
+            fi
+            exit 0
+        fi
         if [ ! -f "$HOOK_FILE" ]; then
             echo "hook file not found: $HOOK_FILE" >&2
             exit 1
@@ -192,15 +341,23 @@ case "$1" in
         ;;
     uninstall)
         /bin/sh "$SELF" stop
-        if [ -f "$HOOK_FILE" ]; then
+        if [ "$MODEL" = "linux" ]; then
+            if [ -f /etc/rc.local ] && grep -q "zxproxy-autostart" /etc/rc.local 2>/dev/null; then
+                grep -v "zxproxy-autostart" /etc/rc.local > /etc/rc.local.tmp && mv /etc/rc.local.tmp /etc/rc.local
+                chmod +x /etc/rc.local
+            fi
+            if command -v crontab >/dev/null 2>&1 && crontab -l 2>/dev/null | grep -q "zxproxy-autostart"; then
+                crontab -l 2>/dev/null | grep -v "zxproxy-autostart" | crontab -
+            fi
+        elif [ -f "$HOOK_FILE" ]; then
             grep -v "zxproxy-autostart" "$HOOK_FILE" > "${HOOK_FILE}.tmp" || true
             mv "${HOOK_FILE}.tmp" "$HOOK_FILE" && chmod +x "$HOOK_FILE" || rm -f "${HOOK_FILE}.tmp"
         fi
         rm -rf "$DIR" "$STOP_FLAG" "$WD_PID"
-        echo "zxproxy completely uninstalled (stock router state restored)"
+        echo "zxproxy completely uninstalled"
         ;;
     *)
-        echo "Usage: $0 {start|stop|restart|status|autostart|reset-password|uninstall}"
+        echo "Usage: $0 {install|upgrade|start|stop|restart|status|autostart|reset-password|uninstall}"
         exit 1
         ;;
 esac

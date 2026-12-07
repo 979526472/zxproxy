@@ -395,6 +395,7 @@ function renderDashboard(s) {
 }
 
 const CONN_LIMIT_STORAGE_KEY = 'zxproxy_conn_limit';
+const CONN_LOGS_STORAGE_KEY = 'zxproxy_conn_logs_v1';
 const VALID_CONN_LIMITS = [10, 20, 50, 100];
 let CONN_LOG_LIMIT = loadConnLimit();
 let LOGS_PAUSED = false;
@@ -403,6 +404,33 @@ let LAST_SERVER_KEYS = [];
 let IS_HOVERING_LOGS = false;
 let IS_SELECTING_LOGS = false;
 let LOGS_RENDER_DEFERRED = false;
+
+function pruneConnLogs(arr, now = Date.now()) {
+  const cutoff = now - METRICS_WINDOW_MS;
+  const valid = (Array.isArray(arr) ? arr : []).filter(c =>
+    c && typeof c.cached_at === 'number' && c.cached_at >= cutoff && c.cached_at <= now + 5000
+  );
+  return valid.slice(0, CONN_LOG_LIMIT);
+}
+
+function loadBrowserLogs() {
+  try {
+    const raw = localStorage.getItem(CONN_LOGS_STORAGE_KEY);
+    BROWSER_LOGS = raw ? pruneConnLogs(JSON.parse(raw)) : [];
+  } catch {
+    BROWSER_LOGS = [];
+  }
+}
+
+function saveBrowserLogs() {
+  try {
+    if (BROWSER_LOGS.length) {
+      localStorage.setItem(CONN_LOGS_STORAGE_KEY, JSON.stringify(BROWSER_LOGS));
+    } else {
+      localStorage.removeItem(CONN_LOGS_STORAGE_KEY);
+    }
+  } catch {}
+}
 
 function connLogKey(c) {
   if (!c) return '';
@@ -429,11 +457,30 @@ function findNewConnCount(currKeys, prevKeys) {
 
 function ingestRecentConns(serverLogs) {
   if (LOGS_PAUSED || !Array.isArray(serverLogs)) return;
+  const now = Date.now();
+  const prevLen = BROWSER_LOGS.length;
+  BROWSER_LOGS = pruneConnLogs(BROWSER_LOGS, now);
+  let changed = BROWSER_LOGS.length !== prevLen;
+
   const currKeys = serverLogs.map(connLogKey);
-  const newCount = findNewConnCount(currKeys, LAST_SERVER_KEYS);
-  if (newCount > 0) {
-    BROWSER_LOGS = serverLogs.slice(0, newCount).concat(BROWSER_LOGS).slice(0, CONN_LOG_LIMIT);
+  if (LAST_SERVER_KEYS.length === 0 && BROWSER_LOGS.length > 0) {
+    const existing = new Set(BROWSER_LOGS.map(connLogKey));
+    const fresh = serverLogs
+      .filter(c => !existing.has(connLogKey(c)))
+      .map(c => ({...c, cached_at: now}));
+    if (fresh.length > 0) {
+      BROWSER_LOGS = fresh.concat(BROWSER_LOGS).slice(0, CONN_LOG_LIMIT);
+      changed = true;
+    }
+  } else {
+    const newCount = findNewConnCount(currKeys, LAST_SERVER_KEYS);
+    if (newCount > 0) {
+      const fresh = serverLogs.slice(0, newCount).map(c => ({...c, cached_at: now}));
+      BROWSER_LOGS = fresh.concat(BROWSER_LOGS).slice(0, CONN_LOG_LIMIT);
+      changed = true;
+    }
   }
+  if (changed) saveBrowserLogs();
   LAST_SERVER_KEYS = currKeys;
 }
 
@@ -513,6 +560,7 @@ function onConnLimitChange(val) {
   try { localStorage.setItem(CONN_LIMIT_STORAGE_KEY, String(CONN_LOG_LIMIT)); } catch {}
   if (BROWSER_LOGS.length > CONN_LOG_LIMIT) {
     BROWSER_LOGS = BROWSER_LOGS.slice(0, CONN_LOG_LIMIT);
+    saveBrowserLogs();
   }
   if (LOGS_PAUSED) {
     renderRecentConns(STATE, true);
@@ -543,6 +591,7 @@ async function toggleConnCapture() {
 
 function clearRecentLogs() {
   BROWSER_LOGS = [];
+  saveBrowserLogs();
   LOGS_RENDER_DEFERRED = false;
   renderRecentConns(STATE, true);
   toast('已清空浏览器连接日志');
@@ -657,8 +706,10 @@ function bindRecentConnsInteractionHandlers() {
 }
 
 loadMetricsHistory();
+loadBrowserLogs();
 renderResourceChart();
 syncConnLimitSelect();
 updateCaptureBadgeUi();
+renderRecentConns(null, true);
 bindRecentConnsInteractionHandlers();
 bootPage(renderDashboard, null, getDashboardStatusUrl);

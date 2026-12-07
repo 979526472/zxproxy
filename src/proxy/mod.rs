@@ -14,7 +14,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -171,7 +171,10 @@ pub struct AppState {
     pub dns_port: u16,
     pub tcp_port: u16,
     pub tcp_v6_port: Option<u16>,
-    pub mixed_port: u16,
+    pub mixed_listen_ip: std::net::IpAddr,
+    pub mixed_port: AtomicU16,
+    pub mixed_enabled: AtomicBool,
+    pub mixed_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub state_path: Option<String>,
     pub nodes: RwLock<Vec<ProxyNode>>,
     pub outbound_groups: RwLock<Vec<OutboundGroup>>,
@@ -243,7 +246,10 @@ impl AppState {
             dns_port,
             tcp_port,
             tcp_v6_port: None,
-            mixed_port,
+            mixed_listen_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            mixed_port: AtomicU16::new(mixed_port),
+            mixed_enabled: AtomicBool::new(false),
+            mixed_task: tokio::sync::Mutex::new(None),
             state_path,
             nodes: RwLock::new(nodes),
             outbound_groups: RwLock::new(norm_groups),
@@ -275,6 +281,86 @@ impl AppState {
         self.ip_rules = ip_rules;
         self.tcp_v6_port = tcp_v6_port;
         self
+    }
+
+    pub fn with_mixed_listen_ip(mut self, ip: std::net::IpAddr) -> Self {
+        self.mixed_listen_ip = ip;
+        self
+    }
+
+    /// Returns `Some(iface)` for gateway forwarding mode, or `None` for generic Linux host `OUTPUT` mode.
+    pub fn tproxy_lan_if(&self) -> Option<&str> {
+        let s = self.lan_if.trim();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+
+    pub fn get_mixed_port(&self) -> u16 {
+        self.mixed_port.load(Ordering::Relaxed)
+    }
+
+    /// Dynamically start or stop the `:2334` mixed HTTP/SOCKS5 proxy listener.
+    pub async fn set_mixed_enabled(self: &Arc<Self>, enabled: bool) -> Result<bool, String> {
+        let mut guard = self.mixed_task.lock().await;
+        if enabled {
+            if let Some(ref handle) = *guard {
+                if !handle.is_finished() {
+                    self.mixed_enabled.store(true, Ordering::Relaxed);
+                    return Ok(true);
+                }
+            }
+            let base_port = self.mixed_port.load(Ordering::Relaxed);
+            let mut bound: Option<(TcpListener, SocketAddr)> = None;
+            let mut last_err = None;
+            for offset in 0..=10u16 {
+                let Some(p) = base_port.checked_add(offset) else {
+                    break;
+                };
+                let try_addr = SocketAddr::new(self.mixed_listen_ip, p);
+                match TcpListener::bind(try_addr).await {
+                    Ok(l) => {
+                        bound = Some((l, try_addr));
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(format!("绑定混合代理端口 {} 失败: {}", try_addr, e));
+                    }
+                }
+            }
+            let (listener, actual_addr) = bound.ok_or_else(|| {
+                format!(
+                    "混合代理端口 {}..={} 均已被占用 ({})",
+                    base_port,
+                    base_port.saturating_add(10),
+                    last_err
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "addr in use".to_string())
+                )
+            })?;
+            self.mixed_port.store(actual_addr.port(), Ordering::Relaxed);
+            self.mixed_enabled.store(true, Ordering::Relaxed);
+            let st = Arc::clone(self);
+            let handle = tokio::spawn(async move {
+                if let Err(e) = run_mixed_proxy(listener, st).await {
+                    eprintln!("[mixed] fatal: {}", e);
+                }
+            });
+            *guard = Some(handle);
+            Ok(true)
+        } else {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+            self.mixed_enabled.store(false, Ordering::Relaxed);
+            Ok(false)
+        }
     }
 
     pub fn verify_admin_password(&self, pw: &str) -> bool {
@@ -374,6 +460,7 @@ impl AppState {
                 admin_password_hash: self.admin_password_hash.read().unwrap().clone(),
                 speedtest_target: self.speedtest_target.read().unwrap().clone(),
                 ip_preference: *self.ip_preference.read().unwrap(),
+                mixed_enabled: self.mixed_enabled.load(Ordering::Relaxed),
             };
             if let Err(e) = save_state_atomic(path, &saved) {
                 eprintln!("[state] save {} failed: {}", path, e);
@@ -1572,7 +1659,7 @@ async fn connect_direct_with_pref(
     match target {
         TargetAddr::Ip(ip, port) => {
             let addr = SocketAddr::new(*ip, *port);
-            tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(addr))
+            tokio::time::timeout(Duration::from_secs(6), crate::sys::connect_tcp_marked(addr))
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timeout"))?
         }

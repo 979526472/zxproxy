@@ -645,6 +645,8 @@ pub struct SavedState {
     pub speedtest_target: String,
     #[serde(default)]
     pub ip_preference: IpPreference,
+    #[serde(default)]
+    pub mixed_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
