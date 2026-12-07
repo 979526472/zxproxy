@@ -317,7 +317,19 @@ async fn establish_hy2_connection(
         } else {
             SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
         };
-        let mut endpoint = match Endpoint::client(bind_addr) {
+        let udp_sock = match crate::sys::bind_std_udp_marked(bind_addr) {
+            Ok(s) => s,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        let mut endpoint = match Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            udp_sock,
+            Arc::new(quinn::TokioRuntime),
+        ) {
             Ok(ep) => ep,
             Err(e) => {
                 last_err = Some(e);

@@ -238,6 +238,7 @@ mod tests {
             admin_password_hash: "v1:aa:bb".into(),
             speedtest_target: "cloudflare".into(),
             ip_preference: super::super::model::IpPreference::Auto,
+            mixed_enabled: false,
         };
         save_state_atomic(&path, &saved).unwrap();
         let loaded = load_saved_state(&path).unwrap();

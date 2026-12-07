@@ -298,8 +298,16 @@ window.addEventListener('pagehide', () => {
 
 function renderHeader(s) {
   const host = window.location.hostname || '192.168.0.1';
+  const port = s.mixed_port || 2334;
   const mixedEl = document.getElementById('mixed-entry');
-  if (mixedEl) mixedEl.textContent = host + ':' + (s.mixed_port || 2334);
+  const mixedBtn = document.getElementById('mixed-btn');
+  if (mixedEl) {
+    mixedEl.textContent = s.mixed_enabled ? (host + ':' + port) : (':' + port + ' 已关闭');
+  }
+  if (mixedBtn) {
+    mixedBtn.textContent = s.mixed_enabled ? '关闭' : '开启';
+    mixedBtn.className = s.mixed_enabled ? 'sm danger' : 'sm sec';
+  }
   const pwWarn = document.getElementById('pw-warn');
   if (pwWarn) pwWarn.style.display = s.is_default_password ? 'flex' : 'none';
   const dot = document.getElementById('tp-dot');
@@ -338,6 +346,15 @@ async function toggleTproxy() {
     const next = !STATE.tproxy_enabled;
     await api('/api/tproxy', {method:'POST', body: JSON.stringify({enabled: next})});
     toast(next ? '透明代理已开启' : '透明代理已关闭');
+    refreshStatus();
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function toggleMixed() {
+  try {
+    const next = !STATE.mixed_enabled;
+    await api('/api/mixed', {method:'POST', body: JSON.stringify({enabled: next})});
+    toast(next ? '混合代理已开启' : '混合代理已关闭');
     refreshStatus();
   } catch (e) { toast(e.message, 'err'); }
 }

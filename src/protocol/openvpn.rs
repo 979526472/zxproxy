@@ -1212,11 +1212,12 @@ async fn connect_openvpn_session(
 
     let is_tcp = ovpn.proto.eq_ignore_ascii_case("tcp");
     let transport = if is_tcp {
-        let tcp = tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(remote_addr))
-            .await
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::TimedOut, "OpenVPN TCP connect timeout")
-            })??;
+        let tcp = tokio::time::timeout(
+            Duration::from_secs(6),
+            crate::sys::connect_tcp_marked(remote_addr),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "OpenVPN TCP connect timeout"))??;
         let _ = tcp.set_nodelay(true);
         OvpnTransport::Tcp(tcp)
     } else {
@@ -1225,7 +1226,7 @@ async fn connect_openvpn_session(
         } else {
             "0.0.0.0:0".parse().unwrap()
         };
-        let udp = TokioUdpSocket::bind(bind_addr).await?;
+        let udp = crate::sys::bind_udp_marked(bind_addr).await?;
         udp.connect(remote_addr).await?;
         OvpnTransport::Udp(udp)
     };

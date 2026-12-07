@@ -133,6 +133,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    // CLI helper: clean up any leftover ZXPROXY iptables rules and exit
+    if args.iter().any(|a| a == "--cleanup") {
+        let lan_arg = parse_arg(&args, "--lan-if", "");
+        let lan_opt = sys::detect_tproxy_lan_if(if lan_arg.is_empty() {
+            None
+        } else {
+            Some(lan_arg.as_str())
+        });
+        sys::cleanup_all_tproxy(lan_opt.as_deref());
+        println!("[sys] cleaned up all ZXPROXY transparent proxy rules");
+        return Ok(());
+    }
+
     let loaded = if config_path.is_empty() {
         config::LoadedConfig {
             nodes: Vec::new(),
@@ -152,6 +165,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         saved_pw_hash,
         saved_speedtest_target,
         saved_ip_preference,
+        saved_mixed_enabled,
     ) = if let Some(ref sp) = state_path {
         if let Some(st) = config::load_saved_state(sp) {
             eprintln!(
@@ -173,6 +187,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 st.admin_password_hash,
                 st.speedtest_target,
                 st.ip_preference,
+                st.mixed_enabled,
             )
         } else {
             (
@@ -185,6 +200,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 String::new(),
                 "google".to_string(),
                 config::IpPreference::default(),
+                false,
             )
         }
     } else {
@@ -198,16 +214,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             String::new(),
             "google".to_string(),
             config::IpPreference::default(),
+            false,
         )
     };
 
-    let lan_if = parse_arg(&args, "--lan-if", "br0");
+    let lan_arg = parse_arg(&args, "--lan-if", "");
+    let lan_if_opt = sys::detect_tproxy_lan_if(if lan_arg.is_empty() {
+        None
+    } else {
+        Some(lan_arg.as_str())
+    });
+    let lan_if = lan_if_opt.clone().unwrap_or_default();
+    if lan_if_opt.is_none() {
+        sys::set_outbound_mark(sys::LOCAL_OUTBOUND_MARK);
+        eprintln!("[sys] generic Linux host mode (OUTPUT + SO_MARK)");
+    } else {
+        sys::set_outbound_mark(0);
+        eprintln!("[sys] gateway forwarding mode on interface {}", lan_if);
+    }
     // Always ensure transparent proxy starts clean (OFF) on boot/restart
-    sys::disable_tproxy(&lan_if);
+    sys::disable_tproxy(lan_if_opt.as_deref());
 
-    let dns_listen: SocketAddr = parse_arg(&args, "--dns-listen", "0.0.0.0:15353").parse()?;
+    let dns_listen_arg = parse_arg(&args, "--dns-listen", "");
+    let dns_listen: SocketAddr = if dns_listen_arg.is_empty() {
+        if lan_if_opt.is_none() {
+            "127.0.0.1:15353".parse()?
+        } else {
+            "0.0.0.0:15353".parse()?
+        }
+    } else if lan_if_opt.is_none() && dns_listen_arg == "0.0.0.0:15353" {
+        // In generic Linux host mode, bind loopback so nftables OUTPUT redirect conntrack replies match
+        "127.0.0.1:15353".parse()?
+    } else {
+        dns_listen_arg.parse()?
+    };
+    let raw_dns_upstream = parse_arg(&args, "--dns-upstream", &loaded.dns_upstream);
     let dns_upstream: SocketAddr =
-        parse_arg(&args, "--dns-upstream", &loaded.dns_upstream).parse()?;
+        sys::resolve_safe_dns_upstream(&raw_dns_upstream, lan_if_opt.is_none());
     let tcp_listen: SocketAddr = parse_arg(&args, "--tcp-listen", "0.0.0.0:12345").parse()?;
     let mixed_listen: SocketAddr = parse_arg(&args, "--mixed-listen", "0.0.0.0:2334").parse()?;
     let web_listen: SocketAddr = parse_arg(&args, "--web-listen", "0.0.0.0:9090").parse()?;
@@ -216,9 +259,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rules = Arc::new(DomainRules::new(groups));
     let ip_rules = Arc::new(IpRules::new(ip_groups));
 
-    // Pin Tokio worker threads to 2 (exact match for Dual Cortex-A53)
+    let workers: usize = parse_arg(&args, "--workers", "")
+        .parse()
+        .ok()
+        .filter(|&n: &usize| n >= 1)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2)
+                .clamp(2, 8)
+        });
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(workers)
         .enable_all()
         .build()?;
 
@@ -232,14 +284,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let (tproxy_listener, tproxy_bound) =
             match bind_tcp_with_fallback("tproxy", tcp_listen).await {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("{}", e);
-                    std::process::exit(1);
-                }
-            };
-        let (mixed_listener, mixed_bound) =
-            match bind_tcp_with_fallback("mixed", mixed_listen).await {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("{}", e);
@@ -277,13 +321,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 lan_if.clone(),
                 dns_bound.port(),
                 tproxy_bound.port(),
-                mixed_bound.port(),
+                mixed_listen.port(),
                 state_path,
             )
-            .with_ip_rules(ip_rules, tcp_v6_port),
+            .with_ip_rules(ip_rules, tcp_v6_port)
+            .with_mixed_listen_ip(mixed_listen.ip()),
         );
         state.set_speedtest_target(&saved_speedtest_target);
         state.set_ip_preference(saved_ip_preference);
+        if saved_mixed_enabled {
+            if let Err(e) = state.set_mixed_enabled(true).await {
+                eprintln!("[mixed] warn: failed to restore mixed proxy: {}", e);
+            }
+        }
 
         let dns_task = tokio::spawn(async move {
             if let Err(e) = dns::run_dns_server(dns_sock, dns_upstream, pool, rules).await {
@@ -307,13 +357,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
         });
         let _ = &tproxy_v6_task;
-
-        let st_mixed = Arc::clone(&state);
-        let mixed_task = tokio::spawn(async move {
-            if let Err(e) = proxy::run_mixed_proxy(mixed_listener, st_mixed).await {
-                eprintln!("[mixed] fatal: {}", e);
-            }
-        });
 
         let st_urltest = Arc::clone(&state);
         let urltest_task = tokio::spawn(async move {
@@ -348,11 +391,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("[sys] SIGTERM received, shutting down cleanly.");
             }
         }
-        // Always clean up transparent proxy iptables chain on exit so router traffic is never stranded
-        sys::disable_tproxy(&lan_if);
+        // Always clean up transparent proxy iptables chain on exit so traffic is never stranded
+        sys::disable_tproxy(state.tproxy_lan_if());
+        let _ = state.set_mixed_enabled(false).await;
         dns_task.abort();
         tproxy_task.abort();
-        mixed_task.abort();
         urltest_task.abort();
         sub_task.abort();
         web_task.abort();

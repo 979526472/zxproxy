@@ -171,7 +171,7 @@ pub async fn run_dns_server(
         let req = req_slice.to_vec();
         let sock_clone = Arc::clone(&sock);
         tokio::spawn(async move {
-            if let Ok(up) = UdpSocket::bind("0.0.0.0:0").await {
+            if let Ok(up) = crate::sys::bind_udp_marked("0.0.0.0:0".parse().unwrap()).await {
                 if up.send_to(&req, upstream_addr).await.is_ok() {
                     let mut rbuf = [0u8; 2048];
                     if let Ok(Ok((rn, _))) =

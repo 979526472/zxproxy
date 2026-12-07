@@ -1,8 +1,203 @@
 use crate::routing::TproxyCidrRule;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// Kernel fwmark (`SO_MARK`) applied to `zxproxy`'s own outbound sockets in local host mode
+/// so `OUTPUT` iptables rules can bypass them without creating a routing loop.
+/// Remains `0` in router `gateway` mode to avoid interfering with hardware offload marks.
+pub const LOCAL_OUTBOUND_MARK: u32 = 0x2334;
+const LOCAL_OUTBOUND_MARK_HEX: &str = "0x2334";
+
+static OUTBOUND_MARK: AtomicU32 = AtomicU32::new(0);
+
+pub fn set_outbound_mark(mark: u32) {
+    OUTBOUND_MARK.store(mark, Ordering::Relaxed);
+}
+
+pub fn get_outbound_mark() -> u32 {
+    OUTBOUND_MARK.load(Ordering::Relaxed)
+}
+
+/// Apply `SO_MARK` to a socket file descriptor when local outbound marking is active.
+pub fn apply_outbound_mark<T: AsRawFd>(sock: &T) -> io::Result<()> {
+    let mark = get_outbound_mark();
+    if mark == 0 {
+        return Ok(());
+    }
+    let val: libc::c_uint = mark;
+    let ret = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_MARK,
+            &val as *const libc::c_uint as *const libc::c_void,
+            std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+        )
+    };
+    if ret != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Connect a TCP stream, applying `SO_MARK` before `connect()` when local outbound marking is active.
+pub async fn connect_tcp_marked(addr: SocketAddr) -> io::Result<tokio::net::TcpStream> {
+    if get_outbound_mark() == 0 {
+        return tokio::net::TcpStream::connect(addr).await;
+    }
+    let sock = match addr {
+        SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+    };
+    apply_outbound_mark(&sock)?;
+    sock.connect(addr).await
+}
+
+/// Bind a standard non-blocking UDP socket, applying `SO_MARK` when local outbound marking is active.
+pub fn bind_std_udp_marked(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    let sock = std::net::UdpSocket::bind(addr)?;
+    sock.set_nonblocking(true)?;
+    apply_outbound_mark(&sock)?;
+    Ok(sock)
+}
+
+/// Bind a Tokio UDP socket, applying `SO_MARK` when local outbound marking is active.
+pub async fn bind_udp_marked(addr: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
+    let std_sock = bind_std_udp_marked(addr)?;
+    tokio::net::UdpSocket::from_std(std_sock)
+}
+
+fn read_ip_forward_enabled() -> bool {
+    std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward")
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false)
+}
+
+fn read_default_route_ifaces() -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(content) = std::fs::read_to_string("/proc/net/route") else {
+        return out;
+    };
+    for line in content.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 8 && cols[1] == "00000000" && cols[7] == "00000000" {
+            let iface = cols[0].to_string();
+            if !out.contains(&iface) {
+                out.push(iface);
+            }
+        }
+    }
+    out
+}
+
+fn is_ignored_virtual_iface(name: &str) -> bool {
+    name == "lo"
+        || name.starts_with("docker")
+        || name.starts_with("veth")
+        || name.starts_with("virbr")
+        || name.starts_with("cni")
+        || name.starts_with("podman")
+        || name.starts_with("tun")
+        || name.starts_with("tap")
+        || name.starts_with("wg")
+        || name.starts_with("tailscale")
+        || name.starts_with("zt")
+        || name.starts_with("ppp")
+        || name.starts_with("wwan")
+        || name.starts_with("rmnet")
+        || name.starts_with("ccmni")
+        || name.starts_with("sit")
+        || name.starts_with("ip6tnl")
+}
+
+fn is_iface_up(name: &str) -> bool {
+    let state_path = format!("/sys/class/net/{}/operstate", name);
+    match std::fs::read_to_string(state_path) {
+        Ok(s) => {
+            let st = s.trim();
+            st == "up" || st == "unknown"
+        }
+        Err(_) => false,
+    }
+}
+
+/// Auto-detect a router/gateway LAN interface from `/proc/net/route` and `/sys/class/net`
+/// without assuming any hardcoded interface name:
+/// 1. Any active non-container LAN bridge (e.g. ZTE `br0`, OpenWrt `br-lan`, custom bridges) —
+///    checked regardless of `ip_forward` because hardware-offload routers like SR7410 keep `ip_forward=0`.
+/// 2. Otherwise, if `ip_forward=1`, any active non-WAN physical NIC (dual-NIC Linux routers).
+fn auto_detect_router_lan_if() -> Option<String> {
+    let wan_ifaces = read_default_route_ifaces();
+    let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
+        return None;
+    };
+
+    let mut bridges = Vec::new();
+    let mut physicals = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if is_ignored_virtual_iface(&name) || wan_ifaces.iter().any(|w| w == &name) {
+            continue;
+        }
+        if !is_iface_up(&name) {
+            continue;
+        }
+        let path = entry.path();
+        if path.join("bridge").exists() {
+            bridges.push(name);
+        } else if path.join("device").exists() {
+            physicals.push(name);
+        }
+    }
+    bridges.sort();
+    if let Some(br) = bridges.into_iter().next() {
+        return Some(br);
+    }
+    if read_ip_forward_enabled() {
+        physicals.sort();
+        return physicals.into_iter().next();
+    }
+    None
+}
+
+/// Resolve the transparent proxy LAN interface:
+/// - Explicit `--lan-if <iface>` (except `"auto"` or empty) uses gateway forwarding on `<iface>`.
+/// - Otherwise auto-detects any router LAN bridge/interface (e.g. `br-lan`, `br0`, `eth1`).
+/// - Returns `None` on single-host Linux PCs, meaning host `OUTPUT` chain hijacking.
+pub fn detect_tproxy_lan_if(cli_lan_if: Option<&str>) -> Option<String> {
+    if let Some(iface) = cli_lan_if.map(str::trim).filter(|s| !s.is_empty()) {
+        if !iface.eq_ignore_ascii_case("auto") {
+            return Some(iface.to_string());
+        }
+    }
+    auto_detect_router_lan_if()
+}
+
+/// Avoid forwarding DNS to a local loopback stub (such as `127.0.0.53:53`) in host mode,
+/// where the stub's own upstream queries might lack `SO_MARK` and loop back into `OUTPUT`.
+pub fn resolve_safe_dns_upstream(configured: &str, is_local_host: bool) -> SocketAddr {
+    let fallback: SocketAddr = "119.29.29.29:53".parse().unwrap();
+    let parsed = configured.parse::<SocketAddr>().unwrap_or(fallback);
+    if !is_local_host || !parsed.ip().is_loopback() {
+        return parsed;
+    }
+    if let Ok(content) = std::fs::read_to_string("/etc/resolv.conf") {
+        for line in content.lines() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            if let Some(rest) = line.strip_prefix("nameserver") {
+                if let Ok(ip) = rest.trim().parse::<IpAddr>() {
+                    if !ip.is_loopback() && ip.is_ipv4() {
+                        return SocketAddr::new(ip, 53);
+                    }
+                }
+            }
+        }
+    }
+    fallback
+}
 
 /// Unlock CPU affinity so the process can utilize all online cores (0..num_cpus),
 /// overcoming SR7410's default single-core (CPU 0) lock inherited from dlspeed/dropbear.
@@ -166,6 +361,32 @@ fn run_iptables_cmd(bin: &str, args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
+fn has_cmd(bin: &str) -> bool {
+    Command::new("sh")
+        .args(["-c", &format!("command -v {} >/dev/null 2>&1", bin)])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn run_nft_script(script: &str) -> bool {
+    use std::io::Write;
+    let Ok(mut child) = Command::new("nft")
+        .arg("-f")
+        .arg("-")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(script.as_bytes());
+    }
+    child.wait().map(|s| s.success()).unwrap_or(false)
+}
+
 fn run_iptables(args: &[&str]) -> bool {
     run_iptables_cmd("iptables", args)
 }
@@ -174,22 +395,27 @@ fn run_ip6tables(args: &[&str]) -> bool {
     run_iptables_cmd("ip6tables", args)
 }
 
-/// Query kernel iptables to check if the `ZXPROXY` chain is currently active.
-pub fn is_tproxy_enabled() -> bool {
-    run_iptables(&[
-        "-t",
-        "nat",
-        "-C",
-        "PREROUTING",
-        "-i",
-        "br0",
-        "-j",
-        "ZXPROXY",
-    ])
+/// Query kernel iptables/nftables to check if the `ZXPROXY` or `ZXPROXY_OUT` chain is currently active.
+pub fn is_tproxy_enabled(lan_if: Option<&str>) -> bool {
+    match lan_if {
+        Some(iface) => run_iptables(&[
+            "-t",
+            "nat",
+            "-C",
+            "PREROUTING",
+            "-i",
+            iface,
+            "-j",
+            "ZXPROXY",
+        ]),
+        None => {
+            run_iptables(&["-t", "nat", "-C", "OUTPUT", "-j", "ZXPROXY_OUT"])
+                || run_iptables_cmd("nft", &["list", "table", "inet", "zxproxy"])
+        }
+    }
 }
 
-/// Cleanly remove all ZXPROXY transparent proxy iptables/ip6tables rules (idempotent, safe to call anytime).
-pub fn disable_tproxy(lan_if: &str) {
+fn disable_gateway_tproxy(lan_if: &str) {
     for bin in ["iptables", "ip6tables"] {
         while run_iptables_cmd(
             bin,
@@ -228,20 +454,423 @@ pub fn disable_tproxy(lan_if: &str) {
     ]) {}
 }
 
-/// Install incremental, LAN-only transparent proxy rules:
-/// - Only intercepts `lan_if` UDP/53 -> Fake-IP DNS (`dns_port`)
-/// - Redirects `lan_if` TCP matching ordered IPv4/IPv6 CIDR rules & Fake-IP (`198.19.240.0/20`) -> `tcp_port` / `tcp_v6_port`
-/// - Rejects UDP/443 (QUIC) for proxied CIDRs & Fake-IP range so browsers fall back to TCP/443
-///   Unmatched traffic receives real IPs from DNS and flows 100% through stock FFE hardware offload.
-pub fn enable_tproxy(
-    lan_if: &str,
+fn disable_local_tproxy() {
+    let _ = run_iptables_cmd("nft", &["delete", "table", "inet", "zxproxy"]);
+    for bin in ["iptables", "ip6tables"] {
+        while run_iptables_cmd(bin, &["-t", "nat", "-D", "OUTPUT", "-j", "ZXPROXY_OUT"]) {}
+        let _ = run_iptables_cmd(bin, &["-t", "nat", "-F", "ZXPROXY_OUT"]);
+        let _ = run_iptables_cmd(bin, &["-t", "nat", "-X", "ZXPROXY_OUT"]);
+
+        while run_iptables_cmd(bin, &["-D", "OUTPUT", "-j", "ZXPROXY_OUT_FWD"]) {}
+        let _ = run_iptables_cmd(bin, &["-F", "ZXPROXY_OUT_FWD"]);
+        let _ = run_iptables_cmd(bin, &["-X", "ZXPROXY_OUT_FWD"]);
+    }
+}
+
+/// Cleanly remove ZXPROXY transparent proxy iptables/ip6tables rules (idempotent, safe to call anytime).
+pub fn disable_tproxy(lan_if: Option<&str>) {
+    match lan_if {
+        Some(iface) => disable_gateway_tproxy(iface),
+        None => disable_local_tproxy(),
+    }
+}
+
+/// Remove both gateway and local transparent proxy rules (used by `--cleanup`).
+pub fn cleanup_all_tproxy(lan_if: Option<&str>) {
+    disable_local_tproxy();
+    if let Some(iface) = lan_if {
+        disable_gateway_tproxy(iface);
+    }
+    // Only scan other interfaces if a ZXPROXY chain still exists
+    let chain_remains = run_iptables(&["-t", "nat", "-L", "ZXPROXY", "-n"])
+        || run_ip6tables(&["-t", "nat", "-L", "ZXPROXY", "-n"]);
+    if chain_remains {
+        if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if Some(name.as_str()) != lan_if && !is_ignored_virtual_iface(&name) {
+                    disable_gateway_tproxy(&name);
+                }
+            }
+        }
+    }
+}
+
+fn enable_local_tproxy_nft(
     dns_port: u16,
     tcp_port: u16,
     tcp_v6_port: Option<u16>,
     v4_rules: &[TproxyCidrRule],
     v6_rules: &[TproxyCidrRule],
 ) -> Result<(), String> {
-    disable_tproxy(lan_if);
+    let mut s = String::new();
+    s.push_str("table inet zxproxy {\n");
+    s.push_str("  chain output_nat {\n");
+    s.push_str("    type nat hook output priority -100; policy accept;\n");
+    s.push_str(&format!(
+        "    meta mark {} return\n",
+        LOCAL_OUTBOUND_MARK_HEX
+    ));
+    s.push_str(&format!("    udp dport 53 redirect to :{}\n", dns_port));
+    s.push_str("    ip daddr { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4 } meta l4proto tcp return\n");
+    for r in v4_rules {
+        if r.is_direct {
+            s.push_str(&format!(
+                "    ip daddr {} meta l4proto tcp return\n",
+                r.cidr
+            ));
+        } else {
+            s.push_str(&format!(
+                "    ip daddr {} meta l4proto tcp redirect to :{}\n",
+                r.cidr, tcp_port
+            ));
+        }
+    }
+    s.push_str(&format!(
+        "    ip daddr 198.19.240.0/20 meta l4proto tcp redirect to :{}\n",
+        tcp_port
+    ));
+    if let Some(v6_p) = tcp_v6_port {
+        if v6_rules.iter().any(|r| !r.is_direct) {
+            for r in v6_rules {
+                if r.is_direct {
+                    s.push_str(&format!(
+                        "    ip6 daddr {} meta l4proto tcp return\n",
+                        r.cidr
+                    ));
+                } else {
+                    s.push_str(&format!(
+                        "    ip6 daddr {} meta l4proto tcp redirect to :{}\n",
+                        r.cidr, v6_p
+                    ));
+                }
+            }
+        }
+    }
+    s.push_str("  }\n");
+    s.push_str("  chain output_fwd {\n");
+    s.push_str("    type filter hook output priority 0; policy accept;\n");
+    s.push_str(&format!(
+        "    meta mark {} return\n",
+        LOCAL_OUTBOUND_MARK_HEX
+    ));
+    for r in v4_rules {
+        let act = if r.is_direct { "return" } else { "reject" };
+        s.push_str(&format!("    ip daddr {} udp dport 443 {}\n", r.cidr, act));
+    }
+    s.push_str("    ip daddr 198.19.240.0/20 udp dport 443 reject\n");
+    if tcp_v6_port.is_some() && v6_rules.iter().any(|r| !r.is_direct) {
+        for r in v6_rules {
+            let act = if r.is_direct { "return" } else { "reject" };
+            s.push_str(&format!("    ip6 daddr {} udp dport 443 {}\n", r.cidr, act));
+        }
+    }
+    s.push_str("  }\n");
+    s.push_str("}\n");
+
+    if !run_nft_script(&s) {
+        disable_local_tproxy();
+        return Err(
+            "写入 nftables 本机透明代理规则失败（需要 root 或 CAP_NET_ADMIN 权限）".to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn enable_local_tproxy(
+    dns_port: u16,
+    tcp_port: u16,
+    tcp_v6_port: Option<u16>,
+    v4_rules: &[TproxyCidrRule],
+    v6_rules: &[TproxyCidrRule],
+) -> Result<(), String> {
+    disable_local_tproxy();
+
+    if !has_cmd("iptables") && has_cmd("nft") {
+        return enable_local_tproxy_nft(dns_port, tcp_port, tcp_v6_port, v4_rules, v6_rules);
+    }
+
+    let dns_p = dns_port.to_string();
+    let tcp_p = tcp_port.to_string();
+
+    if !run_iptables(&["-t", "nat", "-N", "ZXPROXY_OUT"]) {
+        return Err(
+            "创建 iptables 链 ZXPROXY_OUT 失败（需要 root 或 CAP_NET_ADMIN 权限）".to_string(),
+        );
+    }
+
+    // 1. Always bypass zxproxy's own outbound & upstream DNS traffic first
+    let mut ok = run_iptables(&[
+        "-t",
+        "nat",
+        "-A",
+        "ZXPROXY_OUT",
+        "-m",
+        "mark",
+        "--mark",
+        LOCAL_OUTBOUND_MARK_HEX,
+        "-j",
+        "RETURN",
+    ]);
+
+    // 2. Intercept local DNS (UDP/53, including 127.0.0.53) -> Fake-IP DNS
+    ok = ok
+        && run_iptables(&[
+            "-t",
+            "nat",
+            "-A",
+            "ZXPROXY_OUT",
+            "-p",
+            "udp",
+            "--dport",
+            "53",
+            "-j",
+            "REDIRECT",
+            "--to-ports",
+            &dns_p,
+        ]);
+
+    // 3. Bypass local/private/multicast TCP destinations so LAN & loopback traffic is untouched
+    if ok {
+        for cidr in [
+            "127.0.0.0/8",
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "169.254.0.0/16",
+            "224.0.0.0/4",
+        ] {
+            if !run_iptables(&[
+                "-t",
+                "nat",
+                "-A",
+                "ZXPROXY_OUT",
+                "-p",
+                "tcp",
+                "-d",
+                cidr,
+                "-j",
+                "RETURN",
+            ]) {
+                ok = false;
+                break;
+            }
+        }
+    }
+
+    // 4. Ordered IPv4 CIDR rules
+    if ok {
+        for r in v4_rules {
+            let step = if r.is_direct {
+                run_iptables(&[
+                    "-t",
+                    "nat",
+                    "-A",
+                    "ZXPROXY_OUT",
+                    "-p",
+                    "tcp",
+                    "-d",
+                    &r.cidr,
+                    "-j",
+                    "RETURN",
+                ])
+            } else {
+                run_iptables(&[
+                    "-t",
+                    "nat",
+                    "-A",
+                    "ZXPROXY_OUT",
+                    "-p",
+                    "tcp",
+                    "-d",
+                    &r.cidr,
+                    "-j",
+                    "REDIRECT",
+                    "--to-ports",
+                    &tcp_p,
+                ])
+            };
+            if !step {
+                ok = false;
+                break;
+            }
+        }
+    }
+
+    // 5. Fake-IP TCP -> transparent proxy port
+    ok =
+        ok && run_iptables(&[
+            "-t",
+            "nat",
+            "-A",
+            "ZXPROXY_OUT",
+            "-p",
+            "tcp",
+            "-d",
+            "198.19.240.0/20",
+            "-j",
+            "REDIRECT",
+            "--to-ports",
+            &tcp_p,
+        ]) && run_iptables(&["-t", "nat", "-I", "OUTPUT", "1", "-j", "ZXPROXY_OUT"]);
+
+    if !ok {
+        disable_local_tproxy();
+        return Err("写入本机 OUTPUT 透明代理规则失败，已自动回滚".to_string());
+    }
+
+    // Best-effort QUIC fallback on OUTPUT for proxied IPv4 CIDRs + Fake-IP range
+    if run_iptables(&["-N", "ZXPROXY_OUT_FWD"]) {
+        let _ = run_iptables(&[
+            "-A",
+            "ZXPROXY_OUT_FWD",
+            "-m",
+            "mark",
+            "--mark",
+            LOCAL_OUTBOUND_MARK_HEX,
+            "-j",
+            "RETURN",
+        ]);
+        for r in v4_rules {
+            let target = if r.is_direct { "RETURN" } else { "REJECT" };
+            let _ = run_iptables(&[
+                "-A",
+                "ZXPROXY_OUT_FWD",
+                "-p",
+                "udp",
+                "-d",
+                &r.cidr,
+                "--dport",
+                "443",
+                "-j",
+                target,
+            ]);
+        }
+        let _ = run_iptables(&[
+            "-A",
+            "ZXPROXY_OUT_FWD",
+            "-p",
+            "udp",
+            "-d",
+            "198.19.240.0/20",
+            "--dport",
+            "443",
+            "-j",
+            "REJECT",
+        ]);
+        let _ = run_iptables(&["-I", "OUTPUT", "1", "-j", "ZXPROXY_OUT_FWD"]);
+    }
+
+    // Best-effort IPv6 local transparent proxy
+    if let Some(v6_p_num) = tcp_v6_port {
+        if v6_rules.iter().any(|r| !r.is_direct)
+            && run_ip6tables(&["-t", "nat", "-N", "ZXPROXY_OUT"])
+        {
+            let v6_p = v6_p_num.to_string();
+            let mut v6_ok = run_ip6tables(&[
+                "-t",
+                "nat",
+                "-A",
+                "ZXPROXY_OUT",
+                "-m",
+                "mark",
+                "--mark",
+                LOCAL_OUTBOUND_MARK_HEX,
+                "-j",
+                "RETURN",
+            ]);
+            if v6_ok {
+                for r in v6_rules {
+                    let step = if r.is_direct {
+                        run_ip6tables(&[
+                            "-t",
+                            "nat",
+                            "-A",
+                            "ZXPROXY_OUT",
+                            "-p",
+                            "tcp",
+                            "-d",
+                            &r.cidr,
+                            "-j",
+                            "RETURN",
+                        ])
+                    } else {
+                        run_ip6tables(&[
+                            "-t",
+                            "nat",
+                            "-A",
+                            "ZXPROXY_OUT",
+                            "-p",
+                            "tcp",
+                            "-d",
+                            &r.cidr,
+                            "-j",
+                            "REDIRECT",
+                            "--to-ports",
+                            &v6_p,
+                        ])
+                    };
+                    if !step {
+                        v6_ok = false;
+                        break;
+                    }
+                }
+            }
+            if v6_ok && run_ip6tables(&["-t", "nat", "-I", "OUTPUT", "1", "-j", "ZXPROXY_OUT"]) {
+                if run_ip6tables(&["-N", "ZXPROXY_OUT_FWD"]) {
+                    let _ = run_ip6tables(&[
+                        "-A",
+                        "ZXPROXY_OUT_FWD",
+                        "-m",
+                        "mark",
+                        "--mark",
+                        LOCAL_OUTBOUND_MARK_HEX,
+                        "-j",
+                        "RETURN",
+                    ]);
+                    for r in v6_rules {
+                        let target = if r.is_direct { "RETURN" } else { "REJECT" };
+                        let _ = run_ip6tables(&[
+                            "-A",
+                            "ZXPROXY_OUT_FWD",
+                            "-p",
+                            "udp",
+                            "-d",
+                            &r.cidr,
+                            "--dport",
+                            "443",
+                            "-j",
+                            target,
+                        ]);
+                    }
+                    let _ = run_ip6tables(&["-I", "OUTPUT", "1", "-j", "ZXPROXY_OUT_FWD"]);
+                }
+            } else {
+                let _ = run_ip6tables(&["-t", "nat", "-F", "ZXPROXY_OUT"]);
+                let _ = run_ip6tables(&["-t", "nat", "-X", "ZXPROXY_OUT"]);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Install transparent proxy rules:
+/// - When `lan_if` is `Some(iface)`: gateway mode (`PREROUTING -i <iface>` + `FORWARD -i <iface>`),
+///   preserving 100% stock FFE hardware offload on routers.
+/// - When `lan_if` is `None`: generic Linux host mode (`OUTPUT` chain + `SO_MARK` bypass).
+pub fn enable_tproxy(
+    lan_if: Option<&str>,
+    dns_port: u16,
+    tcp_port: u16,
+    tcp_v6_port: Option<u16>,
+    v4_rules: &[TproxyCidrRule],
+    v6_rules: &[TproxyCidrRule],
+) -> Result<(), String> {
+    let Some(lan_if) = lan_if else {
+        return enable_local_tproxy(dns_port, tcp_port, tcp_v6_port, v4_rules, v6_rules);
+    };
+    disable_gateway_tproxy(lan_if);
 
     let dns_p = dns_port.to_string();
     let tcp_p = tcp_port.to_string();
@@ -318,7 +947,7 @@ pub fn enable_tproxy(
         ]);
 
     if !ok {
-        disable_tproxy(lan_if);
+        disable_gateway_tproxy(lan_if);
         return Err("写入 iptables 透明代理规则失败，已自动回滚".to_string());
     }
 
@@ -453,5 +1082,30 @@ mod tests {
         assert!(!is_lan_ipv4(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
         assert!(!is_lan_ipv4(IpAddr::V4(Ipv4Addr::new(100, 68, 96, 172))));
         assert!(!is_lan_ipv4(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)));
+    }
+
+    #[test]
+    fn test_detect_tproxy_lan_if_explicit_override() {
+        assert_eq!(detect_tproxy_lan_if(Some("eth1")).as_deref(), Some("eth1"));
+        assert_eq!(
+            detect_tproxy_lan_if(Some(" br-lan ")).as_deref(),
+            Some("br-lan")
+        );
+    }
+
+    #[test]
+    fn test_resolve_safe_dns_upstream() {
+        assert_eq!(
+            resolve_safe_dns_upstream("223.5.5.5:53", true),
+            "223.5.5.5:53".parse::<SocketAddr>().unwrap()
+        );
+        // In gateway mode, loopback is preserved as configured
+        assert_eq!(
+            resolve_safe_dns_upstream("127.0.0.1:53", false),
+            "127.0.0.1:53".parse::<SocketAddr>().unwrap()
+        );
+        // In local host mode, loopback stub must never be returned
+        let resolved = resolve_safe_dns_upstream("127.0.0.53:53", true);
+        assert!(!resolved.ip().is_loopback());
     }
 }
