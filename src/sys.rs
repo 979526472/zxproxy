@@ -307,6 +307,27 @@ pub fn raise_nofile_limit(target: u64) -> io::Result<u64> {
     }
 }
 
+/// Tune glibc's ptmalloc2 allocator on Linux to limit per-thread arena bloat and
+/// return freed temporary buffers (e.g. subscription imports, JSON responses) promptly.
+/// No-op on musl or non-Linux targets.
+pub fn tune_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 64 * 1024);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 64 * 1024);
+    }
+}
+
+/// Ask glibc to release free top-of-heap pages back to the kernel.
+/// No-op on musl or non-Linux targets.
+pub fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 /// Query Linux netfilter `SO_ORIGINAL_DST` on an accepted TCP stream (for iptables REDIRECT).
 pub fn get_original_dst_v4<T: AsRawFd>(sock: &T) -> io::Result<SocketAddrV4> {
     const SO_ORIGINAL_DST: libc::c_int = 80;

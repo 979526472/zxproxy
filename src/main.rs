@@ -92,6 +92,7 @@ fn parse_arg(args: &[String], flag: &str, default: &str) -> String {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    sys::tune_allocator();
     let args: Vec<String> = std::env::args().collect();
 
     // 1. Unlock dual-core CPU affinity (critical on SR7410 where dlspeed/dropbear pins CPU 0)
@@ -267,10 +268,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(2)
-                .clamp(2, 8)
+                .clamp(2, 4)
         });
+    sys::trim_heap();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
+        .max_blocking_threads(8)
+        .thread_stack_size(1024 * 1024)
         .enable_all()
         .build()?;
 
