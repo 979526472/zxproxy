@@ -6,6 +6,12 @@
 
 ---
 
+## 后台预览
+
+![ZXProxy 控制台首页](homepage.png)
+
+---
+
 ## 核心特性
 
 - **不伤硬件加速**：路由器上自动识别 LAN 网桥/网卡（`br0`、`br-lan` 等），仅劫持 DNS 与规则命中的 Fake-IP / CIDR 流量；**直连流量 100% 走原厂 NPU / FFE 硬件转发**。
@@ -73,10 +79,10 @@ sudo /opt/zxproxy/zxproxy.sh uninstall       # 停止、清规则并彻底卸载
 
 #### 已验证型号与特殊目录差异
 
-| 型号 | 安装目录 | 自启钩子 / 备注 |
-| :--- | :--- | :--- |
-| **中兴问天 BE7200 Pro+ (`SR7410`)** | `/Plugin/zxproxy` | 自动写入 `/Plugin/dlspeed_rt/dlspeed_monitor.sh` |
-| **中兴 AX5400 Pro+ (`SR6211`)** | `/status/zxproxy` | 无 `/Plugin` 分区，自动写入 `/owdptsplugin/bin/owdpts/start.sh` |
+| 型号                                | 安装目录          | 自启钩子 / 备注                                                 |
+| :---------------------------------- | :---------------- | :-------------------------------------------------------------- |
+| **中兴问天 BE7200 Pro+ (`SR7410`)** | `/Plugin/zxproxy` | 自动写入 `/Plugin/dlspeed_rt/dlspeed_monitor.sh`                |
+| **中兴 AX5400 Pro+ (`SR6211`)**     | `/status/zxproxy` | 无 `/Plugin` 分区，自动写入 `/owdptsplugin/bin/owdpts/start.sh` |
 
 > AP/桥接模式下不建议开启全局透明代理，建议使用后台开启 `:2334` 手动代理。
 
@@ -114,5 +120,7 @@ ssh sr7410 '/Plugin/zxproxy/zxproxy.sh start && /Plugin/zxproxy/zxproxy.sh statu
 
 ## 免责声明与协议
 
-- 本项目为业余开源项目，按“现状（AS IS）”提供，使用前请自行评估并遵守当地法律法规；与中兴（ZTE）及任何运营商均无关联。
+> [!WARNING]
+> **免责声明**：这是一个业余项目，风险自负，不提供任何担保。修改设备配置或开启底层权限可能违反厂商条款、运营商条款或当地法律法规。本项目不是商业产品，没有客服，也不提供任何担保；与中兴（ZTE）及任何运营商均无关联。操作前请自行备份原厂配置。
+
 - 基于 **[MIT License](https://opensource.org/licenses/MIT)** 开源。
