@@ -1835,13 +1835,25 @@ pub async fn run_transparent_proxy(listener: TcpListener, state: Arc<AppState>) 
     }
 }
 
+const MIXED_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn normalize_peer_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    }
+}
+
 /// Lightweight Mixed SOCKS5 + HTTP CONNECT proxy (e.g. :2334).
 pub async fn run_mixed_proxy(listener: TcpListener, state: Arc<AppState>) -> io::Result<()> {
     let listen_addr = listener.local_addr()?;
     eprintln!("[mixed] SOCKS5/HTTP proxy listener on {}", listen_addr);
 
     loop {
-        let (stream, peer) = match listener.accept().await {
+        let (stream, mut peer) = match listener.accept().await {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("[mixed] accept error: {}", e);
@@ -1849,10 +1861,12 @@ pub async fn run_mixed_proxy(listener: TcpListener, state: Arc<AppState>) -> io:
                 continue;
             }
         };
-        if !is_lan_ipv4(peer.ip()) {
+        let normalized_ip = normalize_peer_ip(peer.ip());
+        if !is_lan_ipv4(normalized_ip) {
             drop(stream);
             continue;
         }
+        peer.set_ip(normalized_ip);
         if state.active_conns.load(Ordering::Relaxed) >= MAX_ACTIVE_CONNS {
             drop(stream);
             continue;
@@ -1865,60 +1879,96 @@ pub async fn run_mixed_proxy(listener: TcpListener, state: Arc<AppState>) -> io:
     }
 }
 
+async fn read_http_proxy_head(
+    stream: &mut TcpStream,
+    first_byte: u8,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut buf = Vec::with_capacity(512);
+    buf.push(first_byte);
+    let mut tmp = [0u8; 1024];
+    loop {
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 8192 {
+            return Ok(Some(buf));
+        }
+    }
+}
+
 async fn handle_mixed_client(
     mut stream: TcpStream,
     peer: SocketAddr,
     state: Arc<AppState>,
 ) -> io::Result<()> {
     let mut first = [0u8; 1];
-    stream.read_exact(&mut first).await?;
+    tokio::time::timeout(MIXED_HANDSHAKE_TIMEOUT, stream.read_exact(&mut first))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "mixed handshake timeout"))??;
 
     if first[0] == 0x05 {
-        let mut nmethods = [0u8; 1];
-        stream.read_exact(&mut nmethods).await?;
-        let mut methods = vec![0u8; nmethods[0] as usize];
-        stream.read_exact(&mut methods).await?;
-        stream.write_all(&[0x05, 0x00]).await?;
+        let target = tokio::time::timeout(MIXED_HANDSHAKE_TIMEOUT, async {
+            let mut nmethods = [0u8; 1];
+            stream.read_exact(&mut nmethods).await?;
+            let n = nmethods[0] as usize;
+            let mut methods = [0u8; 255];
+            stream.read_exact(&mut methods[..n]).await?;
+            if !methods[..n].contains(&0x00) {
+                let _ = stream.write_all(&[0x05, 0xFF]).await;
+                return Ok(None);
+            }
+            stream.write_all(&[0x05, 0x00]).await?;
 
-        let mut hdr = [0u8; 4];
-        stream.read_exact(&mut hdr).await?;
-        if hdr[0] != 0x05 || hdr[1] != 0x01 {
-            stream
-                .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-                .await?;
-            return Ok(());
-        }
-        let target = match hdr[3] {
-            0x01 => {
-                let mut ip = [0u8; 4];
-                let mut port = [0u8; 2];
-                stream.read_exact(&mut ip).await?;
-                stream.read_exact(&mut port).await?;
-                TargetAddr::Ip(IpAddr::V4(Ipv4Addr::from(ip)), u16::from_be_bytes(port))
-            }
-            0x03 => {
-                let mut len = [0u8; 1];
-                stream.read_exact(&mut len).await?;
-                let mut host = vec![0u8; len[0] as usize];
-                let mut port = [0u8; 2];
-                stream.read_exact(&mut host).await?;
-                stream.read_exact(&mut port).await?;
-                let domain = String::from_utf8_lossy(&host).to_string();
-                TargetAddr::Domain(domain, u16::from_be_bytes(port))
-            }
-            0x04 => {
-                let mut ip = [0u8; 16];
-                let mut port = [0u8; 2];
-                stream.read_exact(&mut ip).await?;
-                stream.read_exact(&mut port).await?;
-                TargetAddr::Ip(IpAddr::V6(Ipv6Addr::from(ip)), u16::from_be_bytes(port))
-            }
-            _ => {
+            let mut hdr = [0u8; 4];
+            stream.read_exact(&mut hdr).await?;
+            if hdr[0] != 0x05 || hdr[1] != 0x01 {
                 stream
-                    .write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                     .await?;
-                return Ok(());
+                return Ok(None);
             }
+            let target = match hdr[3] {
+                0x01 => {
+                    let mut ip = [0u8; 4];
+                    let mut port = [0u8; 2];
+                    stream.read_exact(&mut ip).await?;
+                    stream.read_exact(&mut port).await?;
+                    TargetAddr::Ip(IpAddr::V4(Ipv4Addr::from(ip)), u16::from_be_bytes(port))
+                }
+                0x03 => {
+                    let mut len = [0u8; 1];
+                    stream.read_exact(&mut len).await?;
+                    let dlen = len[0] as usize;
+                    let mut host = [0u8; 255];
+                    let mut port = [0u8; 2];
+                    stream.read_exact(&mut host[..dlen]).await?;
+                    stream.read_exact(&mut port).await?;
+                    let domain = String::from_utf8_lossy(&host[..dlen]).to_string();
+                    TargetAddr::Domain(domain, u16::from_be_bytes(port))
+                }
+                0x04 => {
+                    let mut ip = [0u8; 16];
+                    let mut port = [0u8; 2];
+                    stream.read_exact(&mut ip).await?;
+                    stream.read_exact(&mut port).await?;
+                    TargetAddr::Ip(IpAddr::V6(Ipv6Addr::from(ip)), u16::from_be_bytes(port))
+                }
+                _ => {
+                    stream
+                        .write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await?;
+                    return Ok(None);
+                }
+            };
+            Ok::<Option<TargetAddr>, io::Error>(Some(target))
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "socks5 handshake timeout"))??;
+
+        let Some(target) = target else {
+            return Ok(());
         };
 
         stream
@@ -1926,18 +1976,15 @@ async fn handle_mixed_client(
             .await?;
         relay_target(stream, peer, target, "socks5", state).await;
     } else {
-        let mut buf = vec![first[0]];
-        let mut tmp = [0u8; 1024];
-        loop {
-            let n = stream.read(&mut tmp).await?;
-            if n == 0 {
-                return Ok(());
-            }
-            buf.extend_from_slice(&tmp[..n]);
-            if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 8192 {
-                break;
-            }
-        }
+        let Some(buf) = tokio::time::timeout(
+            MIXED_HANDSHAKE_TIMEOUT,
+            read_http_proxy_head(&mut stream, first[0]),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "http proxy header timeout"))??
+        else {
+            return Ok(());
+        };
         let text = String::from_utf8_lossy(&buf);
         let first_line = text.lines().next().unwrap_or("");
         let mut parts = first_line.split_whitespace();
@@ -1946,6 +1993,12 @@ async fn handle_mixed_client(
 
         if method.eq_ignore_ascii_case("CONNECT") {
             let (host, port) = parse_host_port(uri, 443);
+            if host.is_empty() {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                return Ok(());
+            }
             let target = host_to_target(host, port);
             stream
                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -1957,6 +2010,12 @@ async fn handle_mixed_client(
                 None => (rest, "/"),
             };
             let (host, port) = parse_host_port(authority, 80);
+            if host.is_empty() {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                return Ok(());
+            }
             let target = host_to_target(host, port);
             let mut rebuilt = format!("{} {} HTTP/1.1\r\n", method, path);
             if let Some(pos) = text.find("\r\n") {
@@ -1985,6 +2044,9 @@ async fn handle_mixed_client(
                             copy_bidirectional_with_sizes(&mut counted, &mut out, 4096, 4096).await;
                     } else {
                         state.failed_conns.fetch_add(1, Ordering::Relaxed);
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                            .await;
                     }
                 }
                 Ok(RouteDecision::Proxy(node, group)) => {
@@ -2006,10 +2068,16 @@ async fn handle_mixed_client(
                             copy_bidirectional_with_sizes(&mut counted, &mut out, 4096, 4096).await;
                     } else {
                         state.failed_conns.fetch_add(1, Ordering::Relaxed);
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                            .await;
                     }
                 }
                 Err(_) => {
                     state.failed_conns.fetch_add(1, Ordering::Relaxed);
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                        .await;
                 }
             }
             state.active_conns.fetch_sub(1, Ordering::Relaxed);
@@ -2019,6 +2087,20 @@ async fn handle_mixed_client(
 }
 
 fn parse_host_port(s: &str, default_port: u16) -> (&str, u16) {
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            let host = &rest[..end];
+            if let Some(port_str) = rest[end + 1..].strip_prefix(':') {
+                if let Ok(p) = port_str.parse::<u16>() {
+                    return (host, p);
+                }
+            }
+            return (host, default_port);
+        }
+    }
+    if s.parse::<std::net::Ipv6Addr>().is_ok() {
+        return (s, default_port);
+    }
     if let Some(idx) = s.rfind(':') {
         if let Ok(p) = s[idx + 1..].parse::<u16>() {
             return (&s[..idx], p);
@@ -3145,5 +3227,109 @@ mod tests {
         g.group_mode = "static".into();
         g.speedtest_target = "cloudflare".into();
         assert_eq!(effective_group_speedtest_target(&g, "google"), "google");
+    }
+
+    #[test]
+    fn test_parse_host_port_and_normalize_peer_ip() {
+        assert_eq!(
+            parse_host_port("example.com:8443", 443),
+            ("example.com", 8443)
+        );
+        assert_eq!(parse_host_port("example.com", 443), ("example.com", 443));
+        assert_eq!(parse_host_port("1.2.3.4:8080", 80), ("1.2.3.4", 8080));
+        assert_eq!(
+            parse_host_port("[2001:db8::1]:443", 80),
+            ("2001:db8::1", 443)
+        );
+        assert_eq!(parse_host_port("[2001:db8::1]", 443), ("2001:db8::1", 443));
+        assert_eq!(parse_host_port("2001:db8::1", 443), ("2001:db8::1", 443));
+
+        let mapped: IpAddr = "::ffff:192.168.1.50".parse().unwrap();
+        assert_eq!(
+            normalize_peer_ip(mapped),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50))
+        );
+        assert!(is_lan_ipv4(normalize_peer_ip(mapped)));
+    }
+
+    #[tokio::test]
+    async fn test_mixed_proxy_socks5_and_http_connect_local_roundtrip() {
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = echo_listener.accept().await {
+                let mut buf = [0u8; 4];
+                if s.read_exact(&mut buf).await.is_ok() {
+                    let _ = s.write_all(&buf).await;
+                }
+            }
+        });
+
+        let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 64));
+        let rules = Arc::new(DomainRules::new(vec![]));
+        let state = Arc::new(AppState::new(
+            vec![],
+            vec![],
+            vec![],
+            None,
+            String::new(),
+            pool,
+            rules,
+            String::new(),
+            15353,
+            12345,
+            0,
+            None,
+        ));
+
+        let mixed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mixed_addr = mixed_listener.local_addr().unwrap();
+        let st = Arc::clone(&state);
+        let server = tokio::spawn(async move {
+            let _ = run_mixed_proxy(mixed_listener, st).await;
+        });
+
+        // 1. SOCKS5 unsupported auth method -> 0x05 0xFF
+        let mut s_bad = TcpStream::connect(mixed_addr).await.unwrap();
+        s_bad.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
+        let mut resp = [0u8; 2];
+        s_bad.read_exact(&mut resp).await.unwrap();
+        assert_eq!(resp, [0x05, 0xFF]);
+
+        // 2. HTTP CONNECT with empty host -> 400 Bad Request
+        let mut h_bad = TcpStream::connect(mixed_addr).await.unwrap();
+        h_bad
+            .write_all(b"CONNECT :443 HTTP/1.1\r\nHost: :443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut h_buf = [0u8; 64];
+        let n = h_bad.read(&mut h_buf).await.unwrap();
+        assert!(std::str::from_utf8(&h_buf[..n])
+            .unwrap()
+            .starts_with("HTTP/1.1 400"));
+
+        // 3. SOCKS5 no-auth IPv4 connect & echo roundtrip
+        let mut s_ok = TcpStream::connect(mixed_addr).await.unwrap();
+        s_ok.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut auth = [0u8; 2];
+        s_ok.read_exact(&mut auth).await.unwrap();
+        assert_eq!(auth, [0x05, 0x00]);
+        let IpAddr::V4(ip4) = echo_addr.ip() else {
+            unreachable!();
+        };
+        let port_be = echo_addr.port().to_be_bytes();
+        let mut req = vec![0x05, 0x01, 0x00, 0x01];
+        req.extend_from_slice(&ip4.octets());
+        req.extend_from_slice(&port_be);
+        s_ok.write_all(&req).await.unwrap();
+        let mut rep = [0u8; 10];
+        s_ok.read_exact(&mut rep).await.unwrap();
+        assert_eq!(rep[..2], [0x05, 0x00]);
+        s_ok.write_all(b"ping").await.unwrap();
+        let mut pong = [0u8; 4];
+        s_ok.read_exact(&mut pong).await.unwrap();
+        assert_eq!(&pong, b"ping");
+
+        server.abort();
     }
 }

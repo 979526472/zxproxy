@@ -310,10 +310,22 @@ window.addEventListener('pagehide', () => {
 function renderHeader(s) {
   const host = window.location.hostname || '192.168.0.1';
   const port = s.mixed_port || 2334;
+  const listenIp = s.mixed_listen_ip || '0.0.0.0';
+  const isWildcard = listenIp === '0.0.0.0' || listenIp === '::';
+  const isLoopbackHost = host === '127.0.0.1' || host === 'localhost' || host === '::1';
   const mixedEl = document.getElementById('mixed-entry');
   const mixedBtn = document.getElementById('mixed-btn');
   if (mixedEl) {
-    mixedEl.textContent = s.mixed_enabled ? (host + ':' + port) : (':' + port + ' 已关闭');
+    if (s.mixed_enabled) {
+      const displayHost = (isWildcard && isLoopbackHost) ? listenIp : host;
+      mixedEl.textContent = displayHost + ':' + port;
+      mixedEl.title = isWildcard
+        ? ('已监听 ' + listenIp + ':' + port + '（内网设备可填路由器/主机局域网 IP:' + port + '）')
+        : ('仅监听 ' + listenIp + ':' + port);
+    } else {
+      mixedEl.textContent = ':' + port + ' 已关闭';
+      mixedEl.title = '混合代理未开启';
+    }
   }
   if (mixedBtn) {
     mixedBtn.textContent = s.mixed_enabled ? '关闭' : '开启';
@@ -582,9 +594,8 @@ function bootPage(onStatusUpdate, canPollFn = null, statusUrlFn = null) {
   STATUS_URL_FN = statusUrlFn;
   POLL_MS = getPollMs();
   syncPollSelect();
-  const host = window.location.hostname || '192.168.0.1';
   const mixedEl = document.getElementById('mixed-entry');
-  if (mixedEl) mixedEl.textContent = host + ':2334';
+  if (mixedEl) mixedEl.textContent = ':2334';
   refreshStatus().finally(scheduleNextPoll);
 }
 

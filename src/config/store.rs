@@ -278,4 +278,16 @@ mod tests {
         assert!(load_singbox_config_or_empty(&path).is_err());
         let _ = fs::remove_file(&path);
     }
+
+    #[test]
+    fn test_saved_state_mixed_enabled_defaults_false_and_preserves_true() {
+        let omitted = r#"{"active_node_tag":"N1","nodes":[],"groups":[]}"#;
+        let parsed: SavedState = serde_json::from_str(omitted).unwrap();
+        assert!(!parsed.mixed_enabled);
+
+        let explicit_true =
+            r#"{"active_node_tag":"N1","nodes":[],"groups":[],"mixed_enabled":true}"#;
+        let parsed_true: SavedState = serde_json::from_str(explicit_true).unwrap();
+        assert!(parsed_true.mixed_enabled);
+    }
 }
