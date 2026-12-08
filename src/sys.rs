@@ -238,14 +238,10 @@ pub fn detect_tproxy_lan_if(cli_lan_if: Option<&str>) -> Option<String> {
     auto_detect_router_lan_if()
 }
 
-/// Avoid forwarding DNS to a local loopback stub (such as `127.0.0.53:53`) in host mode,
-/// where the stub's own upstream queries might lack `SO_MARK` and loop back into `OUTPUT`.
-pub fn resolve_safe_dns_upstream(configured: &str, is_local_host: bool) -> SocketAddr {
-    let fallback: SocketAddr = "119.29.29.29:53".parse().unwrap();
-    let parsed = configured.parse::<SocketAddr>().unwrap_or(fallback);
-    if !is_local_host || !parsed.ip().is_loopback() {
-        return parsed;
-    }
+pub const DEFAULT_DNS_UPSTREAM: &str = "119.29.29.29:53";
+
+/// Read the first non-loopback IPv4 nameserver from the host's resolv.conf files.
+pub fn read_host_resolv_ipv4_dns() -> Option<SocketAddr> {
     for resolv_path in ["/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"] {
         if let Ok(content) = std::fs::read_to_string(resolv_path) {
             for line in content.lines() {
@@ -253,14 +249,33 @@ pub fn resolve_safe_dns_upstream(configured: &str, is_local_host: bool) -> Socke
                 if let Some(rest) = line.strip_prefix("nameserver") {
                     if let Ok(ip) = rest.trim().parse::<IpAddr>() {
                         if !ip.is_loopback() && ip.is_ipv4() {
-                            return SocketAddr::new(ip, 53);
+                            return Some(SocketAddr::new(ip, 53));
                         }
                     }
                 }
             }
         }
     }
-    fallback
+    None
+}
+
+/// Choose a safe DNS upstream address.
+///
+/// In generic Linux host mode (`is_local_host == true`), if the configured upstream is a
+/// loopback stub (such as `127.0.0.53:53`) or just the built-in default (`119.29.29.29:53`),
+/// prefer the host's actual non-loopback IPv4 DNS from `/etc/resolv.conf` (so intranet/LAN
+/// domains continue to resolve via local DNS), falling back to `119.29.29.29:53`.
+pub fn resolve_safe_dns_upstream(configured: &str, is_local_host: bool) -> SocketAddr {
+    let fallback: SocketAddr = DEFAULT_DNS_UPSTREAM.parse().unwrap();
+    let trimmed = configured.trim();
+    let parsed = trimmed.parse::<SocketAddr>().unwrap_or(fallback);
+    if !is_local_host {
+        return parsed;
+    }
+    if parsed.ip().is_loopback() || trimmed.is_empty() || trimmed == DEFAULT_DNS_UPSTREAM {
+        return read_host_resolv_ipv4_dns().unwrap_or(fallback);
+    }
+    parsed
 }
 
 /// Unlock CPU affinity so the process can utilize all online cores (0..num_cpus),
@@ -304,6 +319,27 @@ pub fn raise_nofile_limit(target: u64) -> io::Result<u64> {
             return Err(io::Error::last_os_error());
         }
         Ok(new_cur)
+    }
+}
+
+/// Tune glibc's ptmalloc2 allocator on Linux to limit per-thread arena bloat and
+/// return freed temporary buffers (e.g. subscription imports, JSON responses) promptly.
+/// No-op on musl or non-Linux targets.
+pub fn tune_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 64 * 1024);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 64 * 1024);
+    }
+}
+
+/// Ask glibc to release free top-of-heap pages back to the kernel.
+/// No-op on musl or non-Linux targets.
+pub fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 
@@ -500,6 +536,10 @@ fn disable_gateway_tproxy(lan_if: &str) {
         while run_iptables_cmd(bin, &["-D", "FORWARD", "-i", lan_if, "-j", "ZXPROXY_FWD"]) {}
         let _ = run_iptables_cmd(bin, &["-F", "ZXPROXY_FWD"]);
         let _ = run_iptables_cmd(bin, &["-X", "ZXPROXY_FWD"]);
+
+        while run_iptables_cmd(bin, &["-D", "INPUT", "-i", lan_if, "-j", "ZXPROXY_IN"]) {}
+        let _ = run_iptables_cmd(bin, &["-F", "ZXPROXY_IN"]);
+        let _ = run_iptables_cmd(bin, &["-X", "ZXPROXY_IN"]);
     }
     // Legacy single-rule cleanup for smooth upgrades
     while run_iptables(&[
@@ -561,13 +601,13 @@ pub fn cleanup_all_tproxy(lan_if: Option<&str>) {
     }
 }
 
-fn enable_local_tproxy_nft(
+fn build_local_nftables_script(
     dns_port: u16,
     tcp_port: u16,
     tcp_v6_port: Option<u16>,
     v4_rules: &[TproxyCidrRule],
     v6_rules: &[TproxyCidrRule],
-) -> Result<(), String> {
+) -> String {
     let mut s = String::new();
     s.push_str("table inet zxproxy {\n");
     s.push_str("  chain output_nat {\n");
@@ -636,6 +676,17 @@ fn enable_local_tproxy_nft(
     }
     s.push_str("  }\n");
     s.push_str("}\n");
+    s
+}
+
+fn enable_local_tproxy_nft(
+    dns_port: u16,
+    tcp_port: u16,
+    tcp_v6_port: Option<u16>,
+    v4_rules: &[TproxyCidrRule],
+    v6_rules: &[TproxyCidrRule],
+) -> Result<(), String> {
+    let s = build_local_nftables_script(dns_port, tcp_port, tcp_v6_port, v4_rules, v6_rules);
 
     if !run_nft_script(&s) {
         disable_local_tproxy();
@@ -831,7 +882,9 @@ fn enable_local_tproxy(
         let _ = run_iptables(&["-I", "OUTPUT", "1", "-j", "ZXPROXY_OUT_FWD"]);
     }
 
-    // Best-effort IPv6 local transparent proxy
+    // Best-effort IPv6 local transparent proxy + IPv6 DNS (UDP/53) rejection so dual-stack
+    // hosts always route DNS through local IPv4 Fake-IP DNS instead of leaking AAAA/real IPs.
+    let mut v6_nat_active = false;
     if let Some(v6_p_num) = tcp_v6_port {
         if v6_rules.iter().any(|r| !r.is_direct)
             && run_ip6tables(&["-t", "nat", "-N", "ZXPROXY_OUT"])
@@ -887,39 +940,52 @@ fn enable_local_tproxy(
                 }
             }
             if v6_ok && run_ip6tables(&["-t", "nat", "-I", "OUTPUT", "1", "-j", "ZXPROXY_OUT"]) {
-                if run_ip6tables(&["-N", "ZXPROXY_OUT_FWD"]) {
-                    let _ = run_ip6tables(&[
-                        "-A",
-                        "ZXPROXY_OUT_FWD",
-                        "-m",
-                        "mark",
-                        "--mark",
-                        LOCAL_OUTBOUND_MARK_HEX,
-                        "-j",
-                        "RETURN",
-                    ]);
-                    for r in v6_rules {
-                        let target = if r.is_direct { "RETURN" } else { "REJECT" };
-                        let _ = run_ip6tables(&[
-                            "-A",
-                            "ZXPROXY_OUT_FWD",
-                            "-p",
-                            "udp",
-                            "-d",
-                            &r.cidr,
-                            "--dport",
-                            "443",
-                            "-j",
-                            target,
-                        ]);
-                    }
-                    let _ = run_ip6tables(&["-I", "OUTPUT", "1", "-j", "ZXPROXY_OUT_FWD"]);
-                }
+                v6_nat_active = true;
             } else {
                 let _ = run_ip6tables(&["-t", "nat", "-F", "ZXPROXY_OUT"]);
                 let _ = run_ip6tables(&["-t", "nat", "-X", "ZXPROXY_OUT"]);
             }
         }
+    }
+    if run_ip6tables(&["-N", "ZXPROXY_OUT_FWD"]) {
+        let _ = run_ip6tables(&[
+            "-A",
+            "ZXPROXY_OUT_FWD",
+            "-m",
+            "mark",
+            "--mark",
+            LOCAL_OUTBOUND_MARK_HEX,
+            "-j",
+            "RETURN",
+        ]);
+        let _ = run_ip6tables(&[
+            "-A",
+            "ZXPROXY_OUT_FWD",
+            "-p",
+            "udp",
+            "--dport",
+            "53",
+            "-j",
+            "REJECT",
+        ]);
+        if v6_nat_active {
+            for r in v6_rules {
+                let target = if r.is_direct { "RETURN" } else { "REJECT" };
+                let _ = run_ip6tables(&[
+                    "-A",
+                    "ZXPROXY_OUT_FWD",
+                    "-p",
+                    "udp",
+                    "-d",
+                    &r.cidr,
+                    "--dport",
+                    "443",
+                    "-j",
+                    target,
+                ]);
+            }
+        }
+        let _ = run_ip6tables(&["-I", "OUTPUT", "1", "-j", "ZXPROXY_OUT_FWD"]);
     }
 
     Ok(())
@@ -1068,6 +1134,7 @@ pub fn enable_tproxy(
     }
 
     // Best-effort IPv6 transparent proxy (only installed when at least one non-direct IPv6 rule exists)
+    let mut v6_nat_active = false;
     if let Some(v6_p_num) = tcp_v6_port {
         if v6_rules.iter().any(|r| !r.is_direct) && run_ip6tables(&["-t", "nat", "-N", "ZXPROXY"]) {
             let v6_p = v6_p_num.to_string();
@@ -1111,30 +1178,59 @@ pub fn enable_tproxy(
                     "ZXPROXY",
                 ])
             {
-                if run_ip6tables(&["-N", "ZXPROXY_FWD"]) {
-                    for r in v6_rules {
-                        let target = if r.is_direct { "RETURN" } else { "REJECT" };
-                        let _ = run_ip6tables(&[
-                            "-A",
-                            "ZXPROXY_FWD",
-                            "-p",
-                            "udp",
-                            "-d",
-                            &r.cidr,
-                            "--dport",
-                            "443",
-                            "-j",
-                            target,
-                        ]);
-                    }
-                    let _ =
-                        run_ip6tables(&["-I", "FORWARD", "1", "-i", lan_if, "-j", "ZXPROXY_FWD"]);
-                }
+                v6_nat_active = true;
             } else {
                 let _ = run_ip6tables(&["-t", "nat", "-F", "ZXPROXY"]);
                 let _ = run_ip6tables(&["-t", "nat", "-X", "ZXPROXY"]);
             }
         }
+    }
+
+    // Best-effort IPv6 DNS (UDP/53) rejection on LAN INPUT & FORWARD so dual-stack LAN clients
+    // fall back to IPv4 DNS (redirected to ZXProxy Fake-IP DNS) instead of leaking AAAA/real IPs.
+    // On IPv4-only routers where ip6tables is unavailable, these calls are harmless no-ops.
+    if run_ip6tables(&["-N", "ZXPROXY_IN"]) {
+        let _ = run_ip6tables(&[
+            "-A",
+            "ZXPROXY_IN",
+            "-p",
+            "udp",
+            "--dport",
+            "53",
+            "-j",
+            "REJECT",
+        ]);
+        let _ = run_ip6tables(&["-I", "INPUT", "1", "-i", lan_if, "-j", "ZXPROXY_IN"]);
+    }
+    if run_ip6tables(&["-N", "ZXPROXY_FWD"]) {
+        let _ = run_ip6tables(&[
+            "-A",
+            "ZXPROXY_FWD",
+            "-p",
+            "udp",
+            "--dport",
+            "53",
+            "-j",
+            "REJECT",
+        ]);
+        if v6_nat_active {
+            for r in v6_rules {
+                let target = if r.is_direct { "RETURN" } else { "REJECT" };
+                let _ = run_ip6tables(&[
+                    "-A",
+                    "ZXPROXY_FWD",
+                    "-p",
+                    "udp",
+                    "-d",
+                    &r.cidr,
+                    "--dport",
+                    "443",
+                    "-j",
+                    target,
+                ]);
+            }
+        }
+        let _ = run_ip6tables(&["-I", "FORWARD", "1", "-i", lan_if, "-j", "ZXPROXY_FWD"]);
     }
     Ok(())
 }
@@ -1177,6 +1273,14 @@ mod tests {
         // In local host mode, loopback stub must never be returned
         let resolved = resolve_safe_dns_upstream("127.0.0.53:53", true);
         assert!(!resolved.ip().is_loopback());
+        // In local host mode, default upstream should prefer host resolv.conf if present
+        let resolved_default = resolve_safe_dns_upstream(DEFAULT_DNS_UPSTREAM, true);
+        assert!(!resolved_default.ip().is_loopback());
+        // In gateway mode, default upstream is preserved as-is
+        assert_eq!(
+            resolve_safe_dns_upstream(DEFAULT_DNS_UPSTREAM, false),
+            DEFAULT_DNS_UPSTREAM.parse::<SocketAddr>().unwrap()
+        );
     }
 
     #[test]
@@ -1194,5 +1298,22 @@ mod tests {
                 "/sys/class/net/lo"
             )));
         }
+    }
+
+    #[test]
+    fn test_build_nftables_script_blocks_ipv6_dns_and_fakeip_quic() {
+        let v4 = vec![TproxyCidrRule {
+            cidr: "10.0.0.0/8".into(),
+            is_direct: true,
+        }];
+        let v6 = vec![TproxyCidrRule {
+            cidr: "2001:db8::/32".into(),
+            is_direct: false,
+        }];
+        let script = build_local_nftables_script(15353, 12345, Some(12346), &v4, &v6);
+        assert!(script.contains("meta nfproto ipv4 udp dport 53 redirect to :15353"));
+        assert!(script.contains("meta nfproto ipv6 udp dport 53 reject"));
+        assert!(script.contains("ip daddr 198.19.240.0/20 udp dport 443 reject"));
+        assert!(script.contains("ip6 daddr 2001:db8::/32 udp dport 443 reject"));
     }
 }

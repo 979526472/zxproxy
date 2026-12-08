@@ -92,6 +92,7 @@ fn parse_arg(args: &[String], flag: &str, default: &str) -> String {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    sys::tune_allocator();
     let args: Vec<String> = std::env::args().collect();
 
     // 1. Unlock dual-core CPU affinity (critical on SR7410 where dlspeed/dropbear pins CPU 0)
@@ -266,11 +267,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| {
             std::thread::available_parallelism()
                 .map(|n| n.get())
-                .unwrap_or(2)
-                .clamp(2, 8)
+                .unwrap_or(1)
+                .max(1)
         });
+    sys::trim_heap();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
+        .max_blocking_threads(8)
+        .thread_stack_size(1024 * 1024)
         .enable_all()
         .build()?;
 
@@ -336,9 +340,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let is_local_host = state.tproxy_lan_if().is_none();
+        let auto_host_dns = is_local_host
+            && (raw_dns_upstream.trim().is_empty()
+                || raw_dns_upstream.trim() == sys::DEFAULT_DNS_UPSTREAM
+                || raw_dns_upstream
+                    .trim()
+                    .parse::<SocketAddr>()
+                    .map(|a| a.ip().is_loopback())
+                    .unwrap_or(true));
         let dns_task = tokio::spawn(async move {
-            if let Err(e) =
-                dns::run_dns_server(dns_sock, dns_upstream, pool, rules, is_local_host).await
+            if let Err(e) = dns::run_dns_server(
+                dns_sock,
+                dns_upstream,
+                pool,
+                rules,
+                is_local_host,
+                auto_host_dns,
+            )
+            .await
             {
                 eprintln!("[dns] fatal: {}", e);
             }

@@ -281,15 +281,26 @@ function scheduleNextPoll() {
     scheduleNextPoll();
   }, POLL_MS);
 }
+let LAST_IMMEDIATE_REFRESH_AT = 0;
+function triggerImmediateRefresh() {
+  if (!APP_BOOTED || document.hidden) return;
+  const now = Date.now();
+  if (now - LAST_IMMEDIATE_REFRESH_AT < 300) return;
+  LAST_IMMEDIATE_REFRESH_AT = now;
+  const canPoll = !CAN_POLL_FN || CAN_POLL_FN();
+  if (canPoll) refreshStatus().finally(scheduleNextPoll);
+  else scheduleNextPoll();
+}
 document.addEventListener('visibilitychange', () => {
   if (!APP_BOOTED) return;
   if (document.hidden) {
     stopPolling();
   } else {
-    const canPoll = !CAN_POLL_FN || CAN_POLL_FN();
-    if (canPoll) refreshStatus();
-    scheduleNextPoll();
+    triggerImmediateRefresh();
   }
+});
+window.addEventListener('focus', () => {
+  triggerImmediateRefresh();
 });
 window.addEventListener('pagehide', () => {
   APP_BOOTED = false;
@@ -299,10 +310,25 @@ window.addEventListener('pagehide', () => {
 function renderHeader(s) {
   const host = window.location.hostname || '192.168.0.1';
   const port = s.mixed_port || 2334;
+  const listenIp = s.mixed_listen_ip || '0.0.0.0';
+  const isWildcard = listenIp === '0.0.0.0' || listenIp === '::';
+  const isLoopbackHost = host === '127.0.0.1' || host === 'localhost' || host === '::1';
   const mixedEl = document.getElementById('mixed-entry');
   const mixedBtn = document.getElementById('mixed-btn');
   if (mixedEl) {
-    mixedEl.textContent = s.mixed_enabled ? (host + ':' + port) : (':' + port + ' 已关闭');
+    if (s.mixed_enabled) {
+      const displayHost = (isWildcard && isLoopbackHost) ? listenIp : host;
+      const scopeTag = isWildcard ? ' (内网可用)' : ' (仅本机)';
+      mixedEl.textContent = displayHost + ':' + port + scopeTag;
+      mixedEl.title = isWildcard
+        ? ('已监听 ' + listenIp + ':' + port + '，内网所有设备可填写路由器/主机局域网 IP:' + port + ' 使用')
+        : ('仅监听 ' + listenIp + ':' + port);
+    } else {
+      mixedEl.textContent = listenIp + ':' + port + ' 已关闭';
+      mixedEl.title = isWildcard
+        ? ('开启后将监听 ' + listenIp + ':' + port + '（内网所有设备可用）')
+        : ('开启后将监听 ' + listenIp + ':' + port);
+    }
   }
   if (mixedBtn) {
     mixedBtn.textContent = s.mixed_enabled ? '关闭' : '开启';
@@ -346,8 +372,19 @@ async function toggleTproxy() {
     const next = !STATE.tproxy_enabled;
     await api('/api/tproxy', {method:'POST', body: JSON.stringify({enabled: next})});
     toast(next ? '透明代理已开启' : '透明代理已关闭');
-    refreshStatus();
+    await refreshStatus();
+    if (next) scheduleBurstStatusRefresh();
   } catch (e) { toast(e.message, 'err'); }
+}
+
+function scheduleBurstStatusRefresh() {
+  [1000, 2500].forEach(delay => {
+    setTimeout(() => {
+      if (!APP_BOOTED || document.hidden) return;
+      const canPoll = !CAN_POLL_FN || CAN_POLL_FN();
+      if (canPoll) refreshStatus();
+    }, delay);
+  });
 }
 
 async function toggleMixed() {
@@ -355,7 +392,8 @@ async function toggleMixed() {
     const next = !STATE.mixed_enabled;
     await api('/api/mixed', {method:'POST', body: JSON.stringify({enabled: next})});
     toast(next ? '混合代理已开启' : '混合代理已关闭');
-    refreshStatus();
+    await refreshStatus();
+    if (next) scheduleBurstStatusRefresh();
   } catch (e) { toast(e.message, 'err'); }
 }
 
@@ -571,9 +609,8 @@ function bootPage(onStatusUpdate, canPollFn = null, statusUrlFn = null) {
   STATUS_URL_FN = statusUrlFn;
   POLL_MS = getPollMs();
   syncPollSelect();
-  const host = window.location.hostname || '192.168.0.1';
   const mixedEl = document.getElementById('mixed-entry');
-  if (mixedEl) mixedEl.textContent = host + ':2334';
+  if (mixedEl) mixedEl.textContent = '0.0.0.0:2334';
   refreshStatus().finally(scheduleNextPoll);
 }
 

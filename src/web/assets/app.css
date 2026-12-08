@@ -37,12 +37,15 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
 button,input,select,textarea{font-family:inherit;font-size:13px;color:var(--text);}
 button{cursor:pointer;border:none;border-radius:8px;padding:8px 14px;font-weight:500;transition:all .15s ease;display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap;}
 button:disabled{opacity:.5;cursor:not-allowed;}
-button.pri{background:var(--accent);color:#fff;}button.pri:hover:not(:disabled){background:var(--accent2);}
+button.pri{background:var(--accent);color:#fff;border:1px solid var(--accent);}button.pri:hover:not(:disabled){background:var(--accent2);border-color:var(--accent2);}
 button.sec{background:var(--card2);color:var(--text);border:1px solid var(--border);}button.sec:hover:not(:disabled){border-color:var(--accent);color:var(--accent);}
 button.ok{background:var(--ok-bg);color:var(--ok-text);border:1px solid var(--ok-border);}button.ok:hover:not(:disabled){filter:brightness(.95);}
 button.warn{background:var(--warn-bg);color:var(--warn-text);border:1px solid var(--warn-border);}button.warn:hover:not(:disabled){filter:brightness(.95);}
 button.danger{background:var(--err-bg);color:var(--err-text);border:1px solid var(--err-border);}button.danger:hover:not(:disabled){filter:brightness(.95);}
-button.sm{padding:5px 10px;font-size:12px;border-radius:6px;}
+button.sm{height:28px;padding:0 10px;font-size:12px;border-radius:6px;line-height:1;box-sizing:border-box;}
+select.ctrl-sm{width:auto;height:28px;padding:0 8px;font-size:12px;font-weight:500;border-radius:6px;background:var(--card2);color:var(--text);border:1px solid var(--border);line-height:1;box-sizing:border-box;cursor:pointer;}
+select.ctrl-sm:hover{border-color:var(--accent);color:var(--accent);}
+.card-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
 a.btn-link{display:inline-flex;align-items:center;justify-content:center;gap:5px;padding:5px 10px;font-size:12px;font-weight:500;border-radius:6px;background:var(--card2);color:var(--text);border:1px solid var(--border);transition:all .15s ease;white-space:nowrap;}
 a.btn-link:hover{border-color:var(--accent);color:var(--accent);}
 a.btn-link.pri-link{background:var(--accent);color:#fff;border-color:var(--accent);padding:8px 14px;font-size:13px;border-radius:8px;}

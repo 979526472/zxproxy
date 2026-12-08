@@ -90,18 +90,21 @@ cleanup_tproxy() {
     if command -v iptables >/dev/null 2>&1; then
         for bin in iptables ip6tables; do
             command -v "$bin" >/dev/null 2>&1 || continue
-            # Fast-path: only scan interfaces if ZXPROXY/ZXPROXY_FWD chains actually exist
-            if $bin -t nat -L ZXPROXY -n >/dev/null 2>&1 || $bin -L ZXPROXY_FWD -n >/dev/null 2>&1; then
+            # Fast-path: only scan interfaces if ZXPROXY/ZXPROXY_FWD/ZXPROXY_IN chains actually exist
+            if $bin -t nat -L ZXPROXY -n >/dev/null 2>&1 || $bin -L ZXPROXY_FWD -n >/dev/null 2>&1 || $bin -L ZXPROXY_IN -n >/dev/null 2>&1; then
                 for iface_path in /sys/class/net/*; do
                     iface=${iface_path##*/}
                     [ "$iface" = "lo" ] && continue
                     while $bin -t nat -D PREROUTING -i "$iface" -j ZXPROXY 2>/dev/null; do :; done
                     while $bin -D FORWARD -i "$iface" -j ZXPROXY_FWD 2>/dev/null; do :; done
+                    while $bin -D INPUT -i "$iface" -j ZXPROXY_IN 2>/dev/null; do :; done
                 done
                 $bin -t nat -F ZXPROXY 2>/dev/null
                 $bin -t nat -X ZXPROXY 2>/dev/null
                 $bin -F ZXPROXY_FWD 2>/dev/null
                 $bin -X ZXPROXY_FWD 2>/dev/null
+                $bin -F ZXPROXY_IN 2>/dev/null
+                $bin -X ZXPROXY_IN 2>/dev/null
             fi
             if $bin -t nat -L ZXPROXY_OUT -n >/dev/null 2>&1; then
                 while $bin -t nat -D OUTPUT -j ZXPROXY_OUT 2>/dev/null; do :; done

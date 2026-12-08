@@ -100,21 +100,21 @@
   <div class="card">
     <div class="card-head">
       <div class="card-title">📜 近期连接日志 <span class="badge" id="recent-conns-count">0</span> <span class="badge ok" id="logs-capture-badge">实时捕获中</span></div>
-      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-        <select id="conn-limit-sel" onchange="onConnLimitChange(this.value)" title="显示与捕获的近期连接日志条数上限" style="width:auto;padding:4px 8px;font-size:12px;border-radius:6px;">
+      <div class="card-actions">
+        <select id="conn-limit-sel" class="ctrl-sm" onchange="onConnLimitChange(this.value)" title="显示与捕获的近期连接日志条数上限">
           <option value="10">10 条</option>
           <option value="20">20 条</option>
           <option value="50">50 条</option>
           <option value="100" selected>100 条</option>
         </select>
-        <button type="button" class="sm sec" id="conn-capture-btn" onclick="toggleConnCapture()">⏸ 暂停捕获</button>
-        <button type="button" class="sm sec" id="conn-clear-btn" onclick="clearRecentLogs()" title="清空当前浏览器中的连接日志">🗑 清空日志</button>
-        <button class="sm sec" onclick="refreshStatus()">刷新</button>
+        <button type="button" class="sm sec" id="conn-capture-btn" onclick="toggleConnCapture()">暂停捕获</button>
+        <button type="button" class="sm sec" id="conn-clear-btn" onclick="clearRecentLogs()" title="清空当前浏览器中的连接日志">清空日志</button>
+        <button type="button" class="sm sec" onclick="refreshStatus()">刷新</button>
       </div>
     </div>
     <div class="toolbar">
-      <input type="text" id="conn-filter-peer" class="toolbar-search" placeholder="按来源模糊搜索（如 192.168）..." oninput="renderRecentConns(STATE)" autocomplete="off">
-      <input type="text" id="conn-filter-target" class="toolbar-search" placeholder="按目标模糊搜索（如 google / 443）..." oninput="renderRecentConns(STATE)" autocomplete="off">
+      <input type="text" id="conn-filter-peer" class="toolbar-search" placeholder="按来源模糊搜索（如 192.168）..." oninput="onConnFilterInput()" autocomplete="off" data-lpignore="true" data-1p-ignore="true">
+      <input type="text" id="conn-filter-target" class="toolbar-search" placeholder="按目标模糊搜索（如 google / 443）..." oninput="onConnFilterInput()" autocomplete="off" data-lpignore="true" data-1p-ignore="true">
       <button type="button" class="sm sec" id="conn-filter-clear" onclick="clearRecentConnFilters()" style="display:none;">清空筛选</button>
     </div>
     <div class="table-wrap">

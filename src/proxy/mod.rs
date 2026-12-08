@@ -90,11 +90,12 @@ pub fn now_unix_secs() -> u64 {
 }
 
 pub const MAX_RECENT_CONNS: usize = 100;
-/// Lease TTL for on-demand connection log capture (covers up to 10s poll intervals).
-pub const RECENT_CONNS_LEASE_TTL_MS: u64 = 20_000;
+/// Lease TTL for on-demand connection log capture (keeps capture active across brief tab switches).
+pub const RECENT_CONNS_LEASE_TTL_MS: u64 = 120_000;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ConnRecord {
+    pub id: u64,
     pub ts_secs: u64,
     pub ts_unix: u64,
     pub mode: String,
@@ -199,6 +200,7 @@ pub struct AppState {
     pub recent_conns: RwLock<VecDeque<ConnRecord>>,
     pub recent_conns_lease_until_ms: AtomicU64,
     pub recent_conns_limit: AtomicUsize,
+    pub next_conn_id: AtomicU64,
 }
 
 impl AppState {
@@ -274,6 +276,7 @@ impl AppState {
             recent_conns: RwLock::new(VecDeque::new()),
             recent_conns_lease_until_ms: AtomicU64::new(0),
             recent_conns_limit: AtomicUsize::new(MAX_RECENT_CONNS),
+            next_conn_id: AtomicU64::new(1),
         }
     }
 
@@ -1286,13 +1289,14 @@ impl AppState {
         group: String,
         node: String,
         status: String,
-    ) {
+    ) -> u64 {
         if !self.is_conn_capture_active() {
             if self.recent_conns_lease_until_ms.load(Ordering::Relaxed) != 0 {
                 self.pause_conn_capture();
             }
-            return;
+            return 0;
         }
+        let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
         let limit = self
             .recent_conns_limit
             .load(Ordering::Relaxed)
@@ -1302,6 +1306,7 @@ impl AppState {
             q.pop_front();
         }
         q.push_back(ConnRecord {
+            id,
             ts_secs: self.started_at.elapsed().as_secs(),
             ts_unix: now_unix_secs(),
             mode: mode.to_string(),
@@ -1311,6 +1316,17 @@ impl AppState {
             node,
             status,
         });
+        id
+    }
+
+    pub fn update_conn_status(&self, conn_id: u64, status: String) {
+        if conn_id == 0 || !self.is_conn_capture_active() {
+            return;
+        }
+        let mut q = self.recent_conns.write().unwrap();
+        if let Some(rec) = q.iter_mut().rev().find(|r| r.id == conn_id) {
+            rec.status = status;
+        }
     }
 }
 
@@ -1681,17 +1697,18 @@ async fn relay_target(
     let global_pref = state.get_ip_preference();
     match state.resolve_route(&target) {
         Ok(RouteDecision::Direct(group)) => {
+            let conn_id = state.push_conn(
+                mode,
+                peer.ip().to_string(),
+                target_disp,
+                group,
+                "DIRECT".to_string(),
+                "connecting".to_string(),
+            );
             match connect_direct_with_pref(&target, global_pref).await {
                 Ok(mut outbound) => {
                     let _ = outbound.set_nodelay(true);
-                    state.push_conn(
-                        mode,
-                        peer.ip().to_string(),
-                        target_disp,
-                        group,
-                        "DIRECT".to_string(),
-                        "ok".to_string(),
-                    );
+                    state.update_conn_status(conn_id, "ok".to_string());
                     let mut counted =
                         CountingStream::new(&mut inbound, &state.bytes_up, &state.bytes_down);
                     let _ = copy_bidirectional_with_sizes(&mut counted, &mut outbound, 4096, 4096)
@@ -1699,28 +1716,22 @@ async fn relay_target(
                 }
                 Err(e) => {
                     state.failed_conns.fetch_add(1, Ordering::Relaxed);
-                    state.push_conn(
-                        mode,
-                        peer.ip().to_string(),
-                        target_disp,
-                        group,
-                        "DIRECT".to_string(),
-                        format!("err: {}", e),
-                    );
+                    state.update_conn_status(conn_id, format!("err: {}", e));
                 }
             }
         }
         Ok(RouteDecision::Proxy(node, group)) => {
+            let conn_id = state.push_conn(
+                mode,
+                peer.ip().to_string(),
+                target_disp.clone(),
+                group,
+                node.tag.clone(),
+                "connecting".to_string(),
+            );
             match ProxyStream::connect_with_pref(&node, &target, global_pref).await {
                 Ok(mut outbound) => {
-                    state.push_conn(
-                        mode,
-                        peer.ip().to_string(),
-                        target_disp,
-                        group,
-                        node.tag.clone(),
-                        "ok".to_string(),
-                    );
+                    state.update_conn_status(conn_id, "ok".to_string());
                     let mut counted =
                         CountingStream::new(&mut inbound, &state.bytes_up, &state.bytes_down);
                     let _ = copy_bidirectional_with_sizes(&mut counted, &mut outbound, 4096, 4096)
@@ -1728,14 +1739,7 @@ async fn relay_target(
                 }
                 Err(e) => {
                     state.failed_conns.fetch_add(1, Ordering::Relaxed);
-                    state.push_conn(
-                        mode,
-                        peer.ip().to_string(),
-                        target_disp.clone(),
-                        group,
-                        node.tag.clone(),
-                        format!("err: {}", e),
-                    );
+                    state.update_conn_status(conn_id, format!("err: {}", e));
                     eprintln!(
                         "[{}] {} -> {} via [{}] failed: {}",
                         mode, peer, target_disp, node.tag, e
@@ -1835,13 +1839,25 @@ pub async fn run_transparent_proxy(listener: TcpListener, state: Arc<AppState>) 
     }
 }
 
+const MIXED_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn normalize_peer_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    }
+}
+
 /// Lightweight Mixed SOCKS5 + HTTP CONNECT proxy (e.g. :2334).
 pub async fn run_mixed_proxy(listener: TcpListener, state: Arc<AppState>) -> io::Result<()> {
     let listen_addr = listener.local_addr()?;
     eprintln!("[mixed] SOCKS5/HTTP proxy listener on {}", listen_addr);
 
     loop {
-        let (stream, peer) = match listener.accept().await {
+        let (stream, mut peer) = match listener.accept().await {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("[mixed] accept error: {}", e);
@@ -1849,10 +1865,12 @@ pub async fn run_mixed_proxy(listener: TcpListener, state: Arc<AppState>) -> io:
                 continue;
             }
         };
-        if !is_lan_ipv4(peer.ip()) {
+        let normalized_ip = normalize_peer_ip(peer.ip());
+        if !is_lan_ipv4(normalized_ip) {
             drop(stream);
             continue;
         }
+        peer.set_ip(normalized_ip);
         if state.active_conns.load(Ordering::Relaxed) >= MAX_ACTIVE_CONNS {
             drop(stream);
             continue;
@@ -1865,60 +1883,96 @@ pub async fn run_mixed_proxy(listener: TcpListener, state: Arc<AppState>) -> io:
     }
 }
 
+async fn read_http_proxy_head(
+    stream: &mut TcpStream,
+    first_byte: u8,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut buf = Vec::with_capacity(512);
+    buf.push(first_byte);
+    let mut tmp = [0u8; 1024];
+    loop {
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 8192 {
+            return Ok(Some(buf));
+        }
+    }
+}
+
 async fn handle_mixed_client(
     mut stream: TcpStream,
     peer: SocketAddr,
     state: Arc<AppState>,
 ) -> io::Result<()> {
     let mut first = [0u8; 1];
-    stream.read_exact(&mut first).await?;
+    tokio::time::timeout(MIXED_HANDSHAKE_TIMEOUT, stream.read_exact(&mut first))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "mixed handshake timeout"))??;
 
     if first[0] == 0x05 {
-        let mut nmethods = [0u8; 1];
-        stream.read_exact(&mut nmethods).await?;
-        let mut methods = vec![0u8; nmethods[0] as usize];
-        stream.read_exact(&mut methods).await?;
-        stream.write_all(&[0x05, 0x00]).await?;
+        let target = tokio::time::timeout(MIXED_HANDSHAKE_TIMEOUT, async {
+            let mut nmethods = [0u8; 1];
+            stream.read_exact(&mut nmethods).await?;
+            let n = nmethods[0] as usize;
+            let mut methods = [0u8; 255];
+            stream.read_exact(&mut methods[..n]).await?;
+            if !methods[..n].contains(&0x00) {
+                let _ = stream.write_all(&[0x05, 0xFF]).await;
+                return Ok(None);
+            }
+            stream.write_all(&[0x05, 0x00]).await?;
 
-        let mut hdr = [0u8; 4];
-        stream.read_exact(&mut hdr).await?;
-        if hdr[0] != 0x05 || hdr[1] != 0x01 {
-            stream
-                .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-                .await?;
-            return Ok(());
-        }
-        let target = match hdr[3] {
-            0x01 => {
-                let mut ip = [0u8; 4];
-                let mut port = [0u8; 2];
-                stream.read_exact(&mut ip).await?;
-                stream.read_exact(&mut port).await?;
-                TargetAddr::Ip(IpAddr::V4(Ipv4Addr::from(ip)), u16::from_be_bytes(port))
-            }
-            0x03 => {
-                let mut len = [0u8; 1];
-                stream.read_exact(&mut len).await?;
-                let mut host = vec![0u8; len[0] as usize];
-                let mut port = [0u8; 2];
-                stream.read_exact(&mut host).await?;
-                stream.read_exact(&mut port).await?;
-                let domain = String::from_utf8_lossy(&host).to_string();
-                TargetAddr::Domain(domain, u16::from_be_bytes(port))
-            }
-            0x04 => {
-                let mut ip = [0u8; 16];
-                let mut port = [0u8; 2];
-                stream.read_exact(&mut ip).await?;
-                stream.read_exact(&mut port).await?;
-                TargetAddr::Ip(IpAddr::V6(Ipv6Addr::from(ip)), u16::from_be_bytes(port))
-            }
-            _ => {
+            let mut hdr = [0u8; 4];
+            stream.read_exact(&mut hdr).await?;
+            if hdr[0] != 0x05 || hdr[1] != 0x01 {
                 stream
-                    .write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                     .await?;
-                return Ok(());
+                return Ok(None);
             }
+            let target = match hdr[3] {
+                0x01 => {
+                    let mut ip = [0u8; 4];
+                    let mut port = [0u8; 2];
+                    stream.read_exact(&mut ip).await?;
+                    stream.read_exact(&mut port).await?;
+                    TargetAddr::Ip(IpAddr::V4(Ipv4Addr::from(ip)), u16::from_be_bytes(port))
+                }
+                0x03 => {
+                    let mut len = [0u8; 1];
+                    stream.read_exact(&mut len).await?;
+                    let dlen = len[0] as usize;
+                    let mut host = [0u8; 255];
+                    let mut port = [0u8; 2];
+                    stream.read_exact(&mut host[..dlen]).await?;
+                    stream.read_exact(&mut port).await?;
+                    let domain = String::from_utf8_lossy(&host[..dlen]).to_string();
+                    TargetAddr::Domain(domain, u16::from_be_bytes(port))
+                }
+                0x04 => {
+                    let mut ip = [0u8; 16];
+                    let mut port = [0u8; 2];
+                    stream.read_exact(&mut ip).await?;
+                    stream.read_exact(&mut port).await?;
+                    TargetAddr::Ip(IpAddr::V6(Ipv6Addr::from(ip)), u16::from_be_bytes(port))
+                }
+                _ => {
+                    stream
+                        .write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await?;
+                    return Ok(None);
+                }
+            };
+            Ok::<Option<TargetAddr>, io::Error>(Some(target))
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "socks5 handshake timeout"))??;
+
+        let Some(target) = target else {
+            return Ok(());
         };
 
         stream
@@ -1926,18 +1980,15 @@ async fn handle_mixed_client(
             .await?;
         relay_target(stream, peer, target, "socks5", state).await;
     } else {
-        let mut buf = vec![first[0]];
-        let mut tmp = [0u8; 1024];
-        loop {
-            let n = stream.read(&mut tmp).await?;
-            if n == 0 {
-                return Ok(());
-            }
-            buf.extend_from_slice(&tmp[..n]);
-            if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 8192 {
-                break;
-            }
-        }
+        let Some(buf) = tokio::time::timeout(
+            MIXED_HANDSHAKE_TIMEOUT,
+            read_http_proxy_head(&mut stream, first[0]),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "http proxy header timeout"))??
+        else {
+            return Ok(());
+        };
         let text = String::from_utf8_lossy(&buf);
         let first_line = text.lines().next().unwrap_or("");
         let mut parts = first_line.split_whitespace();
@@ -1946,6 +1997,12 @@ async fn handle_mixed_client(
 
         if method.eq_ignore_ascii_case("CONNECT") {
             let (host, port) = parse_host_port(uri, 443);
+            if host.is_empty() {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                return Ok(());
+            }
             let target = host_to_target(host, port);
             stream
                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -1957,6 +2014,12 @@ async fn handle_mixed_client(
                 None => (rest, "/"),
             };
             let (host, port) = parse_host_port(authority, 80);
+            if host.is_empty() {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                return Ok(());
+            }
             let target = host_to_target(host, port);
             let mut rebuilt = format!("{} {} HTTP/1.1\r\n", method, path);
             if let Some(pos) = text.find("\r\n") {
@@ -1969,47 +2032,72 @@ async fn handle_mixed_client(
             let global_pref = state.get_ip_preference();
             match state.resolve_route(&target) {
                 Ok(RouteDecision::Direct(group)) => {
-                    if let Ok(mut out) = connect_direct_with_pref(&target, global_pref).await {
-                        let _ = out.write_all(rebuilt.as_bytes()).await;
-                        state.push_conn(
-                            "http",
-                            peer.ip().to_string(),
-                            target_disp,
-                            group,
-                            "DIRECT".into(),
-                            "ok".into(),
-                        );
-                        let mut counted =
-                            CountingStream::new(&mut stream, &state.bytes_up, &state.bytes_down);
-                        let _ =
-                            copy_bidirectional_with_sizes(&mut counted, &mut out, 4096, 4096).await;
-                    } else {
-                        state.failed_conns.fetch_add(1, Ordering::Relaxed);
+                    let conn_id = state.push_conn(
+                        "http",
+                        peer.ip().to_string(),
+                        target_disp,
+                        group,
+                        "DIRECT".into(),
+                        "connecting".into(),
+                    );
+                    match connect_direct_with_pref(&target, global_pref).await {
+                        Ok(mut out) => {
+                            let _ = out.write_all(rebuilt.as_bytes()).await;
+                            state.update_conn_status(conn_id, "ok".into());
+                            let mut counted = CountingStream::new(
+                                &mut stream,
+                                &state.bytes_up,
+                                &state.bytes_down,
+                            );
+                            let _ =
+                                copy_bidirectional_with_sizes(&mut counted, &mut out, 4096, 4096)
+                                    .await;
+                        }
+                        Err(e) => {
+                            state.failed_conns.fetch_add(1, Ordering::Relaxed);
+                            state.update_conn_status(conn_id, format!("err: {}", e));
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                        }
                     }
                 }
                 Ok(RouteDecision::Proxy(node, group)) => {
-                    if let Ok(mut out) =
-                        ProxyStream::connect_with_pref(&node, &target, global_pref).await
-                    {
-                        let _ = out.write_all(rebuilt.as_bytes()).await;
-                        state.push_conn(
-                            "http",
-                            peer.ip().to_string(),
-                            target_disp,
-                            group,
-                            node.tag,
-                            "ok".into(),
-                        );
-                        let mut counted =
-                            CountingStream::new(&mut stream, &state.bytes_up, &state.bytes_down);
-                        let _ =
-                            copy_bidirectional_with_sizes(&mut counted, &mut out, 4096, 4096).await;
-                    } else {
-                        state.failed_conns.fetch_add(1, Ordering::Relaxed);
+                    let conn_id = state.push_conn(
+                        "http",
+                        peer.ip().to_string(),
+                        target_disp,
+                        group,
+                        node.tag.clone(),
+                        "connecting".into(),
+                    );
+                    match ProxyStream::connect_with_pref(&node, &target, global_pref).await {
+                        Ok(mut out) => {
+                            let _ = out.write_all(rebuilt.as_bytes()).await;
+                            state.update_conn_status(conn_id, "ok".into());
+                            let mut counted = CountingStream::new(
+                                &mut stream,
+                                &state.bytes_up,
+                                &state.bytes_down,
+                            );
+                            let _ =
+                                copy_bidirectional_with_sizes(&mut counted, &mut out, 4096, 4096)
+                                    .await;
+                        }
+                        Err(e) => {
+                            state.failed_conns.fetch_add(1, Ordering::Relaxed);
+                            state.update_conn_status(conn_id, format!("err: {}", e));
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                        }
                     }
                 }
                 Err(_) => {
                     state.failed_conns.fetch_add(1, Ordering::Relaxed);
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                        .await;
                 }
             }
             state.active_conns.fetch_sub(1, Ordering::Relaxed);
@@ -2019,6 +2107,20 @@ async fn handle_mixed_client(
 }
 
 fn parse_host_port(s: &str, default_port: u16) -> (&str, u16) {
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            let host = &rest[..end];
+            if let Some(port_str) = rest[end + 1..].strip_prefix(':') {
+                if let Ok(p) = port_str.parse::<u16>() {
+                    return (host, p);
+                }
+            }
+            return (host, default_port);
+        }
+    }
+    if s.parse::<std::net::Ipv6Addr>().is_ok() {
+        return (s, default_port);
+    }
     if let Some(idx) = s.rfind(':') {
         if let Ok(p) = s[idx + 1..].parse::<u16>() {
             return (&s[..idx], p);
@@ -3145,5 +3247,247 @@ mod tests {
         g.group_mode = "static".into();
         g.speedtest_target = "cloudflare".into();
         assert_eq!(effective_group_speedtest_target(&g, "google"), "google");
+    }
+
+    #[test]
+    fn test_parse_host_port_and_normalize_peer_ip() {
+        assert_eq!(
+            parse_host_port("example.com:8443", 443),
+            ("example.com", 8443)
+        );
+        assert_eq!(parse_host_port("example.com", 443), ("example.com", 443));
+        assert_eq!(parse_host_port("1.2.3.4:8080", 80), ("1.2.3.4", 8080));
+        assert_eq!(
+            parse_host_port("[2001:db8::1]:443", 80),
+            ("2001:db8::1", 443)
+        );
+        assert_eq!(parse_host_port("[2001:db8::1]", 443), ("2001:db8::1", 443));
+        assert_eq!(parse_host_port("2001:db8::1", 443), ("2001:db8::1", 443));
+
+        let mapped: IpAddr = "::ffff:192.168.1.50".parse().unwrap();
+        assert_eq!(
+            normalize_peer_ip(mapped),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50))
+        );
+        assert!(is_lan_ipv4(normalize_peer_ip(mapped)));
+    }
+
+    #[tokio::test]
+    async fn test_mixed_proxy_socks5_and_http_connect_local_roundtrip() {
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = echo_listener.accept().await {
+                let mut buf = [0u8; 4];
+                if s.read_exact(&mut buf).await.is_ok() {
+                    let _ = s.write_all(&buf).await;
+                }
+            }
+        });
+
+        let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 64));
+        let rules = Arc::new(DomainRules::new(vec![]));
+        let state = Arc::new(AppState::new(
+            vec![],
+            vec![],
+            vec![],
+            None,
+            String::new(),
+            pool,
+            rules,
+            String::new(),
+            15353,
+            12345,
+            0,
+            None,
+        ));
+
+        let mixed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mixed_addr = mixed_listener.local_addr().unwrap();
+        let st = Arc::clone(&state);
+        let server = tokio::spawn(async move {
+            let _ = run_mixed_proxy(mixed_listener, st).await;
+        });
+
+        // 1. SOCKS5 unsupported auth method -> 0x05 0xFF
+        let mut s_bad = TcpStream::connect(mixed_addr).await.unwrap();
+        s_bad.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
+        let mut resp = [0u8; 2];
+        s_bad.read_exact(&mut resp).await.unwrap();
+        assert_eq!(resp, [0x05, 0xFF]);
+
+        // 2. HTTP CONNECT with empty host -> 400 Bad Request
+        let mut h_bad = TcpStream::connect(mixed_addr).await.unwrap();
+        h_bad
+            .write_all(b"CONNECT :443 HTTP/1.1\r\nHost: :443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut h_buf = [0u8; 64];
+        let n = h_bad.read(&mut h_buf).await.unwrap();
+        assert!(std::str::from_utf8(&h_buf[..n])
+            .unwrap()
+            .starts_with("HTTP/1.1 400"));
+
+        // 3. SOCKS5 no-auth IPv4 connect & echo roundtrip
+        let mut s_ok = TcpStream::connect(mixed_addr).await.unwrap();
+        s_ok.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut auth = [0u8; 2];
+        s_ok.read_exact(&mut auth).await.unwrap();
+        assert_eq!(auth, [0x05, 0x00]);
+        let IpAddr::V4(ip4) = echo_addr.ip() else {
+            unreachable!();
+        };
+        let port_be = echo_addr.port().to_be_bytes();
+        let mut req = vec![0x05, 0x01, 0x00, 0x01];
+        req.extend_from_slice(&ip4.octets());
+        req.extend_from_slice(&port_be);
+        s_ok.write_all(&req).await.unwrap();
+        let mut rep = [0u8; 10];
+        s_ok.read_exact(&mut rep).await.unwrap();
+        assert_eq!(rep[..2], [0x05, 0x00]);
+        s_ok.write_all(b"ping").await.unwrap();
+        let mut pong = [0u8; 4];
+        s_ok.read_exact(&mut pong).await.unwrap();
+        assert_eq!(&pong, b"ping");
+
+        server.abort();
+    }
+
+    #[test]
+    fn test_push_conn_and_update_conn_status_lifecycle() {
+        let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096));
+        let st = AppState::new(
+            vec![dummy_node("N1")],
+            vec![],
+            vec![],
+            Some("N1".into()),
+            String::new(),
+            pool,
+            Arc::new(DomainRules::new(Vec::new())),
+            "br0".into(),
+            15353,
+            12345,
+            2334,
+            None,
+        );
+
+        // Inactive capture returns 0 and ignores status updates
+        let inactive_id = st.push_conn(
+            "tproxy",
+            "192.168.0.10".into(),
+            "chatgpt.com:443".into(),
+            "Openai".into(),
+            "N1".into(),
+            "connecting".into(),
+        );
+        assert_eq!(inactive_id, 0);
+        st.update_conn_status(inactive_id, "ok".into());
+        assert!(st.recent_conns.read().unwrap().is_empty());
+
+        // Active capture assigns monotonic IDs and updates status in-place
+        st.renew_conn_capture(2);
+        let id1 = st.push_conn(
+            "tproxy",
+            "192.168.0.10".into(),
+            "chatgpt.com:443".into(),
+            "Openai".into(),
+            "N1".into(),
+            "connecting".into(),
+        );
+        let id2 = st.push_conn(
+            "tproxy",
+            "192.168.0.10".into(),
+            "challenges.cloudflare.com:443".into(),
+            "Openai".into(),
+            "N1".into(),
+            "connecting".into(),
+        );
+        assert_eq!(id1, 1);
+        assert_eq!(id2, 2);
+        assert_eq!(st.recent_conns.read().unwrap().len(), 2);
+
+        st.update_conn_status(id1, "ok".into());
+        st.update_conn_status(id2, "err: timeout".into());
+        {
+            let q = st.recent_conns.read().unwrap();
+            assert_eq!(q.len(), 2);
+            assert_eq!(q[0].id, 1);
+            assert_eq!(q[0].status, "ok");
+            assert_eq!(q[1].id, 2);
+            assert_eq!(q[1].status, "err: timeout");
+        }
+
+        // Evicting id1 via limit=2 and pushing id3: updating evicted id1 is a safe no-op
+        let id3 = st.push_conn(
+            "http",
+            "192.168.0.10".into(),
+            "oaistatic.com:443".into(),
+            "Openai".into(),
+            "N1".into(),
+            "connecting".into(),
+        );
+        assert_eq!(id3, 3);
+        st.update_conn_status(id1, "err: stale".into());
+        let q = st.recent_conns.read().unwrap();
+        assert_eq!(q.len(), 2);
+        assert_eq!(q[0].id, 2);
+        assert_eq!(q[1].id, 3);
+    }
+
+    #[test]
+    fn test_openai_preset_domains_route_to_proxy() {
+        let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096));
+        let rules = Arc::new(DomainRules::new(vec![DomainGroup {
+            name: "Openai".into(),
+            outbound: "__default__".into(),
+            domains: vec![
+                "openai.com".into(),
+                "chatgpt.com".into(),
+                "oaistatic.com".into(),
+                "oaiusercontent.com".into(),
+                "challenges.cloudflare.com".into(),
+                "statsigapi.net".into(),
+                "featuregates.org".into(),
+            ],
+            fallback: "direct".into(),
+            enabled: true,
+        }]));
+        let st = AppState::new(
+            vec![dummy_node("US-1")],
+            vec![],
+            vec![],
+            Some("US-1".into()),
+            String::new(),
+            pool,
+            rules,
+            "br0".into(),
+            15353,
+            12345,
+            2334,
+            None,
+        );
+
+        for host in [
+            "chatgpt.com",
+            "ab.chatgpt.com",
+            "cdn.oaistatic.com",
+            "challenges.cloudflare.com",
+            "prodregistryv2.org.statsigapi.net",
+            "featuregates.org",
+        ] {
+            let dec = st
+                .resolve_route(&TargetAddr::Domain(host.into(), 443))
+                .unwrap();
+            assert!(
+                matches!(dec, RouteDecision::Proxy(ref n, ref g) if n.tag == "US-1" && g == "Openai"),
+                "expected {} to route via Openai proxy",
+                host
+            );
+        }
+        // Unrelated cloudflare domain must remain direct
+        let dec_cf = st
+            .resolve_route(&TargetAddr::Domain("dash.cloudflare.com".into(), 443))
+            .unwrap();
+        assert!(matches!(dec_cf, RouteDecision::Direct(_)));
     }
 }
