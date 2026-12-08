@@ -340,9 +340,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let is_local_host = state.tproxy_lan_if().is_none();
+        let auto_host_dns = is_local_host
+            && (raw_dns_upstream.trim().is_empty()
+                || raw_dns_upstream.trim() == sys::DEFAULT_DNS_UPSTREAM
+                || raw_dns_upstream
+                    .trim()
+                    .parse::<SocketAddr>()
+                    .map(|a| a.ip().is_loopback())
+                    .unwrap_or(true));
         let dns_task = tokio::spawn(async move {
-            if let Err(e) =
-                dns::run_dns_server(dns_sock, dns_upstream, pool, rules, is_local_host).await
+            if let Err(e) = dns::run_dns_server(
+                dns_sock,
+                dns_upstream,
+                pool,
+                rules,
+                is_local_host,
+                auto_host_dns,
+            )
+            .await
             {
                 eprintln!("[dns] fatal: {}", e);
             }

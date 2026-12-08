@@ -2,7 +2,7 @@ use super::fakeip::{DomainRules, FakeIpPool};
 use crate::sys::is_lan_ipv4;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 
 const QTYPE_A: u16 = 1;
@@ -125,14 +125,17 @@ pub async fn run_dns_server(
     pool: Arc<FakeIpPool>,
     rules: Arc<DomainRules>,
     local_host_mode: bool,
+    auto_host_dns: bool,
 ) -> std::io::Result<()> {
     let listen_addr = sock.local_addr()?;
     let sock = Arc::new(sock);
     eprintln!(
-        "[dns] listening on {} (upstream: {})",
-        listen_addr, upstream_addr
+        "[dns] listening on {} (upstream: {}, auto_host_dns: {})",
+        listen_addr, upstream_addr, auto_host_dns
     );
 
+    let mut current_upstream = upstream_addr;
+    let mut last_resolv_refresh = Instant::now();
     let mut buf = [0u8; 2048];
     loop {
         let (n, peer) = match sock.recv_from(&mut buf).await {
@@ -171,12 +174,19 @@ pub async fn run_dns_server(
             }
         }
 
-        // DIRECT: forward transparently to upstream DNS (stock dnsmasq)
+        // DIRECT: forward transparently to upstream DNS (stock dnsmasq or host resolv.conf)
+        if auto_host_dns && last_resolv_refresh.elapsed() >= Duration::from_secs(5) {
+            last_resolv_refresh = Instant::now();
+            if let Some(host_dns) = crate::sys::read_host_resolv_ipv4_dns() {
+                current_upstream = host_dns;
+            }
+        }
+        let target_upstream = current_upstream;
         let req = req_slice.to_vec();
         let sock_clone = Arc::clone(&sock);
         tokio::spawn(async move {
             if let Ok(up) = crate::sys::bind_udp_marked("0.0.0.0:0".parse().unwrap()).await {
-                if up.send_to(&req, upstream_addr).await.is_ok() {
+                if up.send_to(&req, target_upstream).await.is_ok() {
                     let mut rbuf = [0u8; 2048];
                     if let Ok(Ok((rn, _))) =
                         tokio::time::timeout(Duration::from_secs(3), up.recv_from(&mut rbuf)).await
@@ -243,7 +253,7 @@ mod tests {
         }]));
         let upstream: SocketAddr = "127.0.0.1:59999".parse().unwrap();
         let srv = tokio::spawn(async move {
-            let _ = run_dns_server(sock, upstream, pool, rules, false).await;
+            let _ = run_dns_server(sock, upstream, pool, rules, false, false).await;
         });
 
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();

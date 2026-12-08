@@ -238,14 +238,10 @@ pub fn detect_tproxy_lan_if(cli_lan_if: Option<&str>) -> Option<String> {
     auto_detect_router_lan_if()
 }
 
-/// Avoid forwarding DNS to a local loopback stub (such as `127.0.0.53:53`) in host mode,
-/// where the stub's own upstream queries might lack `SO_MARK` and loop back into `OUTPUT`.
-pub fn resolve_safe_dns_upstream(configured: &str, is_local_host: bool) -> SocketAddr {
-    let fallback: SocketAddr = "119.29.29.29:53".parse().unwrap();
-    let parsed = configured.parse::<SocketAddr>().unwrap_or(fallback);
-    if !is_local_host || !parsed.ip().is_loopback() {
-        return parsed;
-    }
+pub const DEFAULT_DNS_UPSTREAM: &str = "119.29.29.29:53";
+
+/// Read the first non-loopback IPv4 nameserver from the host's resolv.conf files.
+pub fn read_host_resolv_ipv4_dns() -> Option<SocketAddr> {
     for resolv_path in ["/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"] {
         if let Ok(content) = std::fs::read_to_string(resolv_path) {
             for line in content.lines() {
@@ -253,14 +249,33 @@ pub fn resolve_safe_dns_upstream(configured: &str, is_local_host: bool) -> Socke
                 if let Some(rest) = line.strip_prefix("nameserver") {
                     if let Ok(ip) = rest.trim().parse::<IpAddr>() {
                         if !ip.is_loopback() && ip.is_ipv4() {
-                            return SocketAddr::new(ip, 53);
+                            return Some(SocketAddr::new(ip, 53));
                         }
                     }
                 }
             }
         }
     }
-    fallback
+    None
+}
+
+/// Choose a safe DNS upstream address.
+///
+/// In generic Linux host mode (`is_local_host == true`), if the configured upstream is a
+/// loopback stub (such as `127.0.0.53:53`) or just the built-in default (`119.29.29.29:53`),
+/// prefer the host's actual non-loopback IPv4 DNS from `/etc/resolv.conf` (so intranet/LAN
+/// domains continue to resolve via local DNS), falling back to `119.29.29.29:53`.
+pub fn resolve_safe_dns_upstream(configured: &str, is_local_host: bool) -> SocketAddr {
+    let fallback: SocketAddr = DEFAULT_DNS_UPSTREAM.parse().unwrap();
+    let trimmed = configured.trim();
+    let parsed = trimmed.parse::<SocketAddr>().unwrap_or(fallback);
+    if !is_local_host {
+        return parsed;
+    }
+    if parsed.ip().is_loopback() || trimmed.is_empty() || trimmed == DEFAULT_DNS_UPSTREAM {
+        return read_host_resolv_ipv4_dns().unwrap_or(fallback);
+    }
+    parsed
 }
 
 /// Unlock CPU affinity so the process can utilize all online cores (0..num_cpus),
@@ -1198,6 +1213,14 @@ mod tests {
         // In local host mode, loopback stub must never be returned
         let resolved = resolve_safe_dns_upstream("127.0.0.53:53", true);
         assert!(!resolved.ip().is_loopback());
+        // In local host mode, default upstream should prefer host resolv.conf if present
+        let resolved_default = resolve_safe_dns_upstream(DEFAULT_DNS_UPSTREAM, true);
+        assert!(!resolved_default.ip().is_loopback());
+        // In gateway mode, default upstream is preserved as-is
+        assert_eq!(
+            resolve_safe_dns_upstream(DEFAULT_DNS_UPSTREAM, false),
+            DEFAULT_DNS_UPSTREAM.parse::<SocketAddr>().unwrap()
+        );
     }
 
     #[test]
