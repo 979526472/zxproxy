@@ -95,6 +95,7 @@ pub const RECENT_CONNS_LEASE_TTL_MS: u64 = 120_000;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ConnRecord {
+    pub id: u64,
     pub ts_secs: u64,
     pub ts_unix: u64,
     pub mode: String,
@@ -199,6 +200,7 @@ pub struct AppState {
     pub recent_conns: RwLock<VecDeque<ConnRecord>>,
     pub recent_conns_lease_until_ms: AtomicU64,
     pub recent_conns_limit: AtomicUsize,
+    pub next_conn_id: AtomicU64,
 }
 
 impl AppState {
@@ -274,6 +276,7 @@ impl AppState {
             recent_conns: RwLock::new(VecDeque::new()),
             recent_conns_lease_until_ms: AtomicU64::new(0),
             recent_conns_limit: AtomicUsize::new(MAX_RECENT_CONNS),
+            next_conn_id: AtomicU64::new(1),
         }
     }
 
@@ -1286,13 +1289,14 @@ impl AppState {
         group: String,
         node: String,
         status: String,
-    ) {
+    ) -> u64 {
         if !self.is_conn_capture_active() {
             if self.recent_conns_lease_until_ms.load(Ordering::Relaxed) != 0 {
                 self.pause_conn_capture();
             }
-            return;
+            return 0;
         }
+        let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
         let limit = self
             .recent_conns_limit
             .load(Ordering::Relaxed)
@@ -1302,6 +1306,7 @@ impl AppState {
             q.pop_front();
         }
         q.push_back(ConnRecord {
+            id,
             ts_secs: self.started_at.elapsed().as_secs(),
             ts_unix: now_unix_secs(),
             mode: mode.to_string(),
@@ -1311,6 +1316,17 @@ impl AppState {
             node,
             status,
         });
+        id
+    }
+
+    pub fn update_conn_status(&self, conn_id: u64, status: String) {
+        if conn_id == 0 || !self.is_conn_capture_active() {
+            return;
+        }
+        let mut q = self.recent_conns.write().unwrap();
+        if let Some(rec) = q.iter_mut().rev().find(|r| r.id == conn_id) {
+            rec.status = status;
+        }
     }
 }
 
@@ -1681,17 +1697,18 @@ async fn relay_target(
     let global_pref = state.get_ip_preference();
     match state.resolve_route(&target) {
         Ok(RouteDecision::Direct(group)) => {
+            let conn_id = state.push_conn(
+                mode,
+                peer.ip().to_string(),
+                target_disp,
+                group,
+                "DIRECT".to_string(),
+                "connecting".to_string(),
+            );
             match connect_direct_with_pref(&target, global_pref).await {
                 Ok(mut outbound) => {
                     let _ = outbound.set_nodelay(true);
-                    state.push_conn(
-                        mode,
-                        peer.ip().to_string(),
-                        target_disp,
-                        group,
-                        "DIRECT".to_string(),
-                        "ok".to_string(),
-                    );
+                    state.update_conn_status(conn_id, "ok".to_string());
                     let mut counted =
                         CountingStream::new(&mut inbound, &state.bytes_up, &state.bytes_down);
                     let _ = copy_bidirectional_with_sizes(&mut counted, &mut outbound, 4096, 4096)
@@ -1699,28 +1716,22 @@ async fn relay_target(
                 }
                 Err(e) => {
                     state.failed_conns.fetch_add(1, Ordering::Relaxed);
-                    state.push_conn(
-                        mode,
-                        peer.ip().to_string(),
-                        target_disp,
-                        group,
-                        "DIRECT".to_string(),
-                        format!("err: {}", e),
-                    );
+                    state.update_conn_status(conn_id, format!("err: {}", e));
                 }
             }
         }
         Ok(RouteDecision::Proxy(node, group)) => {
+            let conn_id = state.push_conn(
+                mode,
+                peer.ip().to_string(),
+                target_disp.clone(),
+                group,
+                node.tag.clone(),
+                "connecting".to_string(),
+            );
             match ProxyStream::connect_with_pref(&node, &target, global_pref).await {
                 Ok(mut outbound) => {
-                    state.push_conn(
-                        mode,
-                        peer.ip().to_string(),
-                        target_disp,
-                        group,
-                        node.tag.clone(),
-                        "ok".to_string(),
-                    );
+                    state.update_conn_status(conn_id, "ok".to_string());
                     let mut counted =
                         CountingStream::new(&mut inbound, &state.bytes_up, &state.bytes_down);
                     let _ = copy_bidirectional_with_sizes(&mut counted, &mut outbound, 4096, 4096)
@@ -1728,14 +1739,7 @@ async fn relay_target(
                 }
                 Err(e) => {
                     state.failed_conns.fetch_add(1, Ordering::Relaxed);
-                    state.push_conn(
-                        mode,
-                        peer.ip().to_string(),
-                        target_disp.clone(),
-                        group,
-                        node.tag.clone(),
-                        format!("err: {}", e),
-                    );
+                    state.update_conn_status(conn_id, format!("err: {}", e));
                     eprintln!(
                         "[{}] {} -> {} via [{}] failed: {}",
                         mode, peer, target_disp, node.tag, e
@@ -2028,49 +2032,65 @@ async fn handle_mixed_client(
             let global_pref = state.get_ip_preference();
             match state.resolve_route(&target) {
                 Ok(RouteDecision::Direct(group)) => {
-                    if let Ok(mut out) = connect_direct_with_pref(&target, global_pref).await {
-                        let _ = out.write_all(rebuilt.as_bytes()).await;
-                        state.push_conn(
-                            "http",
-                            peer.ip().to_string(),
-                            target_disp,
-                            group,
-                            "DIRECT".into(),
-                            "ok".into(),
-                        );
-                        let mut counted =
-                            CountingStream::new(&mut stream, &state.bytes_up, &state.bytes_down);
-                        let _ =
-                            copy_bidirectional_with_sizes(&mut counted, &mut out, 4096, 4096).await;
-                    } else {
-                        state.failed_conns.fetch_add(1, Ordering::Relaxed);
-                        let _ = stream
-                            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-                            .await;
+                    let conn_id = state.push_conn(
+                        "http",
+                        peer.ip().to_string(),
+                        target_disp,
+                        group,
+                        "DIRECT".into(),
+                        "connecting".into(),
+                    );
+                    match connect_direct_with_pref(&target, global_pref).await {
+                        Ok(mut out) => {
+                            let _ = out.write_all(rebuilt.as_bytes()).await;
+                            state.update_conn_status(conn_id, "ok".into());
+                            let mut counted = CountingStream::new(
+                                &mut stream,
+                                &state.bytes_up,
+                                &state.bytes_down,
+                            );
+                            let _ =
+                                copy_bidirectional_with_sizes(&mut counted, &mut out, 4096, 4096)
+                                    .await;
+                        }
+                        Err(e) => {
+                            state.failed_conns.fetch_add(1, Ordering::Relaxed);
+                            state.update_conn_status(conn_id, format!("err: {}", e));
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                        }
                     }
                 }
                 Ok(RouteDecision::Proxy(node, group)) => {
-                    if let Ok(mut out) =
-                        ProxyStream::connect_with_pref(&node, &target, global_pref).await
-                    {
-                        let _ = out.write_all(rebuilt.as_bytes()).await;
-                        state.push_conn(
-                            "http",
-                            peer.ip().to_string(),
-                            target_disp,
-                            group,
-                            node.tag,
-                            "ok".into(),
-                        );
-                        let mut counted =
-                            CountingStream::new(&mut stream, &state.bytes_up, &state.bytes_down);
-                        let _ =
-                            copy_bidirectional_with_sizes(&mut counted, &mut out, 4096, 4096).await;
-                    } else {
-                        state.failed_conns.fetch_add(1, Ordering::Relaxed);
-                        let _ = stream
-                            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-                            .await;
+                    let conn_id = state.push_conn(
+                        "http",
+                        peer.ip().to_string(),
+                        target_disp,
+                        group,
+                        node.tag.clone(),
+                        "connecting".into(),
+                    );
+                    match ProxyStream::connect_with_pref(&node, &target, global_pref).await {
+                        Ok(mut out) => {
+                            let _ = out.write_all(rebuilt.as_bytes()).await;
+                            state.update_conn_status(conn_id, "ok".into());
+                            let mut counted = CountingStream::new(
+                                &mut stream,
+                                &state.bytes_up,
+                                &state.bytes_down,
+                            );
+                            let _ =
+                                copy_bidirectional_with_sizes(&mut counted, &mut out, 4096, 4096)
+                                    .await;
+                        }
+                        Err(e) => {
+                            state.failed_conns.fetch_add(1, Ordering::Relaxed);
+                            state.update_conn_status(conn_id, format!("err: {}", e));
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                        }
                     }
                 }
                 Err(_) => {
@@ -3331,5 +3351,143 @@ mod tests {
         assert_eq!(&pong, b"ping");
 
         server.abort();
+    }
+
+    #[test]
+    fn test_push_conn_and_update_conn_status_lifecycle() {
+        let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096));
+        let st = AppState::new(
+            vec![dummy_node("N1")],
+            vec![],
+            vec![],
+            Some("N1".into()),
+            String::new(),
+            pool,
+            Arc::new(DomainRules::new(Vec::new())),
+            "br0".into(),
+            15353,
+            12345,
+            2334,
+            None,
+        );
+
+        // Inactive capture returns 0 and ignores status updates
+        let inactive_id = st.push_conn(
+            "tproxy",
+            "192.168.0.10".into(),
+            "chatgpt.com:443".into(),
+            "Openai".into(),
+            "N1".into(),
+            "connecting".into(),
+        );
+        assert_eq!(inactive_id, 0);
+        st.update_conn_status(inactive_id, "ok".into());
+        assert!(st.recent_conns.read().unwrap().is_empty());
+
+        // Active capture assigns monotonic IDs and updates status in-place
+        st.renew_conn_capture(2);
+        let id1 = st.push_conn(
+            "tproxy",
+            "192.168.0.10".into(),
+            "chatgpt.com:443".into(),
+            "Openai".into(),
+            "N1".into(),
+            "connecting".into(),
+        );
+        let id2 = st.push_conn(
+            "tproxy",
+            "192.168.0.10".into(),
+            "challenges.cloudflare.com:443".into(),
+            "Openai".into(),
+            "N1".into(),
+            "connecting".into(),
+        );
+        assert_eq!(id1, 1);
+        assert_eq!(id2, 2);
+        assert_eq!(st.recent_conns.read().unwrap().len(), 2);
+
+        st.update_conn_status(id1, "ok".into());
+        st.update_conn_status(id2, "err: timeout".into());
+        {
+            let q = st.recent_conns.read().unwrap();
+            assert_eq!(q.len(), 2);
+            assert_eq!(q[0].id, 1);
+            assert_eq!(q[0].status, "ok");
+            assert_eq!(q[1].id, 2);
+            assert_eq!(q[1].status, "err: timeout");
+        }
+
+        // Evicting id1 via limit=2 and pushing id3: updating evicted id1 is a safe no-op
+        let id3 = st.push_conn(
+            "http",
+            "192.168.0.10".into(),
+            "oaistatic.com:443".into(),
+            "Openai".into(),
+            "N1".into(),
+            "connecting".into(),
+        );
+        assert_eq!(id3, 3);
+        st.update_conn_status(id1, "err: stale".into());
+        let q = st.recent_conns.read().unwrap();
+        assert_eq!(q.len(), 2);
+        assert_eq!(q[0].id, 2);
+        assert_eq!(q[1].id, 3);
+    }
+
+    #[test]
+    fn test_openai_preset_domains_route_to_proxy() {
+        let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096));
+        let rules = Arc::new(DomainRules::new(vec![DomainGroup {
+            name: "Openai".into(),
+            outbound: "__default__".into(),
+            domains: vec![
+                "openai.com".into(),
+                "chatgpt.com".into(),
+                "oaistatic.com".into(),
+                "oaiusercontent.com".into(),
+                "challenges.cloudflare.com".into(),
+                "statsigapi.net".into(),
+                "featuregates.org".into(),
+            ],
+            fallback: "direct".into(),
+            enabled: true,
+        }]));
+        let st = AppState::new(
+            vec![dummy_node("US-1")],
+            vec![],
+            vec![],
+            Some("US-1".into()),
+            String::new(),
+            pool,
+            rules,
+            "br0".into(),
+            15353,
+            12345,
+            2334,
+            None,
+        );
+
+        for host in [
+            "chatgpt.com",
+            "ab.chatgpt.com",
+            "cdn.oaistatic.com",
+            "challenges.cloudflare.com",
+            "prodregistryv2.org.statsigapi.net",
+            "featuregates.org",
+        ] {
+            let dec = st
+                .resolve_route(&TargetAddr::Domain(host.into(), 443))
+                .unwrap();
+            assert!(
+                matches!(dec, RouteDecision::Proxy(ref n, ref g) if n.tag == "US-1" && g == "Openai"),
+                "expected {} to route via Openai proxy",
+                host
+            );
+        }
+        // Unrelated cloudflare domain must remain direct
+        let dec_cf = st
+            .resolve_route(&TargetAddr::Domain("dash.cloudflare.com".into(), 443))
+            .unwrap();
+        assert!(matches!(dec_cf, RouteDecision::Direct(_)));
     }
 }

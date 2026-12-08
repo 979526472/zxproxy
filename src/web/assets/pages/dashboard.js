@@ -473,25 +473,10 @@ function saveBrowserLogs() {
 
 function connLogKey(c) {
   if (!c) return '';
-  return `${c.ts_secs}|${c.ts_unix}|${c.mode}|${c.peer}|${c.target}|${c.group}|${c.node}|${c.status}`;
-}
-
-function findNewConnCount(currKeys, prevKeys) {
-  if (!currKeys.length) return 0;
-  if (!prevKeys.length) return currKeys.length;
-  for (let k = 0; k < currKeys.length; k++) {
-    const overlapLen = currKeys.length - k;
-    if (overlapLen > prevKeys.length) continue;
-    let matched = true;
-    for (let i = 0; i < overlapLen; i++) {
-      if (currKeys[k + i] !== prevKeys[i]) {
-        matched = false;
-        break;
-      }
-    }
-    if (matched) return k;
+  if (c.id != null) {
+    return `id:${c.id}|${c.ts_secs}|${c.ts_unix}|${c.mode}|${c.peer}|${c.target}`;
   }
-  return currKeys.length;
+  return `${c.ts_secs}|${c.ts_unix}|${c.mode}|${c.peer}|${c.target}|${c.group}|${c.node}|${c.status}`;
 }
 
 function ingestRecentConns(serverLogs) {
@@ -501,26 +486,29 @@ function ingestRecentConns(serverLogs) {
   BROWSER_LOGS = pruneConnLogs(BROWSER_LOGS, now);
   let changed = BROWSER_LOGS.length !== prevLen;
 
-  const currKeys = serverLogs.map(connLogKey);
-  if (LAST_SERVER_KEYS.length === 0 && BROWSER_LOGS.length > 0) {
-    const existing = new Set(BROWSER_LOGS.map(connLogKey));
-    const fresh = serverLogs
-      .filter(c => !existing.has(connLogKey(c)))
-      .map(c => ({...c, cached_at: now}));
-    if (fresh.length > 0) {
-      BROWSER_LOGS = fresh.concat(BROWSER_LOGS).slice(0, CONN_LOG_LIMIT);
-      changed = true;
-    }
-  } else {
-    const newCount = findNewConnCount(currKeys, LAST_SERVER_KEYS);
-    if (newCount > 0) {
-      const fresh = serverLogs.slice(0, newCount).map(c => ({...c, cached_at: now}));
-      BROWSER_LOGS = fresh.concat(BROWSER_LOGS).slice(0, CONN_LOG_LIMIT);
+  const serverMap = new Map();
+  for (const c of serverLogs) {
+    serverMap.set(connLogKey(c), c);
+  }
+  const existingKeys = new Set();
+  for (let i = 0; i < BROWSER_LOGS.length; i++) {
+    const k = connLogKey(BROWSER_LOGS[i]);
+    existingKeys.add(k);
+    const latest = serverMap.get(k);
+    if (latest && latest.status !== BROWSER_LOGS[i].status) {
+      BROWSER_LOGS[i] = {...latest, cached_at: now};
       changed = true;
     }
   }
+  const fresh = serverLogs
+    .filter(c => !existingKeys.has(connLogKey(c)))
+    .map(c => ({...c, cached_at: now}));
+  if (fresh.length > 0) {
+    BROWSER_LOGS = fresh.concat(BROWSER_LOGS).slice(0, CONN_LOG_LIMIT);
+    changed = true;
+  }
   if (changed) saveBrowserLogs();
-  LAST_SERVER_KEYS = currKeys;
+  LAST_SERVER_KEYS = serverLogs.map(connLogKey);
 }
 
 function hasRecentConnsSelection() {
@@ -709,7 +697,7 @@ function renderRecentConns(s, force = false) {
       </td>
       <td>${esc(c.group)}</td>
       <td>${esc(c.node)}</td>
-      <td><span class="badge ${c.status === 'ok' ? 'ok' : 'err'}">${esc(c.status)}</span></td>
+      <td><span class="badge ${c.status === 'ok' ? 'ok' : (c.status === 'connecting' ? 'warn' : 'err')}">${esc(c.status)}</span></td>
     </tr>
   `).join('');
 }

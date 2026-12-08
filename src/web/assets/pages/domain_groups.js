@@ -26,7 +26,12 @@ const DOMAIN_PRESETS = {
   openai: {
     name: 'Openai',
     outbound: '__default__',
-    domains: ['openai.com', 'chatgpt.com', 'oaistatic.com', 'oaiusercontent.com', 'sora.com', 'auth0.com', 'arkoselabs.com', 'livekit.cloud']
+    domains: [
+      'openai.com', 'chatgpt.com', 'oaistatic.com', 'oaiusercontent.com',
+      'sora.com', 'auth0.com', 'arkoselabs.com', 'livekit.cloud',
+      'challenges.cloudflare.com', 'statsigapi.net', 'featuregates.org',
+      'intercom.io', 'intercomcdn.com', 'sentry.io', 'identrust.com', 'stripe.com'
+    ]
   },
   meta: {
     name: 'Meta',
