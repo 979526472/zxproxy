@@ -93,24 +93,81 @@ fn read_default_route_ifaces() -> Vec<String> {
     out
 }
 
-fn is_ignored_virtual_iface(name: &str) -> bool {
-    name == "lo"
-        || name.starts_with("docker")
-        || name.starts_with("veth")
-        || name.starts_with("virbr")
-        || name.starts_with("cni")
-        || name.starts_with("podman")
-        || name.starts_with("tun")
-        || name.starts_with("tap")
-        || name.starts_with("wg")
-        || name.starts_with("tailscale")
-        || name.starts_with("zt")
-        || name.starts_with("ppp")
-        || name.starts_with("wwan")
-        || name.starts_with("rmnet")
-        || name.starts_with("ccmni")
-        || name.starts_with("sit")
-        || name.starts_with("ip6tnl")
+fn read_local_subnet_ifaces() -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(content) = std::fs::read_to_string("/proc/net/route") else {
+        return out;
+    };
+    for line in content.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        // Non-default direct subnet route (Destination != 00000000 and Gateway == 00000000)
+        if cols.len() >= 8 && cols[1] != "00000000" && cols[2] == "00000000" {
+            let iface = cols[0].to_string();
+            if !out.contains(&iface) {
+                out.push(iface);
+            }
+        }
+    }
+    out
+}
+
+fn read_sysfs_u32(path: &std::path::Path) -> Option<u32> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+fn is_router_firmware() -> bool {
+    std::path::Path::new("/etc/openwrt_release").exists()
+        || std::path::Path::new("/Plugin").exists()
+        || std::path::Path::new("/status").exists()
+}
+
+/// Kernel `ARPHRD_ETHER` (`type == 1`) filters out `lo` (772), `tun`/`NodeBabyLink` (65534),
+/// `ppp` (512), `sit` (776), etc. by kernel device type rather than interface name.
+fn is_ethernet_iface(iface_path: &std::path::Path) -> bool {
+    read_sysfs_u32(&iface_path.join("type")) == Some(1)
+}
+
+/// `veth` / cross-netns container links have `ifindex != iflink`.
+fn is_same_netns_iface(iface_path: &std::path::Path) -> bool {
+    match (
+        read_sysfs_u32(&iface_path.join("ifindex")),
+        read_sysfs_u32(&iface_path.join("iflink")),
+    ) {
+        (Some(idx), Some(lnk)) => idx == lnk,
+        _ => true,
+    }
+}
+
+fn is_wlan_uevent(iface_path: &std::path::Path) -> bool {
+    std::fs::read_to_string(iface_path.join("uevent"))
+        .map(|s| s.lines().any(|l| l.trim() == "DEVTYPE=wlan"))
+        .unwrap_or(false)
+}
+
+fn is_hardware_lan_port(port_path: &std::path::Path) -> bool {
+    is_ethernet_iface(port_path)
+        && is_same_netns_iface(port_path)
+        && (port_path.join("device").exists()
+            || port_path.join("wireless").exists()
+            || is_wlan_uevent(port_path))
+}
+
+fn has_real_bridge_port(bridge_path: &std::path::Path, router_fw: bool) -> bool {
+    let Ok(entries) = std::fs::read_dir(bridge_path.join("brif")) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let port = entry.file_name().to_string_lossy().to_string();
+        let port_path = std::path::Path::new("/sys/class/net").join(&port);
+        if !is_ethernet_iface(&port_path) || !is_same_netns_iface(&port_path) {
+            continue;
+        }
+        // On dedicated router firmware (e.g. SoC switch drivers), switch ports may lack `device/`
+        if router_fw || is_hardware_lan_port(&port_path) {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_iface_up(name: &str) -> bool {
@@ -124,12 +181,13 @@ fn is_iface_up(name: &str) -> bool {
     }
 }
 
-/// Auto-detect a router/gateway LAN interface from `/proc/net/route` and `/sys/class/net`
-/// without assuming any hardcoded interface name:
-/// 1. Any active non-container LAN bridge (e.g. ZTE `br0`, OpenWrt `br-lan`, custom bridges) —
-///    checked regardless of `ip_forward` because hardware-offload routers like SR7410 keep `ip_forward=0`.
-/// 2. Otherwise, if `ip_forward=1`, any active non-WAN physical NIC (dual-NIC Linux routers).
+/// Auto-detect a router/gateway LAN interface from system role, `/proc/net/route`,
+/// and `/sys/class/net` kernel attributes (no interface-name blacklist):
+/// 1. Detect whether the system is dedicated router firmware (OpenWrt / ZTE) or generic Linux.
+/// 2. Any UP non-WAN Ethernet bridge (`type == 1`) containing real local LAN ports.
+/// 3. Otherwise, if `ip_forward=1`, any UP non-WAN physical wired NIC with a local subnet route.
 fn auto_detect_router_lan_if() -> Option<String> {
+    let router_fw = is_router_firmware();
     let wan_ifaces = read_default_route_ifaces();
     let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
         return None;
@@ -139,16 +197,18 @@ fn auto_detect_router_lan_if() -> Option<String> {
     let mut physicals = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if is_ignored_virtual_iface(&name) || wan_ifaces.iter().any(|w| w == &name) {
-            continue;
-        }
-        if !is_iface_up(&name) {
+        if wan_ifaces.iter().any(|w| w == &name) || !is_iface_up(&name) {
             continue;
         }
         let path = entry.path();
+        if !is_ethernet_iface(&path) || !is_same_netns_iface(&path) {
+            continue;
+        }
         if path.join("bridge").exists() {
-            bridges.push(name);
-        } else if path.join("device").exists() {
+            if has_real_bridge_port(&path, router_fw) {
+                bridges.push(name);
+            }
+        } else if path.join("device").exists() && !path.join("wireless").exists() {
             physicals.push(name);
         }
     }
@@ -157,6 +217,8 @@ fn auto_detect_router_lan_if() -> Option<String> {
         return Some(br);
     }
     if read_ip_forward_enabled() {
+        let subnet_ifaces = read_local_subnet_ifaces();
+        physicals.retain(|n| subnet_ifaces.iter().any(|s| s == n));
         physicals.sort();
         return physicals.into_iter().next();
     }
@@ -184,13 +246,15 @@ pub fn resolve_safe_dns_upstream(configured: &str, is_local_host: bool) -> Socke
     if !is_local_host || !parsed.ip().is_loopback() {
         return parsed;
     }
-    if let Ok(content) = std::fs::read_to_string("/etc/resolv.conf") {
-        for line in content.lines() {
-            let line = line.split('#').next().unwrap_or("").trim();
-            if let Some(rest) = line.strip_prefix("nameserver") {
-                if let Ok(ip) = rest.trim().parse::<IpAddr>() {
-                    if !ip.is_loopback() && ip.is_ipv4() {
-                        return SocketAddr::new(ip, 53);
+    for resolv_path in ["/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"] {
+        if let Ok(content) = std::fs::read_to_string(resolv_path) {
+            for line in content.lines() {
+                let line = line.split('#').next().unwrap_or("").trim();
+                if let Some(rest) = line.strip_prefix("nameserver") {
+                    if let Ok(ip) = rest.trim().parse::<IpAddr>() {
+                        if !ip.is_loopback() && ip.is_ipv4() {
+                            return SocketAddr::new(ip, 53);
+                        }
                     }
                 }
             }
@@ -488,7 +552,8 @@ pub fn cleanup_all_tproxy(lan_if: Option<&str>) {
         if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if Some(name.as_str()) != lan_if && !is_ignored_virtual_iface(&name) {
+                let path = entry.path();
+                if Some(name.as_str()) != lan_if && is_ethernet_iface(&path) {
                     disable_gateway_tproxy(&name);
                 }
             }
@@ -511,8 +576,11 @@ fn enable_local_tproxy_nft(
         "    meta mark {} return\n",
         LOCAL_OUTBOUND_MARK_HEX
     ));
-    s.push_str(&format!("    udp dport 53 redirect to :{}\n", dns_port));
-    s.push_str("    ip daddr { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4 } meta l4proto tcp return\n");
+    s.push_str(&format!(
+        "    meta nfproto ipv4 udp dport 53 redirect to :{}\n",
+        dns_port
+    ));
+    s.push_str("    ip daddr { 127.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4 } meta l4proto tcp return\n");
     for r in v4_rules {
         if r.is_direct {
             s.push_str(&format!(
@@ -554,6 +622,7 @@ fn enable_local_tproxy_nft(
         "    meta mark {} return\n",
         LOCAL_OUTBOUND_MARK_HEX
     ));
+    s.push_str("    meta nfproto ipv6 udp dport 53 reject\n");
     for r in v4_rules {
         let act = if r.is_direct { "return" } else { "reject" };
         s.push_str(&format!("    ip daddr {} udp dport 443 {}\n", r.cidr, act));
@@ -586,7 +655,7 @@ fn enable_local_tproxy(
 ) -> Result<(), String> {
     disable_local_tproxy();
 
-    if !has_cmd("iptables") && has_cmd("nft") {
+    if has_cmd("nft") {
         return enable_local_tproxy_nft(dns_port, tcp_port, tcp_v6_port, v4_rules, v6_rules);
     }
 
@@ -635,6 +704,7 @@ fn enable_local_tproxy(
         for cidr in [
             "127.0.0.0/8",
             "10.0.0.0/8",
+            "100.64.0.0/10",
             "172.16.0.0/12",
             "192.168.0.0/16",
             "169.254.0.0/16",
@@ -1107,5 +1177,22 @@ mod tests {
         // In local host mode, loopback stub must never be returned
         let resolved = resolve_safe_dns_upstream("127.0.0.53:53", true);
         assert!(!resolved.ip().is_loopback());
+    }
+
+    #[test]
+    fn test_local_host_sysfs_detection() {
+        // On a normal Linux host (without router firmware), any local Docker/VPN virtual
+        // interfaces must not be misidentified as a router LAN interface.
+        if !is_router_firmware() && std::path::Path::new("/sys/class/net/docker0").exists() {
+            assert!(!has_real_bridge_port(
+                std::path::Path::new("/sys/class/net/docker0"),
+                false
+            ));
+        }
+        if std::path::Path::new("/sys/class/net/lo").exists() {
+            assert!(!is_ethernet_iface(std::path::Path::new(
+                "/sys/class/net/lo"
+            )));
+        }
     }
 }

@@ -61,6 +61,8 @@ sudo /opt/zxproxy/zxproxy.sh reset-password  # 重置后台密码为 admin
 sudo /opt/zxproxy/zxproxy.sh uninstall       # 停止、清规则并彻底卸载
 ```
 
+> 二进制查找顺序：脚本同目录 `zxproxy` → `../target/release/zxproxy` → `./zxproxy` → `./target/release/zxproxy`。升级时请在新解压目录或源码根目录执行，勿在 `/opt/zxproxy` 内直接 `upgrade`。
+
 打开 `http://127.0.0.1:9090`（默认密码 `admin`）即可配置节点并开启透明代理。
 
 ---
