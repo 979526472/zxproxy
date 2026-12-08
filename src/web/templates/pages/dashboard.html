@@ -113,8 +113,8 @@
       </div>
     </div>
     <div class="toolbar">
-      <input type="text" id="conn-filter-peer" class="toolbar-search" placeholder="按来源模糊搜索（如 192.168）..." oninput="renderRecentConns(STATE)" autocomplete="off">
-      <input type="text" id="conn-filter-target" class="toolbar-search" placeholder="按目标模糊搜索（如 google / 443）..." oninput="renderRecentConns(STATE)" autocomplete="off">
+      <input type="search" id="conn-filter-peer" class="toolbar-search" placeholder="按来源模糊搜索（如 192.168）..." oninput="onConnFilterInput()" autocomplete="off" data-lpignore="true" data-1p-ignore="true">
+      <input type="search" id="conn-filter-target" class="toolbar-search" placeholder="按目标模糊搜索（如 google / 443）..." oninput="onConnFilterInput()" autocomplete="off" data-lpignore="true" data-1p-ignore="true">
       <button type="button" class="sm sec" id="conn-filter-clear" onclick="clearRecentConnFilters()" style="display:none;">清空筛选</button>
     </div>
     <div class="table-wrap">

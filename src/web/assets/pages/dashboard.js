@@ -421,6 +421,28 @@ let LAST_SERVER_KEYS = [];
 let IS_HOVERING_LOGS = false;
 let IS_SELECTING_LOGS = false;
 let LOGS_RENDER_DEFERRED = false;
+let USER_EDITED_CONN_FILTER = false;
+
+function onConnFilterInput() {
+  USER_EDITED_CONN_FILTER = true;
+  renderRecentConns(STATE);
+}
+
+function clearAutofilledConnFilters() {
+  if (USER_EDITED_CONN_FILTER) return;
+  const peerEl = document.getElementById('conn-filter-peer');
+  const targetEl = document.getElementById('conn-filter-target');
+  let cleared = false;
+  if (peerEl && peerEl.value && document.activeElement !== peerEl) {
+    peerEl.value = '';
+    cleared = true;
+  }
+  if (targetEl && targetEl.value && document.activeElement !== targetEl) {
+    targetEl.value = '';
+    cleared = true;
+  }
+  if (cleared) renderRecentConns(STATE);
+}
 
 function pruneConnLogs(arr, now = Date.now()) {
   const cutoff = now - METRICS_WINDOW_MS;
@@ -726,6 +748,12 @@ loadMetricsHistory();
 loadBrowserLogs();
 renderResourceChart();
 syncConnLimitSelect();
+clearAutofilledConnFilters();
+setTimeout(clearAutofilledConnFilters, 150);
+window.addEventListener('pageshow', () => {
+  clearAutofilledConnFilters();
+  setTimeout(clearAutofilledConnFilters, 150);
+});
 updateCaptureBadgeUi();
 renderRecentConns(null, true);
 bindRecentConnsInteractionHandlers();

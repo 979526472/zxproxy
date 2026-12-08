@@ -267,8 +267,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| {
             std::thread::available_parallelism()
                 .map(|n| n.get())
-                .unwrap_or(2)
-                .clamp(2, 4)
+                .unwrap_or(1)
+                .max(1)
         });
     sys::trim_heap();
     let rt = tokio::runtime::Builder::new_multi_thread()
