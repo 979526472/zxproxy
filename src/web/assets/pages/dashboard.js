@@ -4,6 +4,7 @@ let METRICS_HISTORY = [];
 let CHART_HOVER = {active: false, clientX: 0, chartId: null};
 let CHART_METAS = {};
 let PREV_TRAFFIC_SAMPLE = null;
+let SYS_CPU_CORES = null;
 
 function pruneMetrics(arr, now = Date.now()) {
   const cutoff = now - METRICS_WINDOW_MS;
@@ -47,6 +48,9 @@ function niceStepMax(maxVal, steps) {
 
 function recordMetrics(s) {
   const now = Date.now();
+  if (s && s.sys_cpu_cores >= 1) {
+    SYS_CPU_CORES = Number(s.sys_cpu_cores);
+  }
   const cpu = s.sys_cpu_percent != null ? Math.max(0, Math.min(100, Number(s.sys_cpu_percent))) : 0;
   const mem = s.sys_mem_percent != null ? Math.max(0, Math.min(100, Number(s.sys_mem_percent))) : 0;
   const load = s.sys_load_1m != null && Number.isFinite(Number(s.sys_load_1m))
@@ -206,7 +210,10 @@ function renderResourceChart() {
 
   setTxt('ch-cpu-now', latest ? latest.cpu.toFixed(1) + '%' : '-');
   setTxt('ch-mem-now', latest ? latest.mem.toFixed(0) + '%' : '-');
-  setTxt('ch-load-now', latest && latest.load != null ? latest.load.toFixed(2) : '-');
+  const loadTxt = latest && latest.load != null
+    ? (SYS_CPU_CORES ? `${latest.load.toFixed(2)} / ${SYS_CPU_CORES}核` : latest.load.toFixed(2))
+    : '-';
+  setTxt('ch-load-now', loadTxt);
   setTxt('ch-temp-now', latest && latest.temp != null ? latest.temp.toFixed(1) + '°C' : '-');
   setTxt('ch-rss-now', latest ? latest.rssMb.toFixed(1) + ' MB' : '-');
 
@@ -238,12 +245,22 @@ function renderResourceChart() {
     tipId: 'chart-tip-load',
     padL: 36,
     emptyMsg: '暂无 CPU 负载数据',
-    computeYMax: m => niceStepMax(m, [0.4, 1, 2, 4, 8, 16]),
+    computeYMax: m => {
+      if (SYS_CPU_CORES && SYS_CPU_CORES >= 1) {
+        return niceStepMax(m, [
+          SYS_CPU_CORES,
+          SYS_CPU_CORES * 2,
+          SYS_CPU_CORES * 4,
+          SYS_CPU_CORES * 8
+        ]);
+      }
+      return niceStepMax(m, [0.4, 1, 2, 4, 8, 16]);
+    },
     formatY: v => v >= 10 ? v.toFixed(0) : v.toFixed(2).replace(/\.?0+$/, ''),
     series: [
       {key: 'load', color: 'var(--info)', area: true, width: 2.1}
     ],
-    formatTip: p => `${fmtClock(p.ts)} · 负载 ${p.load != null ? p.load.toFixed(2) : '-'}`
+    formatTip: p => `${fmtClock(p.ts)} · 负载 ${p.load != null ? p.load.toFixed(2) : '-'}${SYS_CPU_CORES ? ' / ' + SYS_CPU_CORES + '核' : ''}`
   });
 
   renderChartPanel({

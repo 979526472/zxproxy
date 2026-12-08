@@ -61,6 +61,7 @@ struct StatusResponse {
     sys_cpu_percent: Option<f64>,
     sys_cpu_temp_c: Option<f64>,
     sys_load_1m: Option<f64>,
+    sys_cpu_cores: usize,
     sys_mem_total_kb: u64,
     sys_mem_used_kb: u64,
     sys_mem_percent: f64,
@@ -323,6 +324,15 @@ fn parse_thermal_temp_c(raw: &str) -> Option<f64> {
         return None;
     }
     Some((c * 10.0).round() / 10.0)
+}
+
+fn get_system_cpu_cores() -> usize {
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CORES.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    })
 }
 
 fn is_cpu_thermal_label(label: &str) -> bool {
@@ -720,6 +730,7 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
             let sys_cpu_percent = read_system_cpu_percent(&state);
             let sys_cpu_temp_c = read_system_cpu_temp_c();
             let sys_load_1m = read_system_load_1m();
+            let sys_cpu_cores = get_system_cpu_cores();
             let (sys_mem_total_kb, sys_mem_used_kb, sys_mem_percent) = read_system_mem();
             let active_tag = state.active_node_tag.read().unwrap().clone();
             let lats = state.latencies_ms.read().unwrap().clone();
@@ -785,6 +796,7 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                 sys_cpu_percent,
                 sys_cpu_temp_c,
                 sys_load_1m,
+                sys_cpu_cores,
                 sys_mem_total_kb,
                 sys_mem_used_kb,
                 sys_mem_percent,
