@@ -27,6 +27,61 @@ function subSchedLabel(s) {
   }
   return '关闭';
 }
+function fmtSubExpire(expire) {
+  if (!expire || expire <= 0) return null;
+  const ms = expire * 1000;
+  const d = new Date(ms);
+  const pad = n => String(n).padStart(2, '0');
+  const dateStr = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const diff = ms - Date.now();
+  if (diff < 0) return { cls: 'err', text: `已过期 (${dateStr})` };
+  if (diff <= 7 * 86400000) return { cls: 'warn', text: `即将到期 (${dateStr})` };
+  return { cls: '', text: `到期 ${dateStr}` };
+}
+function renderSubTraffic(sub, compact) {
+  const u = sub && sub.userinfo;
+  if (!u) return '';
+  const total = Number(u.total) || 0;
+  const upload = Math.max(0, Number(u.upload) || 0);
+  const download = Math.max(0, Number(u.download) || 0);
+  const expire = Number(u.expire) || 0;
+  if (total <= 0 && expire <= 0) return '';
+
+  const exp = fmtSubExpire(expire);
+  if (total <= 0) {
+    return compact
+      ? `<div class="sub-traffic-mini"><span class="sub-traffic-exp ${exp.cls}">${esc(exp.text)}</span></div>`
+      : `<div class="sub-traffic"><div class="sub-traffic-head"><span class="sub-traffic-val">流量不限</span><span class="sub-traffic-exp ${exp.cls}">${esc(exp.text)}</span></div></div>`;
+  }
+
+  const used = upload + download;
+  const rem = Math.max(0, total - used);
+  const remPct = Math.max(0, Math.min(100, (rem / total) * 100));
+  const fillCls = remPct <= 10 ? 'err' : (remPct <= 30 ? 'warn' : '');
+  const tip = `已上传 ${fmtBytes(upload)} · 已下载 ${fmtBytes(download)} · 已用 ${fmtBytes(used)} · 剩余 ${fmtBytes(rem)} / ${fmtBytes(total)}${exp ? ' · ' + exp.text : ''}`;
+  const label = `剩余 ${fmtBytes(rem)} / ${fmtBytes(total)}`;
+
+  if (compact) {
+    return `
+      <div class="sub-traffic-mini" title="${esc(tip)}">
+        <div class="sub-traffic-head">
+          <span class="sub-traffic-val">${esc(label)}</span>
+          <span class="muted">${remPct.toFixed(0)}%</span>
+        </div>
+        <div class="sub-traffic-track"><div class="sub-traffic-fill ${fillCls}" style="width:${remPct.toFixed(1)}%"></div></div>
+        ${exp ? `<span class="sub-traffic-exp ${exp.cls}">${esc(exp.text)}</span>` : ''}
+      </div>`;
+  }
+
+  return `
+    <div class="sub-traffic" title="${esc(tip)}">
+      <div class="sub-traffic-head">
+        <span class="sub-traffic-val">${esc(label)} <span class="muted">(${remPct.toFixed(1)}%)</span></span>
+        ${exp ? `<span class="sub-traffic-exp ${exp.cls}">${esc(exp.text)}</span>` : `<span class="muted">已用 ${esc(fmtBytes(used))}</span>`}
+      </div>
+      <div class="sub-traffic-track"><div class="sub-traffic-fill ${fillCls}" style="width:${remPct.toFixed(1)}%"></div></div>
+    </div>`;
+}
 function renderSubscriptions(s) {
   syncViewModeBtns('sub-view-card-btn', 'sub-view-list-btn', SUB_VIEW_MODE);
   const list = s.subscriptions || [];
@@ -59,7 +114,7 @@ function renderSubscriptions(s) {
             return `
             <tr>
               <td class="td-ellipsis" title="${esc(sub.name)}" style="max-width:160px;font-weight:600;">${esc(sub.name)}</td>
-              <td>${stBadge}</td>
+              <td>${stBadge}${renderSubTraffic(sub, true)}</td>
               <td class="td-ellipsis mono muted" title="${esc(sub.url)}" style="max-width:240px;font-size:12px;">${esc(sub.url)}</td>
               <td style="font-size:12px;">${dupLabel(sub.dup_strategy)} · ${subSchedLabel(sub)}</td>
               <td class="td-num muted" style="font-size:12px;">
@@ -95,6 +150,7 @@ function renderSubscriptions(s) {
         <div class="item-badges">${stBadge}</div>
       </div>
       <div class="item-url" title="${esc(sub.url)}">${esc(sub.url)}</div>
+      ${renderSubTraffic(sub, false)}
       <div class="item-meta">
         重名策略: <b>${dupLabel(sub.dup_strategy)}</b> · 自动更新: <b>${subSchedLabel(sub)}</b><br>
         上次更新: ${fmtUnix(sub.last_updated_unix)}

@@ -3,7 +3,7 @@ pub mod fetch;
 pub mod formats;
 pub mod uri;
 
-pub use fetch::fetch_subscription_text;
+pub use fetch::{fetch_subscription, fetch_subscription_text};
 pub use formats::{parse_nodes_import, parse_subscription_content};
 
 #[cfg(test)]
