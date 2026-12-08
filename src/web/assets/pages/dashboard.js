@@ -576,7 +576,7 @@ function updateCaptureBadgeUi() {
     }
   }
   if (btn) {
-    btn.textContent = LOGS_PAUSED ? '▶ 恢复捕获' : '⏸ 暂停捕获';
+    btn.textContent = LOGS_PAUSED ? '恢复捕获' : '暂停捕获';
     btn.className = LOGS_PAUSED ? 'sm pri' : 'sm sec';
   }
 }
