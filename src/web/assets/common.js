@@ -318,13 +318,16 @@ function renderHeader(s) {
   if (mixedEl) {
     if (s.mixed_enabled) {
       const displayHost = (isWildcard && isLoopbackHost) ? listenIp : host;
-      mixedEl.textContent = displayHost + ':' + port;
+      const scopeTag = isWildcard ? ' (内网可用)' : ' (仅本机)';
+      mixedEl.textContent = displayHost + ':' + port + scopeTag;
       mixedEl.title = isWildcard
-        ? ('已监听 ' + listenIp + ':' + port + '（内网设备可填路由器/主机局域网 IP:' + port + '）')
+        ? ('已监听 ' + listenIp + ':' + port + '，内网所有设备可填写路由器/主机局域网 IP:' + port + ' 使用')
         : ('仅监听 ' + listenIp + ':' + port);
     } else {
-      mixedEl.textContent = ':' + port + ' 已关闭';
-      mixedEl.title = '混合代理未开启';
+      mixedEl.textContent = listenIp + ':' + port + ' 已关闭';
+      mixedEl.title = isWildcard
+        ? ('开启后将监听 ' + listenIp + ':' + port + '（内网所有设备可用）')
+        : ('开启后将监听 ' + listenIp + ':' + port);
     }
   }
   if (mixedBtn) {
@@ -369,8 +372,19 @@ async function toggleTproxy() {
     const next = !STATE.tproxy_enabled;
     await api('/api/tproxy', {method:'POST', body: JSON.stringify({enabled: next})});
     toast(next ? '透明代理已开启' : '透明代理已关闭');
-    refreshStatus();
+    await refreshStatus();
+    if (next) scheduleBurstStatusRefresh();
   } catch (e) { toast(e.message, 'err'); }
+}
+
+function scheduleBurstStatusRefresh() {
+  [1000, 2500].forEach(delay => {
+    setTimeout(() => {
+      if (!APP_BOOTED || document.hidden) return;
+      const canPoll = !CAN_POLL_FN || CAN_POLL_FN();
+      if (canPoll) refreshStatus();
+    }, delay);
+  });
 }
 
 async function toggleMixed() {
@@ -378,7 +392,8 @@ async function toggleMixed() {
     const next = !STATE.mixed_enabled;
     await api('/api/mixed', {method:'POST', body: JSON.stringify({enabled: next})});
     toast(next ? '混合代理已开启' : '混合代理已关闭');
-    refreshStatus();
+    await refreshStatus();
+    if (next) scheduleBurstStatusRefresh();
   } catch (e) { toast(e.message, 'err'); }
 }
 
@@ -595,7 +610,7 @@ function bootPage(onStatusUpdate, canPollFn = null, statusUrlFn = null) {
   POLL_MS = getPollMs();
   syncPollSelect();
   const mixedEl = document.getElementById('mixed-entry');
-  if (mixedEl) mixedEl.textContent = ':2334';
+  if (mixedEl) mixedEl.textContent = '0.0.0.0:2334';
   refreshStatus().finally(scheduleNextPoll);
 }
 
