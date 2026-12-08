@@ -335,8 +335,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
+        let is_local_host = state.tproxy_lan_if().is_none();
         let dns_task = tokio::spawn(async move {
-            if let Err(e) = dns::run_dns_server(dns_sock, dns_upstream, pool, rules).await {
+            if let Err(e) =
+                dns::run_dns_server(dns_sock, dns_upstream, pool, rules, is_local_host).await
+            {
                 eprintln!("[dns] fatal: {}", e);
             }
         });

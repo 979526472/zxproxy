@@ -124,6 +124,7 @@ pub async fn run_dns_server(
     upstream_addr: SocketAddr,
     pool: Arc<FakeIpPool>,
     rules: Arc<DomainRules>,
+    local_host_mode: bool,
 ) -> std::io::Result<()> {
     let listen_addr = sock.local_addr()?;
     let sock = Arc::new(sock);
@@ -142,7 +143,10 @@ pub async fn run_dns_server(
                 continue;
             }
         };
-        if !is_lan_ipv4(peer.ip()) {
+        if !local_host_mode && !is_lan_ipv4(peer.ip()) {
+            continue;
+        }
+        if local_host_mode && !peer.ip().is_ipv4() {
             continue;
         }
         let req_slice = &buf[..n];
@@ -239,7 +243,7 @@ mod tests {
         }]));
         let upstream: SocketAddr = "127.0.0.1:59999".parse().unwrap();
         let srv = tokio::spawn(async move {
-            let _ = run_dns_server(sock, upstream, pool, rules).await;
+            let _ = run_dns_server(sock, upstream, pool, rules, false).await;
         });
 
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
