@@ -281,15 +281,26 @@ function scheduleNextPoll() {
     scheduleNextPoll();
   }, POLL_MS);
 }
+let LAST_IMMEDIATE_REFRESH_AT = 0;
+function triggerImmediateRefresh() {
+  if (!APP_BOOTED || document.hidden) return;
+  const now = Date.now();
+  if (now - LAST_IMMEDIATE_REFRESH_AT < 300) return;
+  LAST_IMMEDIATE_REFRESH_AT = now;
+  const canPoll = !CAN_POLL_FN || CAN_POLL_FN();
+  if (canPoll) refreshStatus().finally(scheduleNextPoll);
+  else scheduleNextPoll();
+}
 document.addEventListener('visibilitychange', () => {
   if (!APP_BOOTED) return;
   if (document.hidden) {
     stopPolling();
   } else {
-    const canPoll = !CAN_POLL_FN || CAN_POLL_FN();
-    if (canPoll) refreshStatus();
-    scheduleNextPoll();
+    triggerImmediateRefresh();
   }
+});
+window.addEventListener('focus', () => {
+  triggerImmediateRefresh();
 });
 window.addEventListener('pagehide', () => {
   APP_BOOTED = false;

@@ -90,8 +90,8 @@ pub fn now_unix_secs() -> u64 {
 }
 
 pub const MAX_RECENT_CONNS: usize = 100;
-/// Lease TTL for on-demand connection log capture (covers up to 10s poll intervals).
-pub const RECENT_CONNS_LEASE_TTL_MS: u64 = 20_000;
+/// Lease TTL for on-demand connection log capture (keeps capture active across brief tab switches).
+pub const RECENT_CONNS_LEASE_TTL_MS: u64 = 120_000;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ConnRecord {
