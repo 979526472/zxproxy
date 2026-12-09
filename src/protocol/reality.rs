@@ -1,6 +1,8 @@
 //! Minimal, zero-bloat TLS 1.3 + XTLS REALITY client using `ring` (NEON) + `x25519-dalek`.
 //! Prioritizes `TLS_CHACHA20_POLY1305_SHA256` for optimal Cortex-A53 NEON throughput.
 
+use ml_kem::kem::{Decapsulate, Kem};
+use ml_kem::{Ciphertext, KeyExport, MlKem768};
 use ring::aead::{
     Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM, AES_256_GCM, CHACHA20_POLY1305,
 };
@@ -132,11 +134,12 @@ fn build_client_hello(
     sni: &str,
     client_random: &[u8; 32],
     eph_pub: &[u8; 32],
+    mlkem_ek: &[u8],
     server_pub: &[u8; 32],
     eph_secret: &StaticSecret,
     short_id: &[u8; 8],
 ) -> io::Result<(Vec<u8>, [u8; 32])> {
-    let mut body = Vec::with_capacity(256);
+    let mut body = Vec::with_capacity(1536);
     // legacy_version = TLS 1.2 (0x0303)
     body.extend_from_slice(&[0x03, 0x03]);
     // random (32 bytes)
@@ -145,8 +148,12 @@ fn build_client_hello(
     body.push(32);
     let sid_offset_in_body = body.len();
     body.extend_from_slice(&[0u8; 32]);
-    // cipher_suites (ChaCha20 first for Cortex-A53 NEON!)
-    let suites: [u16; 3] = [0x1303, 0x1301, 0x1302];
+    // cipher_suites: prefer AES-128-GCM when hardware AES-GCM is available, else ChaCha20-Poly1305
+    let suites: [u16; 3] = if crate::protocol::has_aes_gcm_hardware_support() {
+        [0x1301, 0x1303, 0x1302]
+    } else {
+        [0x1303, 0x1301, 0x1302]
+    };
     body.extend_from_slice(&((suites.len() * 2) as u16).to_be_bytes());
     for s in suites {
         body.extend_from_slice(&s.to_be_bytes());
@@ -167,8 +174,8 @@ fn build_client_hello(
         exts.extend_from_slice(&(sni_b.len() as u16).to_be_bytes());
         exts.extend_from_slice(sni_b);
     }
-    // 2. supported_groups (0x000a): x25519 (0x001d)
-    exts.extend_from_slice(&[0x00, 0x0a, 0x00, 0x04, 0x00, 0x02, 0x00, 0x1d]);
+    // 2. supported_groups (0x000a): X25519MLKEM768 (0x11ec), x25519 (0x001d)
+    exts.extend_from_slice(&[0x00, 0x0a, 0x00, 0x06, 0x00, 0x04, 0x11, 0xec, 0x00, 0x1d]);
     // 3. signature_algorithms (0x000d)
     let sigalgs: [u16; 7] = [0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0807];
     exts.extend_from_slice(&0x000du16.to_be_bytes());
@@ -181,10 +188,16 @@ fn build_client_hello(
     exts.extend_from_slice(&[0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04]);
     // 5. psk_key_exchange_modes (0x002d): psk_dhe_ke (0x01)
     exts.extend_from_slice(&[0x00, 0x2d, 0x00, 0x02, 0x01, 0x01]);
-    // 6. key_share (0x0033): x25519 (0x001d) + 32B eph_pub
+    // 6. key_share (0x0033): X25519MLKEM768 (0x11ec, 1184+32B) + x25519 (0x001d, 32B)
+    let mlkem_share_len = mlkem_ek.len() + 32;
+    let client_shares_len = (4 + mlkem_share_len) + (4 + 32);
     exts.extend_from_slice(&0x0033u16.to_be_bytes());
-    exts.extend_from_slice(&38u16.to_be_bytes()); // ext len
-    exts.extend_from_slice(&36u16.to_be_bytes()); // client_shares len
+    exts.extend_from_slice(&((client_shares_len + 2) as u16).to_be_bytes());
+    exts.extend_from_slice(&(client_shares_len as u16).to_be_bytes());
+    exts.extend_from_slice(&0x11ecu16.to_be_bytes());
+    exts.extend_from_slice(&(mlkem_share_len as u16).to_be_bytes());
+    exts.extend_from_slice(mlkem_ek);
+    exts.extend_from_slice(eph_pub);
     exts.extend_from_slice(&0x001du16.to_be_bytes());
     exts.extend_from_slice(&32u16.to_be_bytes());
     exts.extend_from_slice(eph_pub);
@@ -240,7 +253,12 @@ fn build_client_hello(
     Ok((ch, auth_key))
 }
 
-fn parse_server_hello(msg: &[u8]) -> io::Result<(u16, [u8; 32])> {
+enum ServerKeyShare {
+    X25519([u8; 32]),
+    X25519MlKem768 { ct: Vec<u8>, x25519_pub: [u8; 32] },
+}
+
+fn parse_server_hello(msg: &[u8]) -> io::Result<(u16, ServerKeyShare)> {
     // msg starts with 0x02, uint24 len
     if msg.len() < 4 + 2 + 32 + 1 {
         return Err(io::Error::new(
@@ -268,7 +286,7 @@ fn parse_server_hello(msg: &[u8]) -> io::Result<(u16, [u8; 32])> {
     let exts_len = u16::from_be_bytes([msg[p], msg[p + 1]]) as usize;
     p += 2;
     let end = (p + exts_len).min(msg.len());
-    let mut server_pub = None;
+    let mut server_share = None;
     while p + 4 <= end {
         let etype = u16::from_be_bytes([msg[p], msg[p + 1]]);
         let elen = u16::from_be_bytes([msg[p + 2], msg[p + 3]]) as usize;
@@ -282,22 +300,51 @@ fn parse_server_hello(msg: &[u8]) -> io::Result<(u16, [u8; 32])> {
             if group == 0x001d && klen == 32 && elen >= 4 + 32 {
                 let mut k = [0u8; 32];
                 k.copy_from_slice(&msg[p + 4..p + 36]);
-                server_pub = Some(k);
+                server_share = Some(ServerKeyShare::X25519(k));
+            } else if group == 0x11ec && klen == 1088 + 32 && elen >= 4 + 1088 + 32 {
+                let ct = msg[p + 4..p + 4 + 1088].to_vec();
+                let mut xpub = [0u8; 32];
+                xpub.copy_from_slice(&msg[p + 4 + 1088..p + 4 + 1088 + 32]);
+                server_share = Some(ServerKeyShare::X25519MlKem768 {
+                    ct,
+                    x25519_pub: xpub,
+                });
             }
         }
         p += elen;
     }
-    let spub = server_pub.ok_or_else(|| {
+    let share = server_share.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            "ServerHello missing X25519 key_share",
+            "ServerHello missing supported key_share",
         )
     })?;
-    Ok((cipher, spub))
+    Ok((cipher, share))
 }
 
-/// Verify REALITY temporary Ed25519 certificate signature = HMAC-SHA512(auth_key, ed25519_pubkey).
-fn verify_reality_cert(cert_msg: &[u8], auth_key: &[u8; 32]) -> bool {
+/// Extract the 3309-byte ML-DSA-65 signature from REALITY's X.509 certificate extension
+/// (`Id = 0.0`, `OCTET STRING` length 3309).
+fn extract_reality_mldsa65_sig(der: &[u8]) -> Option<&[u8]> {
+    const PREFIX: &[u8] = &[0x06, 0x01, 0x00, 0x04, 0x82, 0x0c, 0xed];
+    const SIG_LEN: usize = 3309;
+    let pos = der.windows(PREFIX.len()).position(|w| w == PREFIX)?;
+    let start = pos + PREFIX.len();
+    if start + SIG_LEN > der.len() {
+        return None;
+    }
+    Some(&der[start..start + SIG_LEN])
+}
+
+/// Verify REALITY temporary Ed25519 certificate signature = HMAC-SHA512(auth_key, ed25519_pubkey),
+/// and if `pqv` (1952-byte ML-DSA-65 verifying key) is provided, also verify the ML-DSA-65
+/// certificate extension signature over `HMAC-SHA512(auth_key, ed25519_pubkey || ch || sh)`.
+fn verify_reality_cert(
+    cert_msg: &[u8],
+    auth_key: &[u8; 32],
+    pqv: &[u8],
+    ch_msg: &[u8],
+    sh_msg: &[u8],
+) -> bool {
     // Certificate handshake msg: 0x0b, len(3), ctx_len(1), list_len(3), cert_len(3), der...
     if cert_msg.len() < 12 {
         return false;
@@ -338,13 +385,36 @@ fn verify_reality_cert(cert_msg: &[u8], auth_key: &[u8; 32]) -> bool {
     let ed_pubkey = &der[pk_pos..pk_pos + 32];
     let sig = &der[der.len() - 64..];
     let key = HmacKey::new(HMAC_SHA512, auth_key);
-    let ok = hmac::verify(&key, ed_pubkey, sig).is_ok();
-    #[cfg(test)]
-    eprintln!(
-        "[reality-dbg] Ed25519 cert found! der_len={} hmac_ok={}",
-        der_len, ok
-    );
-    ok
+    if hmac::verify(&key, ed_pubkey, sig).is_err() {
+        #[cfg(test)]
+        eprintln!(
+            "[reality-dbg] Ed25519 cert found! der_len={} hmac_ok=false",
+            der_len
+        );
+        return false;
+    }
+
+    if pqv.is_empty() {
+        return true;
+    }
+
+    let Some(mldsa_sig_bytes) = extract_reality_mldsa65_sig(der) else {
+        return false;
+    };
+    let Ok(vk_enc) = ml_dsa::EncodedVerifyingKey::<ml_dsa::MlDsa65>::try_from(pqv) else {
+        return false;
+    };
+    let vk = ml_dsa::VerifyingKey::<ml_dsa::MlDsa65>::decode(&vk_enc);
+    let Ok(mldsa_sig) = ml_dsa::Signature::<ml_dsa::MlDsa65>::try_from(mldsa_sig_bytes) else {
+        return false;
+    };
+
+    let mut ctx = hmac::Context::with_key(&key);
+    ctx.update(ed_pubkey);
+    ctx.update(ch_msg);
+    ctx.update(sh_msg);
+    let digest = ctx.sign();
+    vk.verify_with_context(digest.as_ref(), &[], &mldsa_sig)
 }
 
 async fn read_tls_record<S: AsyncRead + Unpin>(
@@ -443,11 +513,22 @@ pub struct RealityStream<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> RealityStream<S> {
+    #[allow(dead_code)]
     pub async fn connect(
+        inner: S,
+        sni: &str,
+        server_pub: &[u8; 32],
+        short_id: &[u8; 8],
+    ) -> io::Result<Self> {
+        Self::connect_with_pqv(inner, sni, server_pub, short_id, &[]).await
+    }
+
+    pub async fn connect_with_pqv(
         mut inner: S,
         sni: &str,
         server_pub: &[u8; 32],
         short_id: &[u8; 8],
+        pqv: &[u8],
     ) -> io::Result<Self> {
         let mut client_random = [0u8; 32];
         let mut eph_bytes = [0u8; 32];
@@ -458,11 +539,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RealityStream<S> {
 
         let eph_secret = StaticSecret::from(eph_bytes);
         let eph_pub = PublicKey::from(&eph_secret);
+        let (mlkem_dk, mlkem_ek) = MlKem768::generate_keypair();
+        let mlkem_ek_bytes = mlkem_ek.to_bytes();
 
         let (ch_msg, auth_key) = build_client_hello(
             sni,
             &client_random,
             eph_pub.as_bytes(),
+            mlkem_ek_bytes.as_slice(),
             server_pub,
             &eph_secret,
             short_id,
@@ -499,14 +583,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RealityStream<S> {
 
         let (cipher_u16, server_ks) = parse_server_hello(&sh_msg)?;
         let kind = CipherKind::from_u16(cipher_u16)?;
-        let tls_shared = eph_secret.diffie_hellman(&PublicKey::from(server_ks));
+        let tls_shared: Vec<u8> = match server_ks {
+            ServerKeyShare::X25519(spub) => eph_secret
+                .diffie_hellman(&PublicKey::from(spub))
+                .as_bytes()
+                .to_vec(),
+            ServerKeyShare::X25519MlKem768 { ct, x25519_pub } => {
+                let ct_arr = Ciphertext::<MlKem768>::try_from(ct.as_slice()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid ML-KEM-768 ciphertext")
+                })?;
+                let mlkem_ss = mlkem_dk.decapsulate(&ct_arr);
+                let x_ss = eph_secret.diffie_hellman(&PublicKey::from(x25519_pub));
+                let mut combined = Vec::with_capacity(64);
+                combined.extend_from_slice(mlkem_ss.as_slice());
+                combined.extend_from_slice(x_ss.as_bytes());
+                combined
+            }
+        };
 
         // TLS 1.3 Key Schedule
         let zeros = vec![0u8; kind.hash_len()];
         let empty_hash = hash_bytes(kind, &[]);
         let early_secret = Salt::new(kind.hkdf_alg(), &zeros).extract(&zeros);
         let derived1 = hkdf_expand_label(&early_secret, b"derived", &empty_hash, kind.hash_len());
-        let hs_secret = Salt::new(kind.hkdf_alg(), &derived1).extract(tls_shared.as_bytes());
+        let hs_secret = Salt::new(kind.hkdf_alg(), &derived1).extract(&tls_shared);
 
         let mut transcript = Vec::with_capacity(2048);
         transcript.extend_from_slice(&ch_msg);
@@ -564,8 +664,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RealityStream<S> {
                 }
                 let msg: Vec<u8> = hs_buf.drain(..4 + mlen).collect();
                 if mtype == 0x0b {
-                    // Certificate: verify REALITY HMAC-SHA512 temporary cert
-                    reality_verified = verify_reality_cert(&msg, &auth_key);
+                    // Certificate: verify REALITY HMAC-SHA512 temporary cert (+ optional ML-DSA-65 pqv)
+                    reality_verified = verify_reality_cert(&msg, &auth_key, pqv, &ch_msg, &sh_msg);
                 } else if mtype == 0x14 {
                     // Server Finished: verify MAC
                     let th_before_sf = hash_bytes(kind, &transcript);
@@ -869,10 +969,14 @@ mod tests {
         let server_pub = PublicKey::from(&server_secret);
         let short_id = [0xab, 0xcd, 0, 0, 0, 0, 0, 0];
 
+        let (_dk, ek) = MlKem768::generate_keypair();
+        let ek_bytes = ek.to_bytes();
+
         let (ch, auth_key) = build_client_hello(
             "www.apple.com",
             &client_random,
             eph_pub.as_bytes(),
+            ek_bytes.as_slice(),
             server_pub.as_bytes(),
             &eph_secret,
             &short_id,
@@ -882,5 +986,134 @@ mod tests {
         assert_eq!(ch[0], 0x01);
         assert_ne!(auth_key, [0u8; 32]);
         assert!(ch.windows(13).any(|w| w == b"www.apple.com"));
+        // Verify X25519MLKEM768 (0x11ec) and X25519 (0x001d) appear in ClientHello
+        let p_mlkem = ch.windows(4).position(|w| w == [0x11, 0xec, 0x04, 0xc0]);
+        let p_x25519 = ch.windows(4).position(|w| w == [0x00, 0x1d, 0x00, 0x20]);
+        assert!(p_mlkem.is_some() && p_x25519.is_some());
+        assert!(p_mlkem.unwrap() < p_x25519.unwrap());
+    }
+
+    #[test]
+    fn test_parse_server_hello_x25519_and_mlkem() {
+        // Synthetic ServerHello with X25519MLKEM768 (0x11ec)
+        let mut sh = vec![0x02, 0, 0, 0];
+        let mut body = vec![0x03, 0x03];
+        body.extend_from_slice(&[0x22u8; 32]); // random
+        body.push(0); // sid len
+        body.extend_from_slice(&0x1301u16.to_be_bytes());
+        body.push(0); // compression
+        let ext_len = 4 + 4 + 1088 + 32;
+        body.extend_from_slice(&(ext_len as u16).to_be_bytes());
+        body.extend_from_slice(&0x0033u16.to_be_bytes());
+        body.extend_from_slice(&((ext_len - 4) as u16).to_be_bytes());
+        body.extend_from_slice(&0x11ecu16.to_be_bytes());
+        body.extend_from_slice(&((1088 + 32) as u16).to_be_bytes());
+        body.extend_from_slice(&vec![0xabu8; 1088]);
+        body.extend_from_slice(&[0xcdu8; 32]);
+        let blen = body.len();
+        sh[1] = ((blen >> 16) & 0xff) as u8;
+        sh[2] = ((blen >> 8) & 0xff) as u8;
+        sh[3] = (blen & 0xff) as u8;
+        sh.extend_from_slice(&body);
+
+        let (cipher, share) = parse_server_hello(&sh).unwrap();
+        assert_eq!(cipher, 0x1301);
+        match share {
+            ServerKeyShare::X25519MlKem768 { ct, x25519_pub } => {
+                assert_eq!(ct.len(), 1088);
+                assert_eq!(x25519_pub, [0xcdu8; 32]);
+            }
+            ServerKeyShare::X25519(_) => panic!("expected X25519MlKem768"),
+        }
+    }
+
+    #[test]
+    fn test_verify_reality_cert_with_and_without_pqv() {
+        use ml_dsa::signature::Signer;
+        use ml_dsa::Keypair;
+
+        let auth_key = [0x55u8; 32];
+        let ed_pub = [0x66u8; 32];
+        let ch_msg = b"synthetic-client-hello";
+        let sh_msg = b"synthetic-server-hello";
+
+        let seed = ml_dsa::B32::default();
+        let sk = ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&seed);
+        let vk_bytes = sk.verifying_key().encode();
+
+        let hmac_key = HmacKey::new(HMAC_SHA512, &auth_key);
+        let ed_sig = hmac::sign(&hmac_key, &ed_pub);
+
+        let mut ctx = hmac::Context::with_key(&hmac_key);
+        ctx.update(&ed_pub);
+        ctx.update(ch_msg);
+        ctx.update(sh_msg);
+        let mldsa_digest = ctx.sign();
+        let mldsa_sig = sk.sign(mldsa_digest.as_ref()).encode();
+
+        // Build synthetic DER cert with Ed25519 SPKI, OID 0.0 + 3309-byte ML-DSA-65 sig, and trailing 64B HMAC
+        let mut der = Vec::with_capacity(3500);
+        der.extend_from_slice(&[0x30, 0x82, 0x0d, 0x00]); // outer stub
+        der.extend_from_slice(&[
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+        ]);
+        der.extend_from_slice(&ed_pub);
+        der.extend_from_slice(&[0x06, 0x01, 0x00, 0x04, 0x82, 0x0c, 0xed]);
+        der.extend_from_slice(mldsa_sig.as_slice());
+        der.extend_from_slice(ed_sig.as_ref());
+
+        // Wrap in TLS 1.3 Certificate handshake message: 0x0b, len(3), ctx_len(1)=0, list_len(3), cert_len(3), der
+        let list_len = 3 + der.len();
+        let msg_len = 1 + 3 + list_len;
+        let mut cert_msg = Vec::new();
+        cert_msg.push(0x0b);
+        cert_msg.extend_from_slice(&[
+            ((msg_len >> 16) & 0xff) as u8,
+            ((msg_len >> 8) & 0xff) as u8,
+            (msg_len & 0xff) as u8,
+        ]);
+        cert_msg.push(0); // ctx_len
+        cert_msg.extend_from_slice(&[
+            ((list_len >> 16) & 0xff) as u8,
+            ((list_len >> 8) & 0xff) as u8,
+            (list_len & 0xff) as u8,
+        ]);
+        cert_msg.extend_from_slice(&[
+            ((der.len() >> 16) & 0xff) as u8,
+            ((der.len() >> 8) & 0xff) as u8,
+            (der.len() & 0xff) as u8,
+        ]);
+        cert_msg.extend_from_slice(&der);
+
+        // Without pqv: passes Ed25519 HMAC
+        assert!(verify_reality_cert(
+            &cert_msg,
+            &auth_key,
+            &[],
+            ch_msg,
+            sh_msg
+        ));
+        // With valid pqv: passes both Ed25519 HMAC and ML-DSA-65
+        assert!(verify_reality_cert(
+            &cert_msg,
+            &auth_key,
+            vk_bytes.as_slice(),
+            ch_msg,
+            sh_msg
+        ));
+        // With tampered ClientHello transcript: fails ML-DSA-65
+        assert!(!verify_reality_cert(
+            &cert_msg,
+            &auth_key,
+            vk_bytes.as_slice(),
+            b"tampered",
+            sh_msg
+        ));
+        // With wrong pqv key: fails ML-DSA-65
+        let mut bad_vk = vk_bytes.to_vec();
+        bad_vk[0] ^= 0xff;
+        assert!(!verify_reality_cert(
+            &cert_msg, &auth_key, &bad_vk, ch_msg, sh_msg
+        ));
     }
 }

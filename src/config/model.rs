@@ -195,6 +195,12 @@ pub struct ProxyNode {
     pub reality_public_key: [u8; 32],
     #[serde(default)]
     pub reality_short_id: [u8; 8],
+    /// Optional REALITY post-quantum ML-DSA-65 verification public key (1952 bytes, from `pqv` / `mldsa65_verify`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reality_pqv: Vec<u8>,
+    /// Optional VLESS Encryption config string (e.g. `mlkem768x25519plus.native.0rtt.<key>`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub vless_encryption: String,
     #[serde(default = "default_supported")]
     pub supported: bool,
     #[serde(default)]
@@ -242,22 +248,27 @@ impl ProxyNode {
                 }
             }
             _ => {
+                let enc_prefix = if !self.vless_encryption.is_empty() {
+                    "VLESS+Enc"
+                } else {
+                    "VLESS"
+                };
                 if self.is_reality {
                     if !self.flow.is_empty() {
-                        "VLESS+REALITY+Vision".to_string()
+                        format!("{}+REALITY+Vision", enc_prefix)
                     } else {
-                        "VLESS+REALITY".to_string()
+                        format!("{}+REALITY", enc_prefix)
                     }
                 } else if self.ws_enabled {
                     if self.tls_enabled {
-                        "VLESS+TLS+WS".to_string()
+                        format!("{}+TLS+WS", enc_prefix)
                     } else {
-                        "VLESS+WS".to_string()
+                        format!("{}+WS", enc_prefix)
                     }
                 } else if self.tls_enabled {
-                    "VLESS+TLS".to_string()
+                    format!("{}+TLS", enc_prefix)
                 } else {
-                    "VLESS+TCP".to_string()
+                    format!("{}+TCP", enc_prefix)
                 }
             }
         }
@@ -277,6 +288,12 @@ impl ProxyNode {
                 if !self.flow.is_empty() {
                     obj.insert("flow".into(), serde_json::json!(self.flow));
                 }
+                if !self.vless_encryption.is_empty() {
+                    obj.insert(
+                        "encryption".into(),
+                        serde_json::json!(self.vless_encryption),
+                    );
+                }
                 if self.tls_enabled || self.is_reality {
                     let mut tls = serde_json::Map::new();
                     tls.insert("enabled".into(), serde_json::json!(true));
@@ -291,14 +308,17 @@ impl ProxyNode {
                         let sid = hex_encode(&self.reality_short_id)
                             .trim_end_matches("00")
                             .to_string();
-                        tls.insert(
-                            "reality".into(),
-                            serde_json::json!({
-                                "enabled": true,
-                                "public_key": pbk,
-                                "short_id": sid
-                            }),
-                        );
+                        let mut reality_obj = serde_json::Map::new();
+                        reality_obj.insert("enabled".into(), serde_json::json!(true));
+                        reality_obj.insert("public_key".into(), serde_json::json!(pbk));
+                        reality_obj.insert("short_id".into(), serde_json::json!(sid));
+                        if !self.reality_pqv.is_empty() {
+                            reality_obj.insert(
+                                "mldsa65_verify".into(),
+                                serde_json::json!(URL_SAFE_NO_PAD.encode(&self.reality_pqv)),
+                            );
+                        }
+                        tls.insert("reality".into(), serde_json::Value::Object(reality_obj));
                     }
                     obj.insert("tls".into(), serde_json::Value::Object(tls));
                 }
@@ -713,6 +733,8 @@ pub struct SbOutbound {
     #[serde(default)]
     pub flow: String,
     #[serde(default)]
+    pub encryption: String,
+    #[serde(default)]
     pub username: String,
     #[serde(default)]
     pub password: String,
@@ -746,6 +768,8 @@ pub struct SbReality {
     pub public_key: String,
     #[serde(default)]
     pub short_id: String,
+    #[serde(default, alias = "pqv")]
+    pub mldsa65_verify: String,
 }
 
 #[derive(Deserialize)]
@@ -809,6 +833,37 @@ pub fn parse_reality_pubkey(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// Parse REALITY post-quantum ML-DSA-65 verification key (`pqv` / `mldsa65_verify`, 1952 bytes).
+pub fn parse_reality_pqv(s: &str) -> Option<Vec<u8>> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let decoded = URL_SAFE_NO_PAD
+        .decode(trimmed)
+        .or_else(|_| URL_SAFE.decode(trimmed))
+        .ok()?;
+    if decoded.len() != 1952 {
+        return None;
+    }
+    Some(decoded)
+}
+
+/// Validate and normalize VLESS `encryption` string.
+/// Returns `Ok(normalized)` (`""` for empty/`"none"`, or the validated config string)
+/// or `Err(())` if the encryption scheme is unsupported or malformed.
+pub fn parse_vless_encryption_param(s: &str) -> Result<String, ()> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Ok(String::new());
+    }
+    if crate::protocol::vless_enc::VlessEncryptionConfig::parse(trimmed).is_ok() {
+        Ok(trimmed.to_string())
+    } else {
+        Err(())
+    }
+}
+
 pub fn parse_reality_short_id(s: &str) -> [u8; 8] {
     let mut out = [0u8; 8];
     let hex = s.trim();
@@ -848,17 +903,30 @@ pub fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
             let uuid = parse_uuid(&ob.uuid).ok()?;
             let reality_cfg = ob.tls.as_ref().and_then(|t| t.reality.as_ref());
             let is_reality = reality_cfg.map(|r| r.enabled).unwrap_or(false);
-            let (reality_public_key, reality_short_id, reality_ok) = if is_reality {
+            let (reality_public_key, reality_short_id, reality_pqv, reality_ok) = if is_reality {
                 let pk = reality_cfg.and_then(|r| parse_reality_pubkey(&r.public_key));
                 let sid = reality_cfg
                     .map(|r| parse_reality_short_id(&r.short_id))
                     .unwrap_or([0u8; 8]);
+                let pqv_raw = reality_cfg.map(|r| r.mldsa65_verify.trim()).unwrap_or("");
+                let (pqv, pqv_ok) = if pqv_raw.is_empty() {
+                    (Vec::new(), true)
+                } else {
+                    match parse_reality_pqv(pqv_raw) {
+                        Some(v) => (v, true),
+                        None => (Vec::new(), false),
+                    }
+                };
                 match pk {
-                    Some(k) => (k, sid, true),
-                    None => ([0u8; 32], sid, false),
+                    Some(k) => (k, sid, pqv, pqv_ok),
+                    None => ([0u8; 32], sid, pqv, false),
                 }
             } else {
-                ([0u8; 32], [0u8; 8], true)
+                ([0u8; 32], [0u8; 8], Vec::new(), true)
+            };
+            let (vless_encryption, enc_ok) = match parse_vless_encryption_param(&ob.encryption) {
+                Ok(v) => (v, true),
+                Err(()) => (ob.encryption.trim().to_string(), false),
             };
             let (ws_enabled, ws_path, ws_host, early_data_len) = match ob.transport {
                 Some(ref tr) if tr.kind == "ws" => {
@@ -893,7 +961,9 @@ pub fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
                 is_reality,
                 reality_public_key,
                 reality_short_id,
-                supported: reality_ok,
+                reality_pqv,
+                vless_encryption,
+                supported: reality_ok && enc_ok,
                 source_sub: None,
                 ip_preference,
                 openvpn: None,
@@ -919,6 +989,8 @@ pub fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
             is_reality: false,
             reality_public_key: [0u8; 32],
             reality_short_id: [0u8; 8],
+            reality_pqv: Vec::new(),
+            vless_encryption: String::new(),
             supported: true,
             source_sub: None,
             ip_preference,
@@ -944,6 +1016,8 @@ pub fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
             is_reality: false,
             reality_public_key: [0u8; 32],
             reality_short_id: [0u8; 8],
+            reality_pqv: Vec::new(),
+            vless_encryption: String::new(),
             supported: true,
             source_sub: None,
             ip_preference,
@@ -983,6 +1057,8 @@ pub fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
                 is_reality: false,
                 reality_public_key: [0u8; 32],
                 reality_short_id: [0u8; 8],
+                reality_pqv: Vec::new(),
+                vless_encryption: String::new(),
                 supported: true,
                 source_sub: None,
                 ip_preference,
@@ -1009,6 +1085,8 @@ pub fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
             is_reality: false,
             reality_public_key: [0u8; 32],
             reality_short_id: [0u8; 8],
+            reality_pqv: Vec::new(),
+            vless_encryption: String::new(),
             supported: true,
             source_sub: None,
             ip_preference,
@@ -1042,6 +1120,8 @@ pub fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
                 is_reality: false,
                 reality_public_key: [0u8; 32],
                 reality_short_id: [0u8; 8],
+                reality_pqv: Vec::new(),
+                vless_encryption: String::new(),
                 supported,
                 source_sub: None,
                 ip_preference,
@@ -1077,6 +1157,8 @@ mod tests {
             is_reality: true,
             reality_public_key: [7u8; 32],
             reality_short_id: [0xab, 0xcd, 0, 0, 0, 0, 0, 0],
+            reality_pqv: Vec::new(),
+            vless_encryption: String::new(),
             supported: true,
             source_sub: Some("sub_1".into()),
             ip_preference: Some(IpPreference::Auto),

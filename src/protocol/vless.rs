@@ -538,6 +538,7 @@ pub enum TransportStream {
     RealityWs(WsStream<RealityStream<TcpStream>>),
     PlainWs(WsStream<TcpStream>),
     Plain(TcpStream),
+    VlessEncrypted(Box<crate::protocol::vless_enc::VlessEncryptedStream<TransportStream>>),
 }
 
 impl TransportStream {
@@ -561,6 +562,7 @@ impl AsyncRead for TransportStream {
             TransportStream::RealityWs(s) => Pin::new(s).poll_read(cx, buf),
             TransportStream::PlainWs(s) => Pin::new(s).poll_read(cx, buf),
             TransportStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            TransportStream::VlessEncrypted(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -578,6 +580,7 @@ impl AsyncWrite for TransportStream {
             TransportStream::RealityWs(s) => Pin::new(s).poll_write(cx, buf),
             TransportStream::PlainWs(s) => Pin::new(s).poll_write(cx, buf),
             TransportStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            TransportStream::VlessEncrypted(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -589,6 +592,7 @@ impl AsyncWrite for TransportStream {
             TransportStream::RealityWs(s) => Pin::new(s).poll_flush(cx),
             TransportStream::PlainWs(s) => Pin::new(s).poll_flush(cx),
             TransportStream::Plain(s) => Pin::new(s).poll_flush(cx),
+            TransportStream::VlessEncrypted(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -600,6 +604,7 @@ impl AsyncWrite for TransportStream {
             TransportStream::RealityWs(s) => Pin::new(s).poll_shutdown(cx),
             TransportStream::PlainWs(s) => Pin::new(s).poll_shutdown(cx),
             TransportStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            TransportStream::VlessEncrypted(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -861,36 +866,41 @@ impl VlessStream {
         let _ = tcp.set_nodelay(true);
 
         let is_vision = node.flow == "xtls-rprx-vision";
+        let has_vless_enc = !node.vless_encryption.is_empty()
+            && !node.vless_encryption.eq_ignore_ascii_case("none");
         let vless_hdr = encode_vless_header(&node.uuid, &node.flow, target);
 
         let mut transport = if node.is_reality {
             let reality = tokio::time::timeout(
                 Duration::from_secs(6),
-                RealityStream::connect(
+                RealityStream::connect_with_pqv(
                     tcp,
                     &node.sni,
                     &node.reality_public_key,
                     &node.reality_short_id,
+                    &node.reality_pqv,
                 ),
             )
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "REALITY handshake timeout"))??;
 
             if node.ws_enabled {
-                let use_ed = node.early_data_len >= vless_hdr.len();
+                let use_ed = !has_vless_enc && node.early_data_len >= vless_hdr.len();
                 let ed = if use_ed {
                     Some(vless_hdr.as_slice())
                 } else {
                     None
                 };
                 let mut ws = WsStream::handshake(reality, &node.ws_host, &node.ws_path, ed).await?;
-                if !use_ed {
+                if !has_vless_enc && !use_ed {
                     ws.write_all(&vless_hdr).await?;
                 }
                 TransportStream::RealityWs(ws)
             } else {
                 let mut reality = reality;
-                reality.write_all(&vless_hdr).await?;
+                if !has_vless_enc {
+                    reality.write_all(&vless_hdr).await?;
+                }
                 TransportStream::Reality(reality)
             }
         } else if node.tls_enabled {
@@ -902,39 +912,62 @@ impl VlessStream {
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timeout"))??;
 
             if node.ws_enabled {
-                let use_ed = node.early_data_len >= vless_hdr.len();
+                let use_ed = !has_vless_enc && node.early_data_len >= vless_hdr.len();
                 let ed = if use_ed {
                     Some(vless_hdr.as_slice())
                 } else {
                     None
                 };
                 let mut ws = WsStream::handshake(tls, &node.ws_host, &node.ws_path, ed).await?;
-                if !use_ed {
+                if !has_vless_enc && !use_ed {
                     ws.write_all(&vless_hdr).await?;
                 }
                 TransportStream::TlsWs(ws)
             } else {
                 let mut tls = tls;
-                tls.write_all(&vless_hdr).await?;
+                if !has_vless_enc {
+                    tls.write_all(&vless_hdr).await?;
+                }
                 TransportStream::Tls(tls)
             }
         } else if node.ws_enabled {
-            let use_ed = node.early_data_len >= vless_hdr.len();
+            let use_ed = !has_vless_enc && node.early_data_len >= vless_hdr.len();
             let ed = if use_ed {
                 Some(vless_hdr.as_slice())
             } else {
                 None
             };
             let mut ws = WsStream::handshake(tcp, &node.ws_host, &node.ws_path, ed).await?;
-            if !use_ed {
+            if !has_vless_enc && !use_ed {
                 ws.write_all(&vless_hdr).await?;
             }
             TransportStream::PlainWs(ws)
         } else {
             let mut tcp = tcp;
-            tcp.write_all(&vless_hdr).await?;
+            if !has_vless_enc {
+                tcp.write_all(&vless_hdr).await?;
+            }
             TransportStream::Plain(tcp)
         };
+
+        if has_vless_enc {
+            let enc_cfg =
+                crate::protocol::vless_enc::VlessEncryptionConfig::parse(&node.vless_encryption)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let mut enc_stream = tokio::time::timeout(
+                Duration::from_secs(8),
+                crate::protocol::vless_enc::VlessEncryptedStream::handshake(transport, &enc_cfg),
+            )
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "VLESS encryption handshake timeout",
+                )
+            })??;
+            enc_stream.write_all(&vless_hdr).await?;
+            transport = TransportStream::VlessEncrypted(Box::new(enc_stream));
+        }
 
         transport.flush().await?;
 
@@ -1364,6 +1397,8 @@ mod tests {
             is_reality: false,
             reality_public_key: [0u8; 32],
             reality_short_id: [0u8; 8],
+            reality_pqv: Vec::new(),
+            vless_encryption: String::new(),
             supported: true,
             source_sub: None,
             ip_preference: None,

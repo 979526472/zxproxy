@@ -7,10 +7,14 @@ edition = "2021"
 aes = "0.8"
 askama = "0.12"
 base64 = "0.22"
+blake3 = "1.8"
 cbc = { version = "0.1", features = ["alloc"] }
+ctr = "0.9"
 getrandom = "0.2"
 libc = "0.2"
 md-5 = "0.10"
+ml-dsa = { version = "0.1", default-features = false, features = ["alloc"] }
+ml-kem = { version = "0.3", features = ["getrandom", "zeroize"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "std"] }

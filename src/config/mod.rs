@@ -3,10 +3,10 @@ pub mod store;
 
 pub use model::{
     format_local_timestamp, normalize_outbound_group, normalize_subscription, parse_daily_hm,
-    parse_reality_pubkey, parse_reality_short_id, parse_uuid, parse_ws_early_data,
-    sb_outbound_to_node, DomainGroup, IpGroup, IpPreference, LoadedConfig, OutboundGroup,
-    ProxyNode, SavedState, SbOutbound, Subscription, SubscriptionUserInfo,
-    MIN_URLTEST_INTERVAL_SECS,
+    parse_reality_pqv, parse_reality_pubkey, parse_reality_short_id, parse_uuid,
+    parse_vless_encryption_param, parse_ws_early_data, sb_outbound_to_node, DomainGroup, IpGroup,
+    IpPreference, LoadedConfig, OutboundGroup, ProxyNode, SavedState, SbOutbound, Subscription,
+    SubscriptionUserInfo, MIN_URLTEST_INTERVAL_SECS,
 };
 #[cfg(test)]
 pub use store::load_singbox_config;

@@ -258,6 +258,8 @@ mod tests {
             is_reality: false,
             reality_public_key: [0u8; 32],
             reality_short_id: [0u8; 8],
+            reality_pqv: Vec::new(),
+            vless_encryption: String::new(),
             supported: true,
             source_sub: None,
             ip_preference: None,

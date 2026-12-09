@@ -1,5 +1,6 @@
 use crate::config::{
-    parse_reality_pubkey, parse_reality_short_id, parse_uuid, parse_ws_early_data, ProxyNode,
+    parse_reality_pqv, parse_reality_pubkey, parse_reality_short_id, parse_uuid,
+    parse_vless_encryption_param, parse_ws_early_data, ProxyNode,
 };
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -131,18 +132,32 @@ impl UriSchemeParser for VlessUriParser {
             .unwrap_or_else(|| sni.clone());
         let tag = format_tag(&frag, &server, server_port);
         let flow = params.get("flow").cloned().unwrap_or_default();
-        let (reality_public_key, reality_short_id, reality_ok) = if is_reality {
+        let (reality_public_key, reality_short_id, reality_pqv, reality_ok) = if is_reality {
             let pk = params.get("pbk").and_then(|s| parse_reality_pubkey(s));
             let sid = params
                 .get("sid")
                 .map(|s| parse_reality_short_id(s))
                 .unwrap_or([0u8; 8]);
+            let pqv_raw = params.get("pqv").map(|s| s.trim()).unwrap_or("");
+            let (pqv, pqv_ok) = if pqv_raw.is_empty() {
+                (Vec::new(), true)
+            } else {
+                match parse_reality_pqv(pqv_raw) {
+                    Some(v) => (v, true),
+                    None => (Vec::new(), false),
+                }
+            };
             match pk {
-                Some(k) => (k, sid, true),
-                None => ([0u8; 32], sid, false),
+                Some(k) => (k, sid, pqv, pqv_ok),
+                None => ([0u8; 32], sid, pqv, false),
             }
         } else {
-            ([0u8; 32], [0u8; 8], true)
+            ([0u8; 32], [0u8; 8], Vec::new(), true)
+        };
+        let enc_raw = params.get("encryption").map(|s| s.as_str()).unwrap_or("");
+        let (vless_encryption, enc_ok) = match parse_vless_encryption_param(enc_raw) {
+            Ok(v) => (v, true),
+            Err(()) => (enc_raw.trim().to_string(), false),
         };
         Some(ProxyNode {
             protocol: "vless".to_string(),
@@ -164,7 +179,9 @@ impl UriSchemeParser for VlessUriParser {
             is_reality,
             reality_public_key,
             reality_short_id,
-            supported: reality_ok,
+            reality_pqv,
+            vless_encryption,
+            supported: reality_ok && enc_ok,
             source_sub: None,
             ip_preference: None,
             openvpn: None,
@@ -213,6 +230,8 @@ impl UriSchemeParser for Hysteria2UriParser {
             is_reality: false,
             reality_public_key: [0u8; 32],
             reality_short_id: [0u8; 8],
+            reality_pqv: Vec::new(),
+            vless_encryption: String::new(),
             supported: true,
             source_sub: None,
             ip_preference: None,
@@ -274,6 +293,8 @@ impl UriSchemeParser for TrojanUriParser {
             is_reality: false,
             reality_public_key: [0u8; 32],
             reality_short_id: [0u8; 8],
+            reality_pqv: Vec::new(),
+            vless_encryption: String::new(),
             supported: true,
             source_sub: None,
             ip_preference: None,
@@ -334,6 +355,8 @@ impl UriSchemeParser for HttpSocksUriParser {
             is_reality: false,
             reality_public_key: [0u8; 32],
             reality_short_id: [0u8; 8],
+            reality_pqv: Vec::new(),
+            vless_encryption: String::new(),
             supported: true,
             source_sub: None,
             ip_preference: None,

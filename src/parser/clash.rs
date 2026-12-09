@@ -1,5 +1,6 @@
 use crate::config::{
-    parse_reality_pubkey, parse_reality_short_id, parse_uuid, parse_ws_early_data, ProxyNode,
+    parse_reality_pqv, parse_reality_pubkey, parse_reality_short_id, parse_uuid,
+    parse_vless_encryption_param, parse_ws_early_data, ProxyNode,
 };
 
 fn unquote_yaml(val: &str) -> String {
@@ -67,12 +68,14 @@ struct ClashProxyFields {
     skip_cert_verify: bool,
     sni: String,
     flow: String,
+    encryption: String,
     network: String,
     ws_path: String,
     ws_host: String,
     max_early_data: usize,
     reality_pbk: String,
     reality_sid: String,
+    reality_pqv: String,
 }
 
 impl ClashProxyFields {
@@ -108,6 +111,7 @@ impl ClashProxyFields {
             (_, "skip-cert-verify") => self.skip_cert_verify = parse_yaml_bool(v),
             (_, "sni") | (_, "servername") => self.sni = unquote_yaml(v),
             (_, "flow") => self.flow = unquote_yaml(v),
+            (_, "encryption") => self.encryption = unquote_yaml(v),
             (_, "network") => self.network = unquote_yaml(v).to_ascii_lowercase(),
             ("ws-opts", "path") => self.ws_path = unquote_yaml(v),
             ("ws-opts", "max-early-data") => {
@@ -118,6 +122,9 @@ impl ClashProxyFields {
             ("headers", "host") => self.ws_host = unquote_yaml(v),
             ("reality-opts", "public-key") => self.reality_pbk = unquote_yaml(v),
             ("reality-opts", "short-id") => self.reality_sid = unquote_yaml(v),
+            ("reality-opts", "mldsa65-verify") | ("reality-opts", "pqv") => {
+                self.reality_pqv = unquote_yaml(v)
+            }
             _ => {}
         }
     }
@@ -160,14 +167,29 @@ impl ClashProxyFields {
                 } else {
                     self.ws_host
                 };
-                let (reality_public_key, reality_short_id, reality_ok) = if is_reality {
+                let (reality_public_key, reality_short_id, reality_pqv, reality_ok) = if is_reality
+                {
+                    let pqv_raw = self.reality_pqv.trim();
+                    let (pqv, pqv_ok) = if pqv_raw.is_empty() {
+                        (Vec::new(), true)
+                    } else {
+                        match parse_reality_pqv(pqv_raw) {
+                            Some(v) => (v, true),
+                            None => (Vec::new(), false),
+                        }
+                    };
                     match parse_reality_pubkey(&self.reality_pbk) {
-                        Some(k) => (k, parse_reality_short_id(&self.reality_sid), true),
-                        None => ([0u8; 32], [0u8; 8], false),
+                        Some(k) => (k, parse_reality_short_id(&self.reality_sid), pqv, pqv_ok),
+                        None => ([0u8; 32], [0u8; 8], pqv, false),
                     }
                 } else {
-                    ([0u8; 32], [0u8; 8], true)
+                    ([0u8; 32], [0u8; 8], Vec::new(), true)
                 };
+                let (vless_encryption, enc_ok) =
+                    match parse_vless_encryption_param(&self.encryption) {
+                        Ok(v) => (v, true),
+                        Err(()) => (self.encryption.trim().to_string(), false),
+                    };
                 Some(ProxyNode {
                     protocol: "vless".to_string(),
                     tag,
@@ -188,7 +210,9 @@ impl ClashProxyFields {
                     is_reality,
                     reality_public_key,
                     reality_short_id,
-                    supported: reality_ok,
+                    reality_pqv,
+                    vless_encryption,
+                    supported: reality_ok && enc_ok,
                     source_sub: None,
                     ip_preference: None,
                     openvpn: None,
@@ -235,6 +259,8 @@ impl ClashProxyFields {
                     is_reality: false,
                     reality_public_key: [0u8; 32],
                     reality_short_id: [0u8; 8],
+                    reality_pqv: Vec::new(),
+                    vless_encryption: String::new(),
                     supported: true,
                     source_sub: None,
                     ip_preference: None,
@@ -261,6 +287,8 @@ impl ClashProxyFields {
                 is_reality: false,
                 reality_public_key: [0u8; 32],
                 reality_short_id: [0u8; 8],
+                reality_pqv: Vec::new(),
+                vless_encryption: String::new(),
                 supported: true,
                 source_sub: None,
                 ip_preference: None,
@@ -286,6 +314,8 @@ impl ClashProxyFields {
                 is_reality: false,
                 reality_public_key: [0u8; 32],
                 reality_short_id: [0u8; 8],
+                reality_pqv: Vec::new(),
+                vless_encryption: String::new(),
                 supported: true,
                 source_sub: None,
                 ip_preference: None,
@@ -311,6 +341,8 @@ impl ClashProxyFields {
                 is_reality: false,
                 reality_public_key: [0u8; 32],
                 reality_short_id: [0u8; 8],
+                reality_pqv: Vec::new(),
+                vless_encryption: String::new(),
                 supported: true,
                 source_sub: None,
                 ip_preference: None,
@@ -359,6 +391,7 @@ pub fn parse_clash_proxy_json(val: &serde_json::Value) -> Option<ProxyNode> {
             }
         },
         flow: json_str(obj, "flow"),
+        encryption: json_str(obj, "encryption"),
         network: json_str(obj, "network").to_ascii_lowercase(),
         ..Default::default()
     };
@@ -383,6 +416,12 @@ pub fn parse_clash_proxy_json(val: &serde_json::Value) -> Option<ProxyNode> {
     if let Some(ro) = obj.get("reality-opts").and_then(|v| v.as_object()) {
         f.reality_pbk = json_str(ro, "public-key");
         f.reality_sid = json_str(ro, "short-id");
+        let pqv = json_str(ro, "mldsa65-verify");
+        f.reality_pqv = if pqv.is_empty() {
+            json_str(ro, "pqv")
+        } else {
+            pqv
+        };
     }
 
     f.into_proxy_node()

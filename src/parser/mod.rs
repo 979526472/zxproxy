@@ -273,4 +273,100 @@ proxies:
         assert!(nodes[0].ws_enabled);
         assert_eq!(nodes[0].ws_path, "/ws");
     }
+
+    #[test]
+    fn test_parse_vless_encryption_and_reality_pqv_uri() {
+        let enc_key_b64 = base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            [0x42u8; 32],
+        );
+        let pbk_b64 = base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            [0x77u8; 32],
+        );
+        let pqv_bytes = vec![0x5au8; 1952];
+        let pqv_b64 = base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            &pqv_bytes,
+        );
+        let enc_str = format!("mlkem768x25519plus.native.0rtt.{}", enc_key_b64);
+        let uri = format!(
+            "vless://11111111-1111-1111-1111-111111111111@198.51.100.10:443?encryption={}&security=reality&sni=cdn.example.com&fp=chrome&pbk={}&sid=01234567&pqv={}&type=tcp#test-pq",
+            enc_str, pbk_b64, pqv_b64
+        );
+        let nodes = parse_nodes_import(&uri).unwrap();
+        assert_eq!(nodes.len(), 1);
+        let n = &nodes[0];
+        assert!(n.supported);
+        assert!(n.is_reality);
+        assert!(n.tls_enabled);
+        assert_eq!(n.sni, "cdn.example.com");
+        assert_eq!(n.vless_encryption, enc_str);
+        assert_eq!(n.reality_pqv, pqv_bytes);
+        assert_eq!(n.transport_label(), "VLESS+Enc+REALITY");
+
+        // Sing-box JSON export & re-import roundtrip
+        let sb = n.to_singbox_json();
+        let reimported = parse_nodes_import(&sb.to_string()).unwrap();
+        assert_eq!(reimported.len(), 1);
+        assert!(reimported[0].supported);
+        assert_eq!(reimported[0].vless_encryption, n.vless_encryption);
+        assert_eq!(reimported[0].reality_pqv, n.reality_pqv);
+
+        // Invalid encryption / pqv must mark node as unsupported
+        let bad_enc_uri = format!(
+            "vless://11111111-1111-1111-1111-111111111111@198.51.100.10:443?encryption=unknown.mode&security=reality&sni=cdn.example.com&pbk={}&type=tcp#bad-enc",
+            pbk_b64
+        );
+        let bad_enc_nodes = parse_nodes_import(&bad_enc_uri).unwrap();
+        assert!(!bad_enc_nodes[0].supported);
+
+        let bad_pqv_uri = format!(
+            "vless://11111111-1111-1111-1111-111111111111@198.51.100.10:443?security=reality&sni=cdn.example.com&pbk={}&pqv=short&type=tcp#bad-pqv",
+            pbk_b64
+        );
+        let bad_pqv_nodes = parse_nodes_import(&bad_pqv_uri).unwrap();
+        assert!(!bad_pqv_nodes[0].supported);
+    }
+
+    #[test]
+    fn test_parse_vless_encryption_clash_yaml() {
+        let enc_key_b64 = base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            [0x42u8; 32],
+        );
+        let pbk_b64 = base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            [0x77u8; 32],
+        );
+        let pqv_bytes = vec![0x33u8; 1952];
+        let pqv_b64 = base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            &pqv_bytes,
+        );
+        let enc_str = format!("mlkem768x25519plus.native.0rtt.{}", enc_key_b64);
+        let yaml = format!(
+            r#"proxies:
+  - name: vless-enc-pq
+    type: vless
+    server: 198.51.100.20
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    tls: true
+    servername: example.com
+    encryption: {}
+    reality-opts:
+      public-key: {}
+      short-id: 01234567
+      mldsa65-verify: {}
+"#,
+            enc_str, pbk_b64, pqv_b64
+        );
+        let nodes = parse_subscription_content(&yaml).unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert!(nodes[0].supported);
+        assert!(nodes[0].is_reality);
+        assert_eq!(nodes[0].reality_pqv, pqv_bytes);
+        assert_eq!(nodes[0].vless_encryption, enc_str);
+    }
 }
