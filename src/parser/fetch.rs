@@ -1,3 +1,4 @@
+use crate::config::SubscriptionUserInfo;
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -8,6 +9,70 @@ use tokio_rustls::TlsConnector;
 const MAX_SUB_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 const FETCH_TIMEOUT_SECS: u64 = 15;
+
+pub struct FetchedSubscription {
+    pub text: String,
+    pub userinfo: Option<SubscriptionUserInfo>,
+}
+
+fn parse_userinfo_u64(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with('-') {
+        return None;
+    }
+    if let Ok(v) = s.parse::<u64>() {
+        return Some(v);
+    }
+    if let Ok(f) = s.parse::<f64>() {
+        if f.is_finite() && f >= 0.0 && f <= (u64::MAX as f64) {
+            return Some(f as u64);
+        }
+    }
+    None
+}
+
+/// Parse standard `Subscription-Userinfo` header value:
+/// e.g. `upload=1234; download=5678; total=10737418240; expire=1735689600`.
+pub fn parse_subscription_userinfo(raw: &str) -> Option<SubscriptionUserInfo> {
+    let mut info = SubscriptionUserInfo {
+        upload: 0,
+        download: 0,
+        total: 0,
+        expire: 0,
+    };
+    let mut has_any = false;
+    for part in raw.split(';').take(32) {
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        let Some(val) = parse_userinfo_u64(v) else {
+            continue;
+        };
+        match k.trim().to_ascii_lowercase().as_str() {
+            "upload" => {
+                info.upload = val;
+                has_any = true;
+            }
+            "download" => {
+                info.download = val;
+                has_any = true;
+            }
+            "total" => {
+                info.total = val;
+                has_any = true;
+            }
+            "expire" => {
+                info.expire = val;
+                has_any = true;
+            }
+            _ => {}
+        }
+    }
+    if !has_any || (info.upload == 0 && info.download == 0 && info.total == 0 && info.expire == 0) {
+        return None;
+    }
+    Some(info)
+}
 
 fn build_tls_connector() -> TlsConnector {
     TlsConnector::from(crate::protocol::vless::shared_tls_config(false))
@@ -183,7 +248,7 @@ async fn read_http_response<S: AsyncReadExt + Unpin>(
     Ok((status_code, headers, body))
 }
 
-pub async fn fetch_subscription_text(url: &str) -> Result<String, String> {
+pub async fn fetch_subscription(url: &str) -> Result<FetchedSubscription, String> {
     let mut current_url = url.trim().to_string();
     let tls_connector = build_tls_connector();
 
@@ -247,10 +312,21 @@ pub async fn fetch_subscription_text(url: &str) -> Result<String, String> {
             return Err(format!("订阅服务器返回 HTTP {}", status));
         }
 
-        return Ok(String::from_utf8_lossy(&body).into_owned());
+        let userinfo = headers
+            .get("subscription-userinfo")
+            .and_then(|v| parse_subscription_userinfo(v));
+
+        return Ok(FetchedSubscription {
+            text: String::from_utf8_lossy(&body).into_owned(),
+            userinfo,
+        });
     }
 
     Err("订阅重定向次数过多".to_string())
+}
+
+pub async fn fetch_subscription_text(url: &str) -> Result<String, String> {
+    fetch_subscription(url).await.map(|f| f.text)
 }
 
 #[cfg(test)]
@@ -285,5 +361,47 @@ mod tests {
     fn test_decode_chunked_body() {
         let raw = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
         assert_eq!(decode_chunked_body(raw).unwrap(), b"hello world");
+    }
+
+    #[test]
+    fn test_parse_subscription_userinfo() {
+        let info = parse_subscription_userinfo(
+            "upload=1024; download=2048; total=1099511627776; expire=1735689600",
+        )
+        .unwrap();
+        assert_eq!(info.upload, 1024);
+        assert_eq!(info.download, 2048);
+        assert_eq!(info.total, 1099511627776);
+        assert_eq!(info.expire, 1735689600);
+
+        // Case-insensitive keys, float strings, partial fields, unknown keys
+        let info2 =
+            parse_subscription_userinfo("UPLOAD=100.0; Total=5000; foo=bar; expire=-1").unwrap();
+        assert_eq!(info2.upload, 100);
+        assert_eq!(info2.download, 0);
+        assert_eq!(info2.total, 5000);
+        assert_eq!(info2.expire, 0);
+
+        // All-zero or empty returns None
+        assert!(parse_subscription_userinfo("").is_none());
+        assert!(parse_subscription_userinfo("upload=0; download=0; total=0; expire=0").is_none());
+        assert!(parse_subscription_userinfo("invalid").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_read_http_response_extracts_subscription_userinfo() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nSubscription-Userinfo: upload=512; download=1024; total=10240; expire=1800000000\r\nContent-Length: 2\r\n\r\nok";
+        let mut cursor = std::io::Cursor::new(&raw[..]);
+        let (status, headers, body) = read_http_response(&mut cursor).await.unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, b"ok");
+        let ui = headers
+            .get("subscription-userinfo")
+            .and_then(|v| parse_subscription_userinfo(v))
+            .unwrap();
+        assert_eq!(ui.upload, 512);
+        assert_eq!(ui.download, 1024);
+        assert_eq!(ui.total, 10240);
+        assert_eq!(ui.expire, 1800000000);
     }
 }

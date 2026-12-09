@@ -410,6 +410,18 @@ impl ProxyNode {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionUserInfo {
+    #[serde(default)]
+    pub upload: u64,
+    #[serde(default)]
+    pub download: u64,
+    #[serde(default)]
+    pub total: u64,
+    #[serde(default)]
+    pub expire: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Subscription {
     pub id: String,
@@ -435,6 +447,8 @@ pub struct Subscription {
     pub last_error: String,
     #[serde(default)]
     pub node_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub userinfo: Option<SubscriptionUserInfo>,
 }
 
 pub fn normalize_subscription(mut s: Subscription) -> Subscription {

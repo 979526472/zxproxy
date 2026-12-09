@@ -252,6 +252,99 @@ mod tests {
     }
 
     #[test]
+    fn test_subscription_userinfo_persistence_and_legacy_compat() {
+        use super::super::model::{Subscription, SubscriptionUserInfo};
+
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "zxproxy_test_sub_userinfo_{}.json",
+            std::process::id()
+        ));
+
+        let saved = SavedState {
+            active_node_tag: String::new(),
+            nodes: vec![],
+            groups: vec![],
+            ip_groups: vec![],
+            outbound_groups: vec![],
+            subscriptions: vec![
+                Subscription {
+                    id: "sub_with_info".into(),
+                    name: "WithInfo".into(),
+                    url: "https://example.com/sub1".into(),
+                    dup_strategy: "overwrite".into(),
+                    schedule_mode: "off".into(),
+                    interval_secs: 86400,
+                    daily_time: "04:00".into(),
+                    last_updated_unix: 1000,
+                    last_status: "ok".into(),
+                    last_error: String::new(),
+                    node_count: 5,
+                    userinfo: Some(SubscriptionUserInfo {
+                        upload: 1024,
+                        download: 2048,
+                        total: 10737418240,
+                        expire: 1800000000,
+                    }),
+                },
+                Subscription {
+                    id: "sub_without_info".into(),
+                    name: "NoInfo".into(),
+                    url: "https://example.com/sub2".into(),
+                    dup_strategy: "overwrite".into(),
+                    schedule_mode: "off".into(),
+                    interval_secs: 86400,
+                    daily_time: "04:00".into(),
+                    last_updated_unix: 1000,
+                    last_status: "ok".into(),
+                    last_error: String::new(),
+                    node_count: 2,
+                    userinfo: None,
+                },
+            ],
+            admin_password_hash: String::new(),
+            speedtest_target: "cloudflare".into(),
+            ip_preference: super::super::model::IpPreference::Auto,
+            mixed_enabled: false,
+        };
+        save_state_atomic(&path, &saved).unwrap();
+        let raw_json = fs::read_to_string(&path).unwrap();
+        assert_eq!(raw_json.matches("\"userinfo\"").count(), 1);
+
+        let loaded = load_saved_state(&path).unwrap();
+        assert_eq!(loaded.subscriptions.len(), 2);
+        assert_eq!(
+            loaded.subscriptions[0].userinfo,
+            Some(SubscriptionUserInfo {
+                upload: 1024,
+                download: 2048,
+                total: 10737418240,
+                expire: 1800000000,
+            })
+        );
+        assert_eq!(loaded.subscriptions[1].userinfo, None);
+
+        // Legacy state.json without userinfo field deserializes cleanly
+        let legacy_json = serde_json::json!({
+            "active_node_tag": "",
+            "nodes": [],
+            "groups": [],
+            "subscriptions": [{
+                "id": "sub_legacy",
+                "name": "Legacy",
+                "url": "https://example.com/legacy"
+            }]
+        })
+        .to_string();
+        fs::write(&path, legacy_json).unwrap();
+        let legacy_loaded = load_saved_state(&path).unwrap();
+        assert_eq!(legacy_loaded.subscriptions.len(), 1);
+        assert_eq!(legacy_loaded.subscriptions[0].userinfo, None);
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn test_load_singbox_config_errors() {
         assert!(load_singbox_config("/nonexistent/zxproxy_missing.json").is_err());
         let mut path = std::env::temp_dir();

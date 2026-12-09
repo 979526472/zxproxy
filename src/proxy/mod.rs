@@ -1,7 +1,7 @@
 use crate::config::{
     format_local_timestamp, hash_password, normalize_outbound_group, normalize_subscription,
     parse_daily_hm, save_state_atomic, verify_password, IpPreference, OutboundGroup, ProxyNode,
-    SavedState, Subscription, MIN_URLTEST_INTERVAL_SECS,
+    SavedState, Subscription, SubscriptionUserInfo, MIN_URLTEST_INTERVAL_SECS,
 };
 use crate::protocol::vless::dial_tcp_with_pref;
 use crate::protocol::{
@@ -941,6 +941,9 @@ impl AppState {
             if sub.node_count == 0 {
                 sub.node_count = old.node_count;
             }
+            if sub.userinfo.is_none() && sub.url == old.url {
+                sub.userinfo = old.userinfo.clone();
+            }
             subs[pos] = sub.clone();
         } else {
             subs.push(sub.clone());
@@ -1013,6 +1016,7 @@ impl AppState {
         &self,
         sub_id: &str,
         result: Result<Vec<ProxyNode>, String>,
+        userinfo: Option<SubscriptionUserInfo>,
     ) -> Result<ImportSummary, String> {
         let (strategy, exists) = {
             let subs = self.subscriptions.read().unwrap();
@@ -1042,6 +1046,7 @@ impl AppState {
                         s.last_status = "ok".to_string();
                         s.last_error.clear();
                         s.node_count = count;
+                        s.userinfo = userinfo;
                     }
                 }
                 self.persist_state();
@@ -1646,11 +1651,14 @@ pub async fn run_subscription_scheduler(state: Arc<AppState>) {
                 .collect()
         };
         for sub in due_subs {
-            let fetched = match crate::parser::fetch_subscription_text(&sub.url).await {
-                Ok(raw) => crate::parser::parse_subscription_content(&raw),
-                Err(e) => Err(e),
+            let (fetched, userinfo) = match crate::parser::fetch_subscription(&sub.url).await {
+                Ok(res) => (
+                    crate::parser::parse_subscription_content(&res.text),
+                    res.userinfo,
+                ),
+                Err(e) => (Err(e), None),
             };
-            match state.apply_subscription_result(&sub.id, fetched) {
+            match state.apply_subscription_result(&sub.id, fetched, userinfo) {
                 Ok(sum) => eprintln!(
                     "[sub] auto-updated [{}]: added={}, overwritten={}, skipped={}",
                     sub.name, sum.added, sum.overwritten, sum.skipped
@@ -2582,6 +2590,7 @@ mod tests {
             last_status: String::new(),
             last_error: String::new(),
             node_count: 2,
+            userinfo: None,
         };
         let rules = Arc::new(DomainRules::new(vec![
             DomainGroup {
@@ -2656,6 +2665,70 @@ mod tests {
         let dgs = st.rules.get_groups();
         assert_eq!(dgs[0].outbound, "__direct__");
         assert_eq!(dgs[1].outbound, "group:静态保留");
+    }
+
+    #[test]
+    fn test_subscription_userinfo_lifecycle() {
+        let rules = Arc::new(DomainRules::new(vec![]));
+        let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096));
+        let st = AppState::new(
+            vec![],
+            vec![],
+            vec![],
+            None,
+            String::new(),
+            pool,
+            rules,
+            "br0".into(),
+            15353,
+            12345,
+            2334,
+            None,
+        );
+
+        let sub = crate::config::Subscription {
+            id: "sub_ui".into(),
+            name: "机场".into(),
+            url: "https://example.com/sub1".into(),
+            dup_strategy: "overwrite".into(),
+            schedule_mode: "off".into(),
+            interval_secs: 86400,
+            daily_time: "04:00".into(),
+            last_updated_unix: 0,
+            last_status: String::new(),
+            last_error: String::new(),
+            node_count: 0,
+            userinfo: None,
+        };
+        st.upsert_subscription(sub.clone());
+
+        let ui = SubscriptionUserInfo {
+            upload: 100,
+            download: 200,
+            total: 1000,
+            expire: 1800000000,
+        };
+        st.apply_subscription_result("sub_ui", Ok(vec![dummy_node("N1")]), Some(ui.clone()))
+            .unwrap();
+        assert_eq!(st.get_subscriptions()[0].userinfo, Some(ui.clone()));
+
+        // Transient error preserves previous userinfo
+        assert!(st
+            .apply_subscription_result("sub_ui", Err("timeout".into()), None)
+            .is_err());
+        assert_eq!(st.get_subscriptions()[0].userinfo, Some(ui.clone()));
+
+        // Editing name with same URL preserves userinfo
+        let mut edited = sub.clone();
+        edited.name = "新名称".into();
+        st.upsert_subscription(edited);
+        assert_eq!(st.get_subscriptions()[0].userinfo, Some(ui));
+
+        // Changing URL clears userinfo until next update
+        let mut changed_url = sub;
+        changed_url.url = "https://example.com/sub2".into();
+        st.upsert_subscription(changed_url);
+        assert_eq!(st.get_subscriptions()[0].userinfo, None);
     }
 
     #[test]

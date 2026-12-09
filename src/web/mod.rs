@@ -1,7 +1,9 @@
 mod templates;
 
 use crate::config::{DomainGroup, IpGroup, IpPreference, OutboundGroup, Subscription};
-use crate::parser::{fetch_subscription_text, parse_nodes_import, parse_subscription_content};
+use crate::parser::{
+    fetch_subscription, fetch_subscription_text, parse_nodes_import, parse_subscription_content,
+};
 use crate::protocol::{normalize_speedtest_target, test_node_latency_with_target_and_pref};
 use crate::proxy::{run_urltest_for_group, AppState, ConnRecord, SpeedtestProgress};
 use crate::routing::{
@@ -1191,11 +1193,11 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                 };
                 match sub_url {
                     Some(url) => {
-                        let fetched = match fetch_subscription_text(&url).await {
-                            Ok(raw) => parse_subscription_content(&raw),
-                            Err(e) => Err(e),
+                        let (fetched, userinfo) = match fetch_subscription(&url).await {
+                            Ok(res) => (parse_subscription_content(&res.text), res.userinfo),
+                            Err(e) => (Err(e), None),
                         };
-                        match state.apply_subscription_result(&req.id, fetched) {
+                        match state.apply_subscription_result(&req.id, fetched, userinfo) {
                             Ok(summary) => {
                                 let subscriptions = state.get_subscriptions();
                                 let j = serde_json::json!({
