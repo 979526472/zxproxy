@@ -170,7 +170,7 @@ jobs:
           FINAL_NOTES="dist/release_notes.md"
 
           if ! gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release create "${TAG}" --title "${TAG}" --generate-notes
+            gh release create "${TAG}" --title "${TAG}" --notes ""
           fi
 
           gh release upload "${TAG}" dist/*.tar.gz dist/*.sha256 --clobber
@@ -181,20 +181,41 @@ jobs:
           path = sys.argv[1]
           text = open(path, "r", encoding="utf-8").read()
           text = re.sub(
+              r"\n*---\n*<!-- zxproxy-install-start -->.*?<!-- zxproxy-install-end -->\s*",
+              "",
+              text,
+              flags=re.DOTALL,
+          )
+          text = re.sub(
               r"<!-- zxproxy-install-start -->.*?<!-- zxproxy-install-end -->\s*",
               "",
               text,
               flags=re.DOTALL,
-          ).lstrip()
+          ).strip()
           open(path, "w", encoding="utf-8").write(text)
           PY
 
           if [ ! -s "${EXISTING_BODY}" ]; then
-            gh api "repos/${{ github.repository }}/releases/generate-notes" \
-              -f tag_name="${TAG}" --jq '.body // ""' > "${EXISTING_BODY}" || true
+            TAG_MSG="$(git tag -l --format='%(contents)' "${TAG}" | sed '/^[[:space:]]*$/d' || true)"
+            if [ -n "${TAG_MSG}" ]; then
+              git tag -l --format='%(contents)' "${TAG}" > "${EXISTING_BODY}"
+            else
+              git log -1 --format=%B "${TAG}" > "${EXISTING_BODY}" || true
+            fi
+            GEN_NOTES="$(gh api "repos/${{ github.repository }}/releases/generate-notes" \
+              -f tag_name="${TAG}" --jq '.body // ""' 2>/dev/null || true)"
+            if [ -n "${GEN_NOTES}" ]; then
+              printf '\n\n%s\n' "${GEN_NOTES}" >> "${EXISTING_BODY}"
+            fi
           fi
 
-          cat > "${FINAL_NOTES}" <<EOF
+          : > "${FINAL_NOTES}"
+          if [ -s "${EXISTING_BODY}" ]; then
+            cat "${EXISTING_BODY}" > "${FINAL_NOTES}"
+            printf '\n\n---\n\n' >> "${FINAL_NOTES}"
+          fi
+
+          cat >> "${FINAL_NOTES}" <<EOF
           <!-- zxproxy-install-start -->
           ## 快速安装
 
@@ -233,10 +254,5 @@ jobs:
           ---
           <!-- zxproxy-install-end -->
           EOF
-
-          if [ -s "${EXISTING_BODY}" ]; then
-            printf '\n' >> "${FINAL_NOTES}"
-            cat "${EXISTING_BODY}" >> "${FINAL_NOTES}"
-          fi
 
           gh release edit "${TAG}" --notes-file "${FINAL_NOTES}"
