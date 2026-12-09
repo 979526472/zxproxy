@@ -141,30 +141,74 @@ kill_zxproxy_procs() {
 check_linux_env() {
     OS=$(uname -s)
     if [ "$OS" != "Linux" ]; then
-        echo "[error] 仅支持 Linux 系统 (当前: $OS)" >&2
+        echo "[error] Linux only (current: $OS)" >&2
         exit 1
     fi
     if [ "$(id -u)" -ne 0 ]; then
-        echo "[error] 需要 root 权限执行（请使用 sudo 运行）" >&2
+        echo "[error] root privileges required (please run with sudo)" >&2
         exit 1
     fi
     if ! command -v iptables >/dev/null 2>&1 && ! command -v nft >/dev/null 2>&1; then
-        echo "[error] 缺少 iptables 或 nftables (nft)，无法启用透明代理，请先安装" >&2
+        echo "[error] neither iptables nor nftables (nft) found; please install one first" >&2
         exit 1
     fi
 }
 
+detect_musl_target() {
+    case "$(uname -m)" in
+        x86_64|amd64)
+            echo "x86_64-unknown-linux-musl"
+            ;;
+        aarch64|arm64)
+            echo "aarch64-unknown-linux-musl"
+            ;;
+        armv7l|armhf)
+            echo "armv7-unknown-linux-musleabihf"
+            ;;
+        *)
+            echo ""
+            ;;
+    esac
+}
+
 find_source_bin() {
-    for candidate in \
-        "$SCRIPT_DIR/zxproxy" \
-        "$SCRIPT_DIR/../target/release/zxproxy" \
-        "./zxproxy" \
-        "./target/release/zxproxy"; do
-        if [ -x "$candidate" ]; then
-            echo "$candidate"
+    if [ -n "${ZXPROXY_BIN:-}" ]; then
+        if [ -x "$ZXPROXY_BIN" ]; then
+            echo "$ZXPROXY_BIN"
             return 0
         fi
+        return 1
+    fi
+
+    if [ "$SCRIPT_DIR" != "$DIR" ] && [ -x "$SCRIPT_DIR/zxproxy" ]; then
+        echo "$SCRIPT_DIR/zxproxy"
+        return 0
+    fi
+
+    if [ -x "./zxproxy" ]; then
+        echo "./zxproxy"
+        return 0
+    fi
+
+    TARGET_TRIPLE=$(detect_musl_target)
+    BEST=""
+    for target_root in "$SCRIPT_DIR/../target" "./target"; do
+        for rel in \
+            "release/zxproxy" \
+            ${TARGET_TRIPLE:+"$TARGET_TRIPLE/release/zxproxy"}; do
+            candidate="$target_root/$rel"
+            if [ -x "$candidate" ]; then
+                if [ -z "$BEST" ] || [ "$candidate" -nt "$BEST" ]; then
+                    BEST="$candidate"
+                fi
+            fi
+        done
     done
+
+    if [ -n "$BEST" ]; then
+        echo "$BEST"
+        return 0
+    fi
     return 1
 }
 
@@ -200,9 +244,10 @@ case "$1" in
     install|upgrade)
         check_linux_env
         SRC_BIN=$(find_source_bin) || {
-            echo "[error] 未找到可执行二进制文件（请先编译 cargo build --release --locked 或将 zxproxy 放在同目录）" >&2
+            echo "[error] zxproxy binary not found (build with 'cargo build --release --locked' or place zxproxy in the same directory)" >&2
             exit 1
         }
+        echo "Using binary: $SRC_BIN"
         mkdir -p "$DIR"
         if [ "$1" = "upgrade" ] && [ -x "$DIR/zxproxy.sh" ]; then
             /bin/sh "$DIR/zxproxy.sh" stop || true

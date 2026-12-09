@@ -52,6 +52,18 @@ const DOMAIN_PRESETS = {
     name: 'Spotify',
     outbound: '__default__',
     domains: ['spotify.com', 'scdn.co', 'spotifycdn.com', 'pscdn.co', 'spoti.fi', 'spotify.link', 'byspotify.com', 'spotilocal.com', 'tospotify.com', 'spotifycharts.com', 'spotify.design', 'spotifyjobs.com']
+  },
+  wikipedia: {
+    name: '维基百科',
+    outbound: '__default__',
+    domains: [
+      'wikipedia.org', 'wikipedia.com', 'w.wiki',
+      'wikimedia.org', 'wikimediafoundation.org', 'wikimedia.net',
+      'mediawiki.org', 'wikidata.org', 'wiktionary.org',
+      'wikisource.org', 'wikibooks.org', 'wikiquote.org',
+      'wikinews.org', 'wikiversity.org', 'wikivoyage.org',
+      'wikifunctions.org', 'toolforge.org', 'wmcloud.org', 'wmflabs.org'
+    ]
   }
 };
 
