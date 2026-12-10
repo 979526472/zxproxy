@@ -14,7 +14,7 @@ use tokio::sync::Mutex;
 
 const HY2_TCP_REQ_ID: u64 = 0x401;
 const MAX_HY2_POOL_ENTRIES: usize = 8;
-const HY2_POOL_IDLE_TTL: Duration = Duration::from_secs(180);
+const HY2_POOL_IDLE_TTL: Duration = Duration::from_secs(300);
 
 type PoolKey = (String, u16, String, String, bool, String);
 
