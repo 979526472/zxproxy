@@ -383,31 +383,68 @@ function calcTrafficRates(upBytes, downBytes) {
   return {upRate, downRate};
 }
 
+function metricLevelClass(val, warnAt, errAt, normalCls = 'val-ok') {
+  if (val == null || !Number.isFinite(Number(val))) return '';
+  const n = Number(val);
+  if (n >= errAt) return 'val-err';
+  if (n >= warnAt) return 'val-warn';
+  return normalCls;
+}
+
 function renderDashboard(s) {
-  document.getElementById('st-active-node').textContent = s.active_node_tag || '无可用节点';
+  const activeNodeEl = document.getElementById('st-active-node');
+  activeNodeEl.textContent = s.active_node_tag || '无可用节点';
+  activeNodeEl.className = s.active_node_tag ? 'stat-val' : 'stat-val val-warn';
+
   const uptimeTxt = fmtDur(s.uptime_secs);
   document.getElementById('st-uptime').textContent = '运行时长: ' + uptimeTxt;
-  document.getElementById('st-active-conns').textContent = s.active_conns;
+
+  const activeConnsEl = document.getElementById('st-active-conns');
+  activeConnsEl.textContent = s.active_conns;
+  activeConnsEl.className = s.active_conns > 0 ? 'val-pri' : '';
+
   document.getElementById('st-total-conns').textContent = s.total_conns;
-  document.getElementById('st-failed-conns').textContent = s.failed_conns;
+  const failedConnsEl = document.getElementById('st-failed-conns');
+  failedConnsEl.textContent = s.failed_conns;
+  failedConnsEl.className = s.failed_conns > 0 ? 'val-err' : '';
 
   const {upRate, downRate} = calcTrafficRates(s.bytes_up || 0, s.bytes_down || 0);
-  document.getElementById('st-speed').textContent = `↑ ${fmtSpeed(upRate)} · ↓ ${fmtSpeed(downRate)}`;
+  document.getElementById('st-speed').innerHTML =
+    `<span class="val-info">↑ ${fmtSpeed(upRate)}</span> <span class="muted">·</span> <span class="val-ok">↓ ${fmtSpeed(downRate)}</span>`;
   document.getElementById('st-traffic').textContent = `↑ ${fmtBytes(s.bytes_up)} / ↓ ${fmtBytes(s.bytes_down)}`;
   document.getElementById('st-fakeip').textContent = s.fakeip_count;
 
+  const cpuEl = document.getElementById('st-cpu');
   const cpuTxt = s.sys_cpu_percent != null ? `CPU ${s.sys_cpu_percent.toFixed(1)}%` : 'CPU -';
-  const tempTxt = s.sys_cpu_temp_c != null ? ` · ${s.sys_cpu_temp_c.toFixed(1)}°C` : '';
-  document.getElementById('st-cpu').textContent = cpuTxt + tempTxt;
+  const cpuCls = metricLevelClass(s.sys_cpu_percent, 60, 85, 'val-pri');
+  let cpuHtml = `<span class="${cpuCls}">${cpuTxt}</span>`;
+  if (s.sys_cpu_temp_c != null && Number.isFinite(Number(s.sys_cpu_temp_c))) {
+    const tempCls = metricLevelClass(s.sys_cpu_temp_c, 65, 80, 'val-temp');
+    cpuHtml += ` <span class="muted">·</span> <span class="${tempCls}">${Number(s.sys_cpu_temp_c).toFixed(1)}°C</span>`;
+  }
+  cpuEl.innerHTML = cpuHtml;
 
+  const memEl = document.getElementById('st-mem');
   const memPct = `${s.sys_mem_percent.toFixed(0)}%`;
   const memMb = s.sys_mem_total_kb > 0
     ? ` (${Math.round(s.sys_mem_used_kb / 1024)}/${Math.round(s.sys_mem_total_kb / 1024)}M)`
     : '';
-  document.getElementById('st-mem').textContent = memPct + memMb;
-  document.getElementById('st-rss').textContent = `${(s.rss_kb / 1024).toFixed(1)} MB`;
-  document.getElementById('st-load').textContent = s.sys_load_1m != null ? s.sys_load_1m.toFixed(2) : '-';
-  document.getElementById('st-sys-uptime').textContent = uptimeTxt;
+  memEl.textContent = memPct + memMb;
+  memEl.className = metricLevelClass(s.sys_mem_percent, 70, 88, 'val-ok');
+
+  const rssEl = document.getElementById('st-rss');
+  rssEl.textContent = `${(s.rss_kb / 1024).toFixed(1)} MB`;
+  rssEl.className = 'val-rss';
+
+  const loadEl = document.getElementById('st-load');
+  const cores = SYS_CPU_CORES >= 1 ? SYS_CPU_CORES : 1;
+  const loadRatio = s.sys_load_1m != null ? s.sys_load_1m / cores : null;
+  loadEl.textContent = s.sys_load_1m != null ? s.sys_load_1m.toFixed(2) : '-';
+  loadEl.className = metricLevelClass(loadRatio, 0.7, 1.0, 'val-info');
+
+  const sysUptimeEl = document.getElementById('st-sys-uptime');
+  sysUptimeEl.textContent = uptimeTxt;
+  sysUptimeEl.className = 'val-strong';
   recordMetrics(s);
   ingestRecentConns(s && s.recent_conns);
   renderRecentConns(s);
