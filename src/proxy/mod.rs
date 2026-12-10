@@ -209,6 +209,8 @@ pub struct AppState {
     pub recent_conns_lease_until_ms: AtomicU64,
     pub recent_conns_limit: AtomicUsize,
     pub next_conn_id: AtomicU64,
+    pub max_active_conns: u64,
+    pub urltest_concurrency: usize,
 }
 
 impl AppState {
@@ -285,6 +287,8 @@ impl AppState {
             recent_conns_lease_until_ms: AtomicU64::new(0),
             recent_conns_limit: AtomicUsize::new(MAX_RECENT_CONNS),
             next_conn_id: AtomicU64::new(1),
+            max_active_conns: MAX_ACTIVE_CONNS,
+            urltest_concurrency: 8,
         }
     }
 
@@ -296,6 +300,16 @@ impl AppState {
 
     pub fn with_mixed_listen_ip(mut self, ip: std::net::IpAddr) -> Self {
         self.mixed_listen_ip = ip;
+        self
+    }
+
+    pub fn with_max_active_conns(mut self, max_conns: u64) -> Self {
+        self.max_active_conns = max_conns.max(256);
+        self
+    }
+
+    pub fn with_urltest_concurrency(mut self, concurrency: usize) -> Self {
+        self.urltest_concurrency = concurrency.max(1);
         self
     }
 
@@ -1419,10 +1433,15 @@ pub async fn run_urltest_for_group(
 
     let target_id = effective_group_speedtest_target(&group, &state.get_speedtest_target());
     let global_pref = state.get_ip_preference();
+    let sem = Arc::new(tokio::sync::Semaphore::new(
+        state.urltest_concurrency.max(1),
+    ));
     let mut handles = Vec::with_capacity(target_nodes.len());
     for node in target_nodes {
         let tid = target_id.clone();
+        let sem_c = Arc::clone(&sem);
         handles.push(tokio::spawn(async move {
+            let _permit = sem_c.acquire_owned().await;
             let tag = node.tag.clone();
             let res = test_node_latency_with_target_and_pref(&node, &tid, global_pref).await;
             (tag, res)
@@ -1856,7 +1875,7 @@ pub async fn run_transparent_proxy(listener: TcpListener, state: Arc<AppState>) 
             drop(inbound);
             continue;
         }
-        if state.active_conns.load(Ordering::Relaxed) >= MAX_ACTIVE_CONNS {
+        if state.active_conns.load(Ordering::Relaxed) >= state.max_active_conns {
             drop(inbound);
             continue;
         }
@@ -1944,7 +1963,7 @@ pub async fn run_mixed_proxy(listener: TcpListener, state: Arc<AppState>) -> io:
             continue;
         }
         peer.set_ip(normalized_ip);
-        if state.active_conns.load(Ordering::Relaxed) >= MAX_ACTIVE_CONNS {
+        if state.active_conns.load(Ordering::Relaxed) >= state.max_active_conns {
             drop(stream);
             continue;
         }

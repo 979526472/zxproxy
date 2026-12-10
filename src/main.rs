@@ -82,6 +82,37 @@ async fn bind_udp_with_fallback(
     ))
 }
 
+struct ResourceProfile {
+    workers: usize,
+    max_blocking_threads: usize,
+    max_active_conns: u64,
+    urltest_concurrency: usize,
+    nofile_limit: u64,
+}
+
+impl ResourceProfile {
+    fn from_cores(cores: usize, workers_override: Option<usize>) -> Self {
+        let c = cores.max(1);
+        let workers = workers_override
+            .filter(|&w| w >= 1)
+            .unwrap_or_else(|| c.clamp(1, 8));
+        let max_blocking_threads = c.saturating_mul(4).clamp(8, 32);
+        let max_active_conns = (c as u64).saturating_mul(512).clamp(1024, 8192);
+        let urltest_concurrency = c.saturating_mul(4).clamp(8, 24);
+        let nofile_limit = max_active_conns
+            .saturating_mul(2)
+            .saturating_add(1024)
+            .clamp(8192, 32768);
+        Self {
+            workers,
+            max_blocking_threads,
+            max_active_conns,
+            urltest_concurrency,
+            nofile_limit,
+        }
+    }
+}
+
 fn parse_arg(args: &[String], flag: &str, default: &str) -> String {
     for i in 0..args.len() {
         if args[i] == flag && i + 1 < args.len() {
@@ -101,8 +132,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(e) => eprintln!("[sys] warn: sched_setaffinity failed: {}", e),
     }
 
-    // 2. Raise open file descriptor limit (default 1024 -> 8192)
-    match sys::raise_nofile_limit(8192) {
+    let detected_cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(1);
+    let workers_override = parse_arg(&args, "--workers", "")
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| n >= 1);
+    let profile = ResourceProfile::from_cores(detected_cores, workers_override);
+
+    // 2. Raise open file descriptor limit adaptively based on hardware capacity
+    match sys::raise_nofile_limit(profile.nofile_limit) {
         Ok(n) => eprintln!("[sys] RLIMIT_NOFILE raised to {}", n),
         Err(e) => eprintln!("[sys] warn: raise RLIMIT_NOFILE failed: {}", e),
     }
@@ -260,21 +301,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rules = Arc::new(DomainRules::new(groups));
     let ip_rules = Arc::new(IpRules::new(ip_groups));
 
-    let workers: usize = parse_arg(&args, "--workers", "")
-        .parse()
-        .ok()
-        .filter(|&n: &usize| n >= 1)
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .max(1)
-        });
     sys::trim_heap();
+    eprintln!(
+        "[sys] profile: cores={}, workers={}, blocking={}, max_conns={}, urltest_conc={}",
+        detected_cores,
+        profile.workers,
+        profile.max_blocking_threads,
+        profile.max_active_conns,
+        profile.urltest_concurrency
+    );
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(workers)
-        .max_blocking_threads(4)
-        .thread_stack_size(512 * 1024)
+        .worker_threads(profile.workers)
+        // Blocking threads are spawned lazily on demand (e.g. lookup_host) and
+        // exit automatically after 10s idle, so scaling with cores costs 0 at rest
+        // while preventing DNS/blocking bottlenecks on busy multi-core gateways.
+        .max_blocking_threads(profile.max_blocking_threads)
+        // Linux commits stack pages on demand (virtual only until touched), so 1 MiB
+        // protects deep TLS/PQ/JSON stacks without increasing idle RSS.
+        .thread_stack_size(1024 * 1024)
         .enable_all()
         .build()?;
 
@@ -329,7 +373,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 state_path,
             )
             .with_ip_rules(ip_rules, tcp_v6_port)
-            .with_mixed_listen_ip(mixed_listen.ip()),
+            .with_mixed_listen_ip(mixed_listen.ip())
+            .with_max_active_conns(profile.max_active_conns)
+            .with_urltest_concurrency(profile.urltest_concurrency),
         );
         state.set_speedtest_target(&saved_speedtest_target);
         state.set_ip_preference(saved_ip_preference);
@@ -490,5 +536,37 @@ mod tests {
             .unwrap_err();
             assert!(err.contains("are all in use"));
         }
+    }
+
+    #[test]
+    fn test_resource_profile_adapts_to_hardware() {
+        // 2-core router: minimal footprint, safe connection cap
+        let router = ResourceProfile::from_cores(2, None);
+        assert_eq!(router.workers, 2);
+        assert_eq!(router.max_blocking_threads, 8);
+        assert_eq!(router.max_active_conns, 1024);
+        assert_eq!(router.urltest_concurrency, 8);
+        assert_eq!(router.nofile_limit, 8192);
+
+        // 6-core PC: balanced parallelism and higher connection capacity
+        let pc = ResourceProfile::from_cores(6, None);
+        assert_eq!(pc.workers, 6);
+        assert_eq!(pc.max_blocking_threads, 24);
+        assert_eq!(pc.max_active_conns, 3072);
+        assert_eq!(pc.urltest_concurrency, 24);
+        assert_eq!(pc.nofile_limit, 8192);
+
+        // 10c/16t server/gateway: workers capped at 8 to stay lightweight at rest,
+        // while blocking/conns/nofile scale up for high-concurrency traffic
+        let srv = ResourceProfile::from_cores(16, None);
+        assert_eq!(srv.workers, 8);
+        assert_eq!(srv.max_blocking_threads, 32);
+        assert_eq!(srv.max_active_conns, 8192);
+        assert_eq!(srv.urltest_concurrency, 24);
+        assert_eq!(srv.nofile_limit, 17408);
+
+        // Explicit --workers override is respected
+        let custom = ResourceProfile::from_cores(16, Some(12));
+        assert_eq!(custom.workers, 12);
     }
 }
