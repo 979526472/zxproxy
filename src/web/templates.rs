@@ -332,6 +332,7 @@ mod tests {
             "id=\"st-mem\"",
             "id=\"st-rss\"",
             "id=\"st-load\"",
+            "id=\"st-sys-uptime\"",
             "id=\"chart-wrap-cpu-mem\"",
             "id=\"chart-tip-cpu-mem\"",
             "id=\"chart-wrap-load\"",

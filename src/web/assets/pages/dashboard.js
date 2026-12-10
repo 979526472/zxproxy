@@ -385,7 +385,8 @@ function calcTrafficRates(upBytes, downBytes) {
 
 function renderDashboard(s) {
   document.getElementById('st-active-node').textContent = s.active_node_tag || '无可用节点';
-  document.getElementById('st-uptime').textContent = '运行时长: ' + fmtDur(s.uptime_secs);
+  const uptimeTxt = fmtDur(s.uptime_secs);
+  document.getElementById('st-uptime').textContent = '运行时长: ' + uptimeTxt;
   document.getElementById('st-active-conns').textContent = s.active_conns;
   document.getElementById('st-total-conns').textContent = s.total_conns;
   document.getElementById('st-failed-conns').textContent = s.failed_conns;
@@ -406,6 +407,7 @@ function renderDashboard(s) {
   document.getElementById('st-mem').textContent = memPct + memMb;
   document.getElementById('st-rss').textContent = `${(s.rss_kb / 1024).toFixed(1)} MB`;
   document.getElementById('st-load').textContent = s.sys_load_1m != null ? s.sys_load_1m.toFixed(2) : '-';
+  document.getElementById('st-sys-uptime').textContent = uptimeTxt;
   recordMetrics(s);
   ingestRecentConns(s && s.recent_conns);
   renderRecentConns(s);

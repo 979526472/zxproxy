@@ -34,8 +34,16 @@ function fmtSpeed(bps) {
   return fmtBytes(v) + '/s';
 }
 function fmtDur(s) {
-  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
-  return (d ? d + '天' : '') + (h ? h + '小时' : '') + m + '分';
+  if (s == null || !Number.isFinite(Number(s))) return '-';
+  const total = Math.max(0, Math.floor(Number(s)));
+  const d = Math.floor(total / 86400);
+  const h = Math.floor((total % 86400) / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const sec = total % 60;
+  if (total < 60) return `${sec}秒`;
+  if (total < 3600) return `${m}分钟${sec}秒`;
+  if (total < 86400) return `${h}小时${m}分钟${sec}秒`;
+  return `${d}天${h}小时${m}分${sec}秒`;
 }
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
