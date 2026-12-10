@@ -1,0 +1,38 @@
+<!-- 节点选择测速模态框（仅单节点，支持按订阅与关键词筛选） -->
+<div id="modal-node-picker" class="modal-mask">
+  <div class="modal" style="max-width:680px;">
+    <div class="modal-head">
+      <div style="display:flex;align-items:center;gap:8px;">
+        <span id="np-title">选择测速节点</span>
+        <span class="badge pri" id="np-selected-badge">已选 0 个</span>
+      </div>
+      <button class="sm sec" onclick="closeModal('modal-node-picker')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="muted" id="np-target-desc" style="font-size:12px;"></div>
+      <div class="row2">
+        <div class="field">
+          <label>按订阅筛选</label>
+          <select id="np-sub-filter" onchange="renderNodePickerList()"></select>
+        </div>
+        <div class="field">
+          <label>按关键词筛选（名称 / 地址 / 协议）</label>
+          <input type="text" id="np-kw-filter" placeholder="如：HK, 香港, reality, 1.2.3" oninput="renderNodePickerList()">
+        </div>
+      </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button type="button" class="sm sec" onclick="nodePickerSelectFiltered(true)">全选当前筛选</button>
+          <button type="button" class="sm sec" onclick="nodePickerSelectFiltered(false)">取消当前筛选</button>
+          <button type="button" class="sm sec" onclick="nodePickerClearAll()">清空已选</button>
+        </div>
+        <span class="muted" id="np-match-info" style="font-size:12px;"></span>
+      </div>
+      <div id="np-list" class="check-list" style="max-height:300px;"></div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="sec" onclick="closeModal('modal-node-picker')">取消</button>
+      <button type="button" class="pri" id="np-confirm-btn" onclick="confirmNodePicker()">⚡ 开始测速</button>
+    </div>
+  </div>
+</div>

@@ -1,11 +1,16 @@
 mod templates;
 
-use crate::config::{DomainGroup, IpGroup, IpPreference, OutboundGroup, Subscription};
+use crate::config::{DomainGroup, IpGroup, IpPreference, OutboundGroup, ProxyNode, Subscription};
 use crate::parser::{
     fetch_subscription, fetch_subscription_text, parse_nodes_import, parse_subscription_content,
 };
-use crate::protocol::{normalize_speedtest_target, test_node_latency_with_target_and_pref};
-use crate::proxy::{run_urltest_for_group, AppState, ConnRecord, SpeedtestProgress};
+use crate::protocol::{
+    normalize_speedtest_target, test_node_latency_with_target_and_pref, test_node_target_latency,
+    TargetAddr, TargetProbeMode,
+};
+use crate::proxy::{
+    normalize_check_domain, run_urltest_for_group, AppState, ConnRecord, SpeedtestProgress,
+};
 use crate::routing::{
     collect_invalid_cidrs, find_duplicate_cidrs, find_duplicate_domains, DuplicateCidr,
     DuplicateDomain,
@@ -17,6 +22,101 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+
+fn resolve_target_nodes(state: &AppState, tags: &[String]) -> Result<Vec<ProxyNode>, String> {
+    let mut seen = std::collections::HashSet::new();
+    let wanted: Vec<String> = tags
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+        .collect();
+    if wanted.is_empty() {
+        return Err("请选择至少一个节点".to_string());
+    }
+    let nodes_guard = state.nodes.read().unwrap();
+    let mut out = Vec::with_capacity(wanted.len());
+    for tag in wanted {
+        if let Some(node) = nodes_guard.iter().find(|n| n.supported && n.tag == tag) {
+            out.push(node.clone());
+        }
+    }
+    if out.is_empty() {
+        return Err("所选节点均不可用或不受支持".to_string());
+    }
+    Ok(out)
+}
+
+async fn run_target_latency_tests(
+    state: &AppState,
+    target: TargetAddr,
+    mode: TargetProbeMode,
+    nodes: Vec<ProxyNode>,
+) -> Vec<TargetLatencyItem> {
+    let sem = Arc::new(tokio::sync::Semaphore::new(
+        state.urltest_concurrency.max(1),
+    ));
+    let global_pref = state.get_ip_preference();
+    let mut set = tokio::task::JoinSet::new();
+    for node in nodes {
+        let sem_c = Arc::clone(&sem);
+        let tgt = target.clone();
+        set.spawn(async move {
+            let _permit = sem_c.acquire_owned().await;
+            let tag = node.tag.clone();
+            match test_node_target_latency(&node, &tgt, mode, global_pref).await {
+                Ok(ms) => TargetLatencyItem {
+                    tag,
+                    ok: true,
+                    latency_ms: Some(ms),
+                    error: None,
+                },
+                Err(err) => TargetLatencyItem {
+                    tag,
+                    ok: false,
+                    latency_ms: None,
+                    error: Some(err),
+                },
+            }
+        });
+    }
+    let mut results = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok(item) = joined {
+            results.push(item);
+        }
+    }
+    results
+}
+
+async fn wait_for_stream_reset(stream: &mut TcpStream) {
+    let mut buf = [0u8; 16];
+    loop {
+        match stream.read(&mut buf).await {
+            Ok(0) => {
+                // Half-closed write side from client; wait indefinitely so legitimate clients still get responses.
+                std::future::pending::<()>().await;
+            }
+            Ok(_) => continue,
+            Err(_) => return,
+        }
+    }
+}
+
+async fn execute_target_latency_with_cancel(
+    state: &AppState,
+    stream: &mut TcpStream,
+    test_id: Option<&str>,
+    target: TargetAddr,
+    mode: TargetProbeMode,
+    nodes: Vec<ProxyNode>,
+) -> Option<Vec<TargetLatencyItem>> {
+    let (notify, _guard) = state.register_target_speedtest(test_id);
+    tokio::select! {
+        res = run_target_latency_tests(state, target, mode, nodes) => Some(res),
+        _ = notify.notified() => None,
+        _ = wait_for_stream_reset(stream) => None,
+    }
+}
 
 fn apply_tproxy_rules(state: &AppState) -> Result<(), String> {
     let v4_rules = state.ip_rules.tproxy_rules_v4();
@@ -213,6 +313,46 @@ struct TestNodesReq {
     target: Option<String>,
     #[serde(default)]
     tags: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct TestDomainLatencyReq {
+    domain: String,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    port: Option<u16>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    test_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TestIpLatencyReq {
+    ip: String,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    port: Option<u16>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    test_id: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct CancelTargetSpeedtestReq {
+    #[serde(default)]
+    test_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct TargetLatencyItem {
+    tag: String,
+    ok: bool,
+    latency_ms: Option<u64>,
+    error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1653,6 +1793,234 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                 .await
             }
         },
+        ("POST", "/api/test-domain-latency") => {
+            match serde_json::from_slice::<TestDomainLatencyReq>(body) {
+                Ok(req) => {
+                    let domain = match normalize_check_domain(&req.domain) {
+                        Some(d) if d.parse::<std::net::IpAddr>().is_err() => d,
+                        _ => {
+                            let j = serde_json::json!({
+                                "ok": false,
+                                "error": "请输入有效的域名（纯 IP 请使用 IP 分流诊断测速）"
+                            })
+                            .to_string();
+                            return write_response(
+                                &mut stream,
+                                "400 Bad Request",
+                                "application/json",
+                                j.as_bytes(),
+                            )
+                            .await;
+                        }
+                    };
+                    let mode = match TargetProbeMode::parse(req.mode.as_deref().unwrap_or("https"))
+                    {
+                        Ok(m) => m,
+                        Err(msg) => {
+                            let j = serde_json::json!({"ok": false, "error": msg}).to_string();
+                            return write_response(
+                                &mut stream,
+                                "400 Bad Request",
+                                "application/json",
+                                j.as_bytes(),
+                            )
+                            .await;
+                        }
+                    };
+                    let port = req.port.unwrap_or_else(|| mode.default_port());
+                    if port == 0 {
+                        let j = serde_json::json!({"ok": false, "error": "端口号必须大于 0"})
+                            .to_string();
+                        return write_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            "application/json",
+                            j.as_bytes(),
+                        )
+                        .await;
+                    }
+                    let nodes = match resolve_target_nodes(&state, &req.tags) {
+                        Ok(n) => n,
+                        Err(msg) => {
+                            let j = serde_json::json!({"ok": false, "error": msg}).to_string();
+                            return write_response(
+                                &mut stream,
+                                "400 Bad Request",
+                                "application/json",
+                                j.as_bytes(),
+                            )
+                            .await;
+                        }
+                    };
+                    let results = match execute_target_latency_with_cancel(
+                        &state,
+                        &mut stream,
+                        req.test_id.as_deref(),
+                        TargetAddr::Domain(domain.clone(), port),
+                        mode,
+                        nodes,
+                    )
+                    .await
+                    {
+                        Some(r) => r,
+                        None => {
+                            let j = serde_json::json!({
+                                "ok": true,
+                                "cancelled": true,
+                                "domain": domain,
+                                "mode": mode.as_str(),
+                                "port": port,
+                                "results": []
+                            })
+                            .to_string();
+                            return write_response(
+                                &mut stream,
+                                "200 OK",
+                                "application/json",
+                                j.as_bytes(),
+                            )
+                            .await;
+                        }
+                    };
+                    let j = serde_json::json!({
+                        "ok": true,
+                        "domain": domain,
+                        "mode": mode.as_str(),
+                        "port": port,
+                        "results": results
+                    })
+                    .to_string();
+                    write_response(&mut stream, "200 OK", "application/json", j.as_bytes()).await
+                }
+                Err(e) => {
+                    let j = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+                    write_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        j.as_bytes(),
+                    )
+                    .await
+                }
+            }
+        }
+        ("POST", "/api/test-ip-latency") => {
+            match serde_json::from_slice::<TestIpLatencyReq>(body) {
+                Ok(req) => {
+                    let cleaned = req.ip.trim().trim_start_matches('[').trim_end_matches(']');
+                    let ip: std::net::IpAddr = match cleaned.parse() {
+                        Ok(v) => v,
+                        Err(_) => {
+                            let j = serde_json::json!({
+                                "ok": false,
+                                "error": "请输入有效的 IPv4 或 IPv6 地址"
+                            })
+                            .to_string();
+                            return write_response(
+                                &mut stream,
+                                "400 Bad Request",
+                                "application/json",
+                                j.as_bytes(),
+                            )
+                            .await;
+                        }
+                    };
+                    let mode = match TargetProbeMode::parse(req.mode.as_deref().unwrap_or("ssh")) {
+                        Ok(m) => m,
+                        Err(msg) => {
+                            let j = serde_json::json!({"ok": false, "error": msg}).to_string();
+                            return write_response(
+                                &mut stream,
+                                "400 Bad Request",
+                                "application/json",
+                                j.as_bytes(),
+                            )
+                            .await;
+                        }
+                    };
+                    let port = req.port.unwrap_or_else(|| mode.default_port());
+                    if port == 0 {
+                        let j = serde_json::json!({"ok": false, "error": "端口号必须大于 0"})
+                            .to_string();
+                        return write_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            "application/json",
+                            j.as_bytes(),
+                        )
+                        .await;
+                    }
+                    let nodes = match resolve_target_nodes(&state, &req.tags) {
+                        Ok(n) => n,
+                        Err(msg) => {
+                            let j = serde_json::json!({"ok": false, "error": msg}).to_string();
+                            return write_response(
+                                &mut stream,
+                                "400 Bad Request",
+                                "application/json",
+                                j.as_bytes(),
+                            )
+                            .await;
+                        }
+                    };
+                    let results = match execute_target_latency_with_cancel(
+                        &state,
+                        &mut stream,
+                        req.test_id.as_deref(),
+                        TargetAddr::Ip(ip, port),
+                        mode,
+                        nodes,
+                    )
+                    .await
+                    {
+                        Some(r) => r,
+                        None => {
+                            let j = serde_json::json!({
+                                "ok": true,
+                                "cancelled": true,
+                                "ip": ip.to_string(),
+                                "mode": mode.as_str(),
+                                "port": port,
+                                "results": []
+                            })
+                            .to_string();
+                            return write_response(
+                                &mut stream,
+                                "200 OK",
+                                "application/json",
+                                j.as_bytes(),
+                            )
+                            .await;
+                        }
+                    };
+                    let j = serde_json::json!({
+                        "ok": true,
+                        "ip": ip.to_string(),
+                        "mode": mode.as_str(),
+                        "port": port,
+                        "results": results
+                    })
+                    .to_string();
+                    write_response(&mut stream, "200 OK", "application/json", j.as_bytes()).await
+                }
+                Err(e) => {
+                    let j = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+                    write_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        j.as_bytes(),
+                    )
+                    .await
+                }
+            }
+        }
+        ("POST", "/api/test-target/cancel") => {
+            let req = serde_json::from_slice::<CancelTargetSpeedtestReq>(body).unwrap_or_default();
+            let cancelled = state.cancel_target_speedtest(&req.test_id);
+            let j = serde_json::json!({"ok": true, "cancelled": cancelled}).to_string();
+            write_response(&mut stream, "200 OK", "application/json", j.as_bytes()).await
+        }
         ("POST", "/api/tproxy") => match serde_json::from_slice::<TproxyReq>(body) {
             Ok(req) => {
                 if req.enabled {
@@ -2090,5 +2458,289 @@ mod tests {
         let resp_batch = send_raw_http(Arc::clone(&state), &req_batch).await;
         assert!(resp_batch.contains("\"started\":true"));
         assert!(resp_batch.contains("\"total\":2"));
+    }
+
+    #[tokio::test]
+    async fn test_api_domain_and_ip_target_latency() {
+        let state = make_test_state();
+        let sid = state.create_session();
+
+        // Spawn mock HTTP server + mock SOCKS5 relay
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = http_listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = s.read(&mut buf).await.unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let socks_http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_http_port = socks_http_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut client, _) = socks_http_listener.accept().await.unwrap();
+            let mut greet = [0u8; 3];
+            client.read_exact(&mut greet).await.unwrap();
+            client.write_all(&[0x05, 0x00]).await.unwrap();
+            let mut hdr = [0u8; 4];
+            client.read_exact(&mut hdr).await.unwrap();
+            if hdr[3] == 0x03 {
+                let mut len = [0u8; 1];
+                client.read_exact(&mut len).await.unwrap();
+                let mut rest = vec![0u8; len[0] as usize + 2];
+                client.read_exact(&mut rest).await.unwrap();
+            }
+            let mut upstream = TcpStream::connect(("127.0.0.1", http_port)).await.unwrap();
+            client
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        });
+
+        // Spawn mock SSH server + mock SOCKS5 relay
+        let ssh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ssh_port = ssh_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = ssh_listener.accept().await.unwrap();
+            s.write_all(b"SSH-2.0-OpenSSH_9.6\r\n").await.unwrap();
+        });
+        let socks_ssh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_ssh_port = socks_ssh_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut client, _) = socks_ssh_listener.accept().await.unwrap();
+            let mut greet = [0u8; 3];
+            client.read_exact(&mut greet).await.unwrap();
+            client.write_all(&[0x05, 0x00]).await.unwrap();
+            let mut hdr = [0u8; 4];
+            client.read_exact(&mut hdr).await.unwrap();
+            if hdr[3] == 0x01 {
+                let mut rest = [0u8; 6];
+                client.read_exact(&mut rest).await.unwrap();
+            }
+            let mut upstream = TcpStream::connect(("127.0.0.1", ssh_port)).await.unwrap();
+            client
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        });
+
+        let nodes = parse_nodes_import(&format!(
+            "socks://127.0.0.1:{}#S-HTTP\nsocks://127.0.0.1:{}#S-SSH",
+            socks_http_port, socks_ssh_port
+        ))
+        .unwrap();
+        *state.nodes.write().unwrap() = nodes;
+
+        let post_json = |path: &str, body_val: serde_json::Value| {
+            let body_str = body_val.to_string();
+            format!(
+                "POST {} HTTP/1.1\r\nHost: localhost\r\nCookie: {}={}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                path,
+                SESSION_COOKIE_NAME,
+                sid,
+                body_str.len(),
+                body_str
+            )
+        };
+
+        // 1. Domain endpoint rejects pure IP
+        let resp = send_raw_http(
+            Arc::clone(&state),
+            &post_json(
+                "/api/test-domain-latency",
+                serde_json::json!({"domain": "1.2.3.4", "mode": "http", "tags": ["S-HTTP"]}),
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"));
+
+        // 2. Domain endpoint rejects unknown mode & empty tags
+        let resp_bad_mode = send_raw_http(
+            Arc::clone(&state),
+            &post_json(
+                "/api/test-domain-latency",
+                serde_json::json!({"domain": "example.com", "mode": "ftp", "tags": ["S-HTTP"]}),
+            ),
+        )
+        .await;
+        assert!(resp_bad_mode.starts_with("HTTP/1.1 400 Bad Request"));
+
+        let resp_no_tags = send_raw_http(
+            Arc::clone(&state),
+            &post_json(
+                "/api/test-domain-latency",
+                serde_json::json!({"domain": "example.com", "mode": "http", "tags": []}),
+            ),
+        )
+        .await;
+        assert!(resp_no_tags.starts_with("HTTP/1.1 400 Bad Request"));
+
+        // 3. Domain endpoint succeeds with HTTP probe
+        let resp_dom_ok = send_raw_http(
+            Arc::clone(&state),
+            &post_json(
+                "/api/test-domain-latency",
+                serde_json::json!({
+                    "domain": "https://Example.com/path",
+                    "mode": "http",
+                    "port": http_port,
+                    "tags": ["S-HTTP", "S-HTTP"]
+                }),
+            ),
+        )
+        .await;
+        assert!(
+            resp_dom_ok.starts_with("HTTP/1.1 200 OK"),
+            "{}",
+            resp_dom_ok
+        );
+        assert!(
+            resp_dom_ok.contains("\"domain\":\"example.com\""),
+            "{}",
+            resp_dom_ok
+        );
+        assert!(
+            resp_dom_ok.contains("\"tag\":\"S-HTTP\""),
+            "{}",
+            resp_dom_ok
+        );
+        assert!(resp_dom_ok.contains("\"ok\":true"), "{}", resp_dom_ok);
+
+        // 4. IP endpoint rejects domain name
+        let resp_ip_bad = send_raw_http(
+            Arc::clone(&state),
+            &post_json(
+                "/api/test-ip-latency",
+                serde_json::json!({"ip": "example.com", "mode": "ssh", "tags": ["S-SSH"]}),
+            ),
+        )
+        .await;
+        assert!(resp_ip_bad.starts_with("HTTP/1.1 400 Bad Request"));
+
+        // 5. IP endpoint succeeds with SSH probe
+        let resp_ip_ok = send_raw_http(
+            Arc::clone(&state),
+            &post_json(
+                "/api/test-ip-latency",
+                serde_json::json!({
+                    "ip": "127.0.0.1",
+                    "mode": "ssh",
+                    "port": ssh_port,
+                    "tags": ["S-SSH"]
+                }),
+            ),
+        )
+        .await;
+        assert!(resp_ip_ok.starts_with("HTTP/1.1 200 OK"), "{}", resp_ip_ok);
+        assert!(
+            resp_ip_ok.contains("\"ip\":\"127.0.0.1\""),
+            "{}",
+            resp_ip_ok
+        );
+        assert!(resp_ip_ok.contains("\"tag\":\"S-SSH\""), "{}", resp_ip_ok);
+        assert!(resp_ip_ok.contains("\"ok\":true"), "{}", resp_ip_ok);
+    }
+
+    #[tokio::test]
+    async fn test_api_target_latency_cancel_aborts_inflight() {
+        let state = make_test_state();
+        let sid = state.create_session();
+
+        let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_port = stall_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = stall_listener.accept().await {
+                held.push(s);
+            }
+        });
+        let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_port = socks_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut client, _)) = socks_listener.accept().await {
+                let mut greet = [0u8; 3];
+                if client.read_exact(&mut greet).await.is_ok() {
+                    let _ = client.write_all(&[0x05, 0x00]).await;
+                    let mut hdr = [0u8; 4];
+                    if client.read_exact(&mut hdr).await.is_ok() {
+                        if hdr[3] == 0x01 {
+                            let mut rest = [0u8; 6];
+                            let _ = client.read_exact(&mut rest).await;
+                        }
+                        if let Ok(mut upstream) =
+                            TcpStream::connect(("127.0.0.1", stall_port)).await
+                        {
+                            let _ = client
+                                .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                                .await;
+                            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                        }
+                    }
+                }
+            }
+        });
+
+        let nodes =
+            parse_nodes_import(&format!("socks://127.0.0.1:{}#S-STALL", socks_port)).unwrap();
+        *state.nodes.write().unwrap() = nodes;
+
+        let body_str = serde_json::json!({
+            "ip": "127.0.0.1",
+            "mode": "ssh",
+            "port": stall_port,
+            "tags": ["S-STALL"],
+            "test_id": "cancel-me-1"
+        })
+        .to_string();
+        let req_str = format!(
+            "POST /api/test-ip-latency HTTP/1.1\r\nHost: localhost\r\nCookie: {}={}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            SESSION_COOKIE_NAME,
+            sid,
+            body_str.len(),
+            body_str
+        );
+
+        let st_bg = Arc::clone(&state);
+        let test_task = tokio::spawn(async move { send_raw_http(st_bg, &req_str).await });
+
+        for _ in 0..40 {
+            if state
+                .target_speedtest_cancels
+                .lock()
+                .unwrap()
+                .contains_key("cancel-me-1")
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let cancel_body = serde_json::json!({"test_id": "cancel-me-1"}).to_string();
+        let cancel_req = format!(
+            "POST /api/test-target/cancel HTTP/1.1\r\nHost: localhost\r\nCookie: {}={}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            SESSION_COOKIE_NAME,
+            sid,
+            cancel_body.len(),
+            cancel_body
+        );
+        let cancel_resp = send_raw_http(Arc::clone(&state), &cancel_req).await;
+        assert!(cancel_resp.contains("\"cancelled\":1"), "{}", cancel_resp);
+
+        let test_resp = tokio::time::timeout(std::time::Duration::from_secs(1), test_task)
+            .await
+            .expect("test should abort promptly after cancel")
+            .unwrap();
+        assert!(test_resp.contains("\"cancelled\":true"), "{}", test_resp);
+        assert!(
+            !state
+                .target_speedtest_cancels
+                .lock()
+                .unwrap()
+                .contains_key("cancel-me-1"),
+            "guard should remove test_id after completion"
+        );
     }
 }

@@ -624,3 +624,238 @@ function bootPage(onStatusUpdate, canPollFn = null, statusUrlFn = null) {
 }
 
 applyTheme(getTheme());
+
+const NODE_PICKER_STATE = {
+  selected: new Set(),
+  onConfirm: null
+};
+
+function openNodePicker({ targetDesc = '', initialTags = null, onConfirm = null } = {}) {
+  const modal = document.getElementById('modal-node-picker');
+  if (!modal) return;
+  NODE_PICKER_STATE.onConfirm = onConfirm;
+  if (Array.isArray(initialTags)) {
+    const valid = new Set((STATE.nodes || []).filter(n => n.supported).map(n => n.tag));
+    NODE_PICKER_STATE.selected = new Set(initialTags.filter(t => valid.has(t)));
+  }
+  const descEl = document.getElementById('np-target-desc');
+  if (descEl) descEl.innerHTML = targetDesc || '';
+
+  const subSel = document.getElementById('np-sub-filter');
+  if (subSel) {
+    const prev = subSel.value || '';
+    let html = '<option value="">全部订阅（含手动导入）</option>';
+    for (const s of (STATE.subscriptions || [])) {
+      html += `<option value="${esc(s.id)}">${esc(s.name)}</option>`;
+    }
+    html += '<option value="__manual__">手动导入 / 无订阅</option>';
+    subSel.innerHTML = html;
+    if ([...subSel.options].some(o => o.value === prev)) subSel.value = prev;
+  }
+  renderNodePickerList();
+  openModal('modal-node-picker');
+}
+
+function getFilteredPickerNodes() {
+  const subVal = document.getElementById('np-sub-filter')?.value || '';
+  const kw = (document.getElementById('np-kw-filter')?.value || '').trim().toLowerCase();
+  return (STATE.nodes || []).filter(n => {
+    if (!n.supported) return false;
+    if (subVal === '__manual__') {
+      if (n.source_sub) return false;
+    } else if (subVal) {
+      if (n.source_sub !== subVal) return false;
+    }
+    if (kw) {
+      const hay = `${n.tag || ''} ${n.server || ''} ${n.protocol || ''}`.toLowerCase();
+      if (!hay.includes(kw)) return false;
+    }
+    return true;
+  });
+}
+
+function updateNodePickerCounts(matchedCount, totalSupported) {
+  const cnt = NODE_PICKER_STATE.selected.size;
+  const badge = document.getElementById('np-selected-badge');
+  if (badge) badge.textContent = `已选 ${cnt} 个`;
+  const btn = document.getElementById('np-confirm-btn');
+  if (btn) {
+    btn.textContent = `⚡ 开始测速 (${cnt})`;
+    btn.disabled = cnt === 0;
+  }
+  const info = document.getElementById('np-match-info');
+  if (info) info.textContent = `匹配 ${matchedCount} / 共 ${totalSupported} 个可用节点`;
+}
+
+function renderNodePickerList() {
+  const listEl = document.getElementById('np-list');
+  if (!listEl) return;
+  const allSupported = (STATE.nodes || []).filter(n => n.supported);
+  const filtered = getFilteredPickerNodes();
+  updateNodePickerCounts(filtered.length, allSupported.length);
+
+  if (!allSupported.length) {
+    listEl.innerHTML = '<div class="muted" style="padding:8px;">当前暂无可用节点，请先导入节点或订阅。</div>';
+    return;
+  }
+  if (!filtered.length) {
+    listEl.innerHTML = '<div class="muted" style="padding:8px;">没有符合当前筛选条件的节点。</div>';
+    return;
+  }
+  const latMap = STATE.latencies_ms || {};
+  listEl.innerHTML = filtered.map(n => {
+    const checked = NODE_PICKER_STATE.selected.has(n.tag) ? 'checked' : '';
+    const subLabel = n.source_sub ? subNameById(n.source_sub) : '手动';
+    const lat = latMap[n.tag];
+    const latHtml = typeof lat === 'number'
+      ? (lat >= 0 ? `<span class="badge ok">${lat}ms</span>` : '<span class="badge err">超时</span>')
+      : '';
+    return `
+      <label class="check-item" style="display:flex;align-items:center;justify-content:space-between;gap:8px;cursor:pointer;padding:4px 6px;border-radius:6px;">
+        <span style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;">
+          <input type="checkbox" value="${esc(n.tag)}" ${checked} onchange="nodePickerToggleTag(this.value, this.checked)" style="width:auto;flex-shrink:0;">
+          <span class="td-ellipsis" title="${esc(n.tag)}" style="font-weight:500;">${esc(n.tag)}</span>
+        </span>
+        <span style="display:flex;align-items:center;gap:4px;flex-shrink:0;font-size:11px;">
+          <span class="badge">${esc(n.protocol)}</span>
+          <span class="badge">${esc(subLabel)}</span>
+          ${latHtml}
+        </span>
+      </label>`;
+  }).join('');
+}
+
+function nodePickerToggleTag(tag, checked) {
+  if (checked) NODE_PICKER_STATE.selected.add(tag);
+  else NODE_PICKER_STATE.selected.delete(tag);
+  const allSupported = (STATE.nodes || []).filter(n => n.supported).length;
+  const filtered = getFilteredPickerNodes().length;
+  updateNodePickerCounts(filtered, allSupported);
+}
+
+function nodePickerSelectFiltered(select) {
+  for (const n of getFilteredPickerNodes()) {
+    if (select) NODE_PICKER_STATE.selected.add(n.tag);
+    else NODE_PICKER_STATE.selected.delete(n.tag);
+  }
+  renderNodePickerList();
+}
+
+function nodePickerClearAll() {
+  NODE_PICKER_STATE.selected.clear();
+  renderNodePickerList();
+}
+
+function confirmNodePicker() {
+  const tags = [...NODE_PICKER_STATE.selected];
+  if (!tags.length) return toast('请至少选择一个节点', 'err');
+  const cb = NODE_PICKER_STATE.onConfirm;
+  closeModal('modal-node-picker');
+  if (typeof cb === 'function') cb(tags);
+}
+
+function resolveEffectiveOutboundInfo(outboundVal) {
+  if (!outboundVal || outboundVal === '__direct__') {
+    return { kind: 'direct', label: '直连 DIRECT', effectiveNode: null };
+  }
+  if (outboundVal === '__default__') {
+    return {
+      kind: 'default',
+      label: '跟随默认节点',
+      effectiveNode: STATE.active_node_tag || null
+    };
+  }
+  if (outboundVal.startsWith('group:')) {
+    const gName = outboundVal.slice(6);
+    const og = (STATE.outbound_groups || []).find(g => g.name === gName);
+    const eff = (og && og.selected) ? og.selected : (STATE.active_node_tag || null);
+    return {
+      kind: 'group',
+      groupName: gName,
+      label: `组合「${gName}」`,
+      effectiveNode: eff,
+      groupSelected: og ? (og.selected || null) : null
+    };
+  }
+  const exists = (STATE.nodes || []).some(n => n.tag === outboundVal && n.supported);
+  return {
+    kind: 'node',
+    label: `指定节点「${outboundVal}」`,
+    effectiveNode: exists ? outboundVal : (STATE.active_node_tag || null)
+  };
+}
+
+function openRouteConflictModal({ summaryHtml, detailHtml = '', moveLabel = '移出原分组并新建置顶', updateLabel = '更新原分组出口', onMove, onUpdate }) {
+  const sumEl = document.getElementById('rc-summary');
+  const detEl = document.getElementById('rc-detail');
+  const btnMove = document.getElementById('rc-btn-move');
+  const btnUpdate = document.getElementById('rc-btn-update');
+  if (sumEl) sumEl.innerHTML = summaryHtml || '';
+  if (detEl) detEl.innerHTML = detailHtml || '';
+  if (btnMove) {
+    btnMove.textContent = moveLabel;
+    btnMove.onclick = async () => {
+      closeModal('modal-route-conflict');
+      if (typeof onMove === 'function') await onMove();
+    };
+  }
+  if (btnUpdate) {
+    btnUpdate.textContent = updateLabel;
+    btnUpdate.onclick = async () => {
+      closeModal('modal-route-conflict');
+      if (typeof onUpdate === 'function') await onUpdate();
+    };
+  }
+  openModal('modal-route-conflict');
+}
+
+function runBatchedTargetSpeedtest({ apiPath, payloadBase, tags, batchSize = 12, onBatch, onDone, onError }) {
+  let cancelled = false;
+  let activeController = null;
+  const testId = `t_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+  const run = (async () => {
+    const allResults = [];
+    for (let i = 0; i < tags.length; i += batchSize) {
+      if (cancelled) break;
+      const chunk = tags.slice(i, i + batchSize);
+      activeController = new AbortController();
+      try {
+        const res = await api(apiPath, {
+          method: 'POST',
+          signal: activeController.signal,
+          body: JSON.stringify({ ...payloadBase, test_id: testId, tags: chunk })
+        });
+        if (cancelled || res.cancelled) break;
+        const items = Array.isArray(res.results) ? res.results : [];
+        allResults.push(...items);
+        if (typeof onBatch === 'function') {
+          onBatch(allResults, Math.min(i + chunk.length, tags.length), tags.length, res);
+        }
+      } catch (e) {
+        if (cancelled || (e && e.name === 'AbortError')) break;
+        if (typeof onError === 'function') onError(e);
+        return;
+      } finally {
+        activeController = null;
+      }
+    }
+    if (typeof onDone === 'function') onDone(allResults, cancelled);
+  })();
+  return {
+    cancel: () => {
+      if (cancelled) return;
+      cancelled = true;
+      if (activeController) {
+        try { activeController.abort(); } catch {}
+      }
+      fetch('/api/test-target/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ test_id: testId }),
+        keepalive: true
+      }).catch(() => {});
+    },
+    promise: run
+  };
+}

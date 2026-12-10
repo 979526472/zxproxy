@@ -8,11 +8,20 @@
       <div class="card-title">🔍 域名分流诊断 <span class="badge">仅支持域名</span></div>
       <span class="muted" style="font-size:12px;">支持透明代理 TCP 全协议（HTTP/HTTPS 等）及手动代理 :2334（HTTP/SOCKS5）；暂不支持纯 IP</span>
     </div>
-    <div style="display:flex;gap:8px;flex-wrap:wrap;">
-      <input type="text" id="chk-domain" placeholder="输入域名或 URL，如 chatgpt.com 或 https://www.baidu.com" style="flex:1;min-width:220px;" onkeydown="if(event.key==='Enter')checkDomain()">
-      <button class="pri" onclick="checkDomain()">诊断</button>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+      <input type="text" id="chk-domain" placeholder="输入纯域名，如 chatgpt.com 或 www.baidu.com" style="flex:1;min-width:220px;" oninput="validateDomainDiagnosticInputs()" onkeydown="if(event.key==='Enter' && !document.getElementById('btn-check-domain').disabled)checkDomain()">
+      <select id="chk-domain-mode" onchange="onDomainProbeModeChange()" style="width:auto;min-width:110px;" title="测速协议">
+        <option value="https" selected>HTTPS</option>
+        <option value="http">HTTP</option>
+        <option value="ssh">SSH</option>
+      </select>
+      <input type="number" id="chk-domain-port" value="443" min="1" max="65535" style="width:82px;" title="测速端口" oninput="validateDomainDiagnosticInputs()">
+      <button id="btn-check-domain" class="pri" onclick="checkDomain()" disabled>诊断</button>
+      <button id="btn-speedtest-domain" class="sec" onclick="openDomainSpeedtestPicker()" disabled>⚡ 节点测速</button>
     </div>
+    <div id="chk-domain-validation" class="muted" style="margin-top:6px;font-size:12px;color:var(--err-text,#dc2626);display:none;"></div>
     <div id="chk-result" style="margin-top:10px;display:none;" class="banner info"></div>
+    <div id="chk-domain-speedtest" style="margin-top:10px;display:none;"></div>
   </div>
 
   <div class="card">
@@ -92,6 +101,8 @@
     </div>
   </div>
 </div>
+{% include "partials/modal_node_picker.html" %}
+{% include "partials/modal_route_conflict.html" %}
 {% endblock %}
 
 {% block scripts %}

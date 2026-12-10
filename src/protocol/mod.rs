@@ -7,7 +7,8 @@ pub mod vless;
 pub mod vless_enc;
 
 pub use outbound::{
-    normalize_speedtest_target, test_node_latency_with_target_and_pref, ProxyStream,
+    normalize_speedtest_target, test_node_latency_with_target_and_pref, test_node_target_latency,
+    ProxyStream, TargetProbeMode,
 };
 pub use vless::TargetAddr;
 

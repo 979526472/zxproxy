@@ -1,0 +1,18 @@
+<!-- 路由规则冲突处理确认框 -->
+<div id="modal-route-conflict" class="modal-mask">
+  <div class="modal" style="max-width:560px;">
+    <div class="modal-head">
+      <span id="rc-title">⚠️ 检测到已有匹配分组</span>
+      <button class="sm sec" onclick="closeModal('modal-route-conflict')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div id="rc-summary" class="banner warn" style="margin-bottom:0;display:block;line-height:1.6;"></div>
+      <div id="rc-detail" class="muted" style="font-size:12px;line-height:1.6;"></div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="sec" onclick="closeModal('modal-route-conflict')">取消</button>
+      <button type="button" class="sec" id="rc-btn-update">更新原分组出口</button>
+      <button type="button" class="pri" id="rc-btn-move">移出原分组并新建置顶</button>
+    </div>
+  </div>
+</div>

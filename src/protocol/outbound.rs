@@ -421,6 +421,154 @@ pub fn is_valid_204_response(text: &str) -> bool {
     matches!(parts.next(), Some("204") | Some("200"))
 }
 
+/// Probe mode for testing end-to-end latency to a specific domain or IP through a proxy node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetProbeMode {
+    Https,
+    Http,
+    Ssh,
+}
+
+impl TargetProbeMode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "https" => Ok(Self::Https),
+            "http" => Ok(Self::Http),
+            "ssh" => Ok(Self::Ssh),
+            other => Err(format!(
+                "不支持的测速协议: {}（仅支持 https / http / ssh）",
+                other
+            )),
+        }
+    }
+
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Https => 443,
+            Self::Http => 80,
+            Self::Ssh => 22,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Https => "https",
+            Self::Http => "http",
+            Self::Ssh => "ssh",
+        }
+    }
+}
+
+pub fn is_valid_http_response(text: &str) -> bool {
+    let first_line = text.lines().next().unwrap_or("").trim();
+    if !first_line.starts_with("HTTP/") {
+        return false;
+    }
+    let mut parts = first_line.split_whitespace();
+    let _version = parts.next();
+    matches!(parts.next(), Some(code) if code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()))
+}
+
+pub fn is_valid_ssh_banner(text: &str) -> bool {
+    text.lines()
+        .any(|line| line.trim_start().starts_with("SSH-"))
+}
+
+fn format_http_host_header(target: &TargetAddr) -> String {
+    match target {
+        TargetAddr::Domain(host, 80) => host.clone(),
+        TargetAddr::Domain(host, port) => format!("{}:{}", host, port),
+        TargetAddr::Ip(IpAddr::V4(ip), 80) => ip.to_string(),
+        TargetAddr::Ip(IpAddr::V4(ip), port) => format!("{}:{}", ip, port),
+        TargetAddr::Ip(IpAddr::V6(ip), 80) => format!("[{}]", ip),
+        TargetAddr::Ip(IpAddr::V6(ip), port) => format!("[{}]:{}", ip, port),
+    }
+}
+
+/// Measure end-to-end latency (in ms) from a proxy node to an arbitrary target (domain or IP + port)
+/// using the requested probe mode (HTTPS TLS handshake, HTTP HEAD, or SSH banner).
+pub async fn test_node_target_latency(
+    node: &ProxyNode,
+    target: &TargetAddr,
+    mode: TargetProbeMode,
+    global_pref: IpPreference,
+) -> Result<u64, String> {
+    if !node.supported {
+        return Err("unsupported".to_string());
+    }
+    let start = Instant::now();
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(7),
+        ProxyStream::connect_with_pref(node, target, global_pref),
+    )
+    .await
+    .map_err(|_| "connect timeout".to_string())?
+    .map_err(|e| e.to_string())?;
+
+    match mode {
+        TargetProbeMode::Http => {
+            let host_hdr = format_http_host_header(target);
+            let req = format!(
+                "HEAD / HTTP/1.1\r\nHost: {}\r\nUser-Agent: zxproxy/1.0\r\nConnection: close\r\n\r\n",
+                host_hdr
+            );
+            stream
+                .write_all(req.as_bytes())
+                .await
+                .map_err(|e| e.to_string())?;
+            stream.flush().await.map_err(|e| e.to_string())?;
+
+            let mut resp = [0u8; 256];
+            let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut resp))
+                .await
+                .map_err(|_| "read timeout".to_string())?
+                .map_err(|e| e.to_string())?;
+            let text = std::str::from_utf8(&resp[..n]).unwrap_or("");
+            if is_valid_http_response(text) {
+                Ok(start.elapsed().as_millis() as u64)
+            } else {
+                Err(format!(
+                    "unexpected http resp: {}",
+                    text.lines().next().unwrap_or("<empty>")
+                ))
+            }
+        }
+        TargetProbeMode::Https => {
+            let sni = match target {
+                TargetAddr::Domain(host, _) => ServerName::try_from(host.clone())
+                    .map_err(|_| "invalid domain for TLS SNI".to_string())?,
+                TargetAddr::Ip(ip, _) => ServerName::IpAddress((*ip).into()),
+            };
+            // Insecure verifier is intentional here: we only measure TLS handshake RTT to the target.
+            let connector = TlsConnector::from(shared_tls_config(true));
+            let _tls = tokio::time::timeout(Duration::from_secs(5), connector.connect(sni, stream))
+                .await
+                .map_err(|_| "tls timeout".to_string())?
+                .map_err(|e| e.to_string())?;
+            Ok(start.elapsed().as_millis() as u64)
+        }
+        TargetProbeMode::Ssh => {
+            let mut buf = [0u8; 256];
+            let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+                .await
+                .map_err(|_| "ssh banner timeout".to_string())?
+                .map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err("connection closed (no SSH banner)".to_string());
+            }
+            let text = std::str::from_utf8(&buf[..n]).unwrap_or("");
+            if is_valid_ssh_banner(text) {
+                Ok(start.elapsed().as_millis() as u64)
+            } else {
+                Err(format!(
+                    "unexpected ssh banner: {}",
+                    text.lines().next().unwrap_or("<binary>")
+                ))
+            }
+        }
+    }
+}
+
 pub async fn test_node_latency_with_target_and_pref(
     node: &ProxyNode,
     target_id: &str,
@@ -670,5 +818,171 @@ mod tests {
             "expected HTTP response, got: {}",
             text
         );
+    }
+
+    #[test]
+    fn test_target_probe_mode_and_validators() {
+        assert_eq!(TargetProbeMode::parse("").unwrap(), TargetProbeMode::Https);
+        assert_eq!(
+            TargetProbeMode::parse("HTTPS").unwrap(),
+            TargetProbeMode::Https
+        );
+        assert_eq!(
+            TargetProbeMode::parse("http").unwrap(),
+            TargetProbeMode::Http
+        );
+        assert_eq!(
+            TargetProbeMode::parse(" ssh ").unwrap(),
+            TargetProbeMode::Ssh
+        );
+        assert!(TargetProbeMode::parse("ftp").is_err());
+
+        assert_eq!(TargetProbeMode::Https.default_port(), 443);
+        assert_eq!(TargetProbeMode::Http.default_port(), 80);
+        assert_eq!(TargetProbeMode::Ssh.default_port(), 22);
+
+        assert!(is_valid_http_response("HTTP/1.1 200 OK\r\n\r\n"));
+        assert!(is_valid_http_response("HTTP/1.1 301 Moved Permanently\r\n"));
+        assert!(is_valid_http_response("HTTP/2 404 Not Found\r\n"));
+        assert!(!is_valid_http_response("SSH-2.0-OpenSSH_9.0\r\n"));
+        assert!(!is_valid_http_response("HTTP/1.1 abc\r\n"));
+
+        assert!(is_valid_ssh_banner("SSH-2.0-OpenSSH_9.6\r\n"));
+        assert!(is_valid_ssh_banner("Welcome\r\nSSH-2.0-OpenSSH_8.9\r\n"));
+        assert!(!is_valid_ssh_banner("HTTP/1.1 200 OK\r\n"));
+
+        assert_eq!(
+            format_http_host_header(&TargetAddr::Domain("example.com".to_string(), 80)),
+            "example.com"
+        );
+        assert_eq!(
+            format_http_host_header(&TargetAddr::Domain("example.com".to_string(), 8080)),
+            "example.com:8080"
+        );
+        assert_eq!(
+            format_http_host_header(&TargetAddr::Ip("2001:db8::1".parse().unwrap(), 8080)),
+            "[2001:db8::1]:8080"
+        );
+    }
+
+    async fn spawn_mock_socks5_relay(target_port: u16) -> u16 {
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut greet = [0u8; 3];
+            client.read_exact(&mut greet).await.unwrap();
+            client.write_all(&[0x05, 0x00]).await.unwrap();
+            let mut hdr = [0u8; 4];
+            client.read_exact(&mut hdr).await.unwrap();
+            match hdr[3] {
+                0x01 => {
+                    let mut rest = [0u8; 6];
+                    client.read_exact(&mut rest).await.unwrap();
+                }
+                0x03 => {
+                    let mut len = [0u8; 1];
+                    client.read_exact(&mut len).await.unwrap();
+                    let mut rest = vec![0u8; len[0] as usize + 2];
+                    client.read_exact(&mut rest).await.unwrap();
+                }
+                0x04 => {
+                    let mut rest = [0u8; 18];
+                    client.read_exact(&mut rest).await.unwrap();
+                }
+                _ => {}
+            }
+            let mut upstream = TcpStream::connect(("127.0.0.1", target_port))
+                .await
+                .unwrap();
+            client
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn test_node_target_latency_http_and_ssh_via_socks5() {
+        use tokio::net::TcpListener;
+
+        // Unsupported node fails immediately
+        let mut unsupported = mock_node("socks", 1080, "", "");
+        unsupported.supported = false;
+        let err = test_node_target_latency(
+            &unsupported,
+            &TargetAddr::Domain("example.com".to_string(), 80),
+            TargetProbeMode::Http,
+            IpPreference::Auto,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "unsupported");
+
+        // Mock HTTP server
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = http_listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let n = s.read(&mut buf).await.unwrap();
+            let req = std::str::from_utf8(&buf[..n]).unwrap();
+            assert!(req.starts_with("HEAD / HTTP/1.1\r\n"));
+            s.write_all(b"HTTP/1.1 302 Found\r\nLocation: https://example.com/\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let socks_http_port = spawn_mock_socks5_relay(http_port).await;
+        let node_http = mock_node("socks", socks_http_port, "", "");
+        let ms_http = test_node_target_latency(
+            &node_http,
+            &TargetAddr::Domain("example.com".to_string(), http_port),
+            TargetProbeMode::Http,
+            IpPreference::Auto,
+        )
+        .await
+        .expect("http probe should succeed");
+        assert!(ms_http < 5000);
+
+        // Mock SSH server
+        let ssh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ssh_port = ssh_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = ssh_listener.accept().await.unwrap();
+            s.write_all(b"SSH-2.0-OpenSSH_9.6\r\n").await.unwrap();
+        });
+        let socks_ssh_port = spawn_mock_socks5_relay(ssh_port).await;
+        let node_ssh = mock_node("socks", socks_ssh_port, "", "");
+        let ms_ssh = test_node_target_latency(
+            &node_ssh,
+            &TargetAddr::Ip("127.0.0.1".parse().unwrap(), ssh_port),
+            TargetProbeMode::Ssh,
+            IpPreference::Auto,
+        )
+        .await
+        .expect("ssh probe should succeed");
+        assert!(ms_ssh < 5000);
+
+        // Mock invalid SSH server (closes without banner)
+        let bad_ssh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_ssh_port = bad_ssh_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (s, _) = bad_ssh_listener.accept().await.unwrap();
+            drop(s);
+        });
+        let socks_bad_port = spawn_mock_socks5_relay(bad_ssh_port).await;
+        let node_bad = mock_node("socks", socks_bad_port, "", "");
+        let err = test_node_target_latency(
+            &node_bad,
+            &TargetAddr::Ip("127.0.0.1".parse().unwrap(), bad_ssh_port),
+            TargetProbeMode::Ssh,
+            IpPreference::Auto,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("no SSH banner"), "unexpected err: {}", err);
     }
 }

@@ -67,6 +67,336 @@ const DOMAIN_PRESETS = {
   }
 };
 
+let DOMAIN_SPEEDTEST_TASK = null;
+let DOMAIN_SPEEDTEST_STATE = null;
+
+function onDomainProbeModeChange() {
+  const mode = document.getElementById('chk-domain-mode')?.value || 'https';
+  const portEl = document.getElementById('chk-domain-port');
+  if (portEl) {
+    const defaults = { https: 443, http: 80, ssh: 22 };
+    portEl.value = String(defaults[mode] || 443);
+  }
+  validateDomainDiagnosticInputs();
+}
+
+function isValidStrictDomain(domain) {
+  if (!domain || domain.length > 253) return false;
+  if (/^(\d{1,3}\.){3}\d{1,3}$/.test(domain) || domain.includes(':')) return false;
+  const labels = domain.split('.');
+  if (labels.length < 2) return false;
+  for (const label of labels) {
+    if (!label || label.length > 63) return false;
+    if (label.startsWith('-') || label.endsWith('-')) return false;
+    if (!/^[a-zA-Z0-9-]+$/.test(label)) return false;
+  }
+  const tld = labels[labels.length - 1];
+  if (/^\d+$/.test(tld)) return false;
+  return true;
+}
+
+function validateDomainInputText(raw) {
+  const s = (raw || '').trim();
+  if (!s) return { empty: true, ok: false, error: '' };
+  if (s.includes('://')) {
+    return { empty: false, ok: false, error: '请直接输入纯域名（不要包含 http:// 或 https://），协议请在右侧选择' };
+  }
+  if (/[/?#@\s]/.test(s)) {
+    return { empty: false, ok: false, error: '请仅输入纯域名（不要包含路径、参数或空格），例如 www.baidu.com' };
+  }
+  if (s.includes(':')) {
+    const isIp6 = /^[0-9a-fA-F:]+$/.test(s);
+    return {
+      empty: false,
+      ok: false,
+      error: isIp6
+        ? '检测到 IPv6 地址，请前往「代理 IP」页面进行诊断和测速'
+        : '请不要在域名中包含端口，请在右侧端口输入框填写'
+    };
+  }
+  const cleaned = s.replace(/^\.+|\.+$/g, '').toLowerCase();
+  if (/^(\d{1,3}\.){3}\d{1,3}$/.test(cleaned)) {
+    return { empty: false, ok: false, error: '检测到纯 IPv4 地址，请前往「代理 IP」页面进行诊断和测速' };
+  }
+  if (!isValidStrictDomain(cleaned)) {
+    return { empty: false, ok: false, error: '请输入有效的域名，例如 chatgpt.com 或 www.baidu.com' };
+  }
+  return { empty: false, ok: true, domain: cleaned, error: '' };
+}
+
+function validateDomainDiagnosticInputs() {
+  const raw = document.getElementById('chk-domain')?.value || '';
+  const portRaw = (document.getElementById('chk-domain-port')?.value || '').trim();
+  const btnCheck = document.getElementById('btn-check-domain');
+  const btnTest = document.getElementById('btn-speedtest-domain');
+  const hint = document.getElementById('chk-domain-validation');
+
+  const domCheck = validateDomainInputText(raw);
+  const portNum = /^\d+$/.test(portRaw) ? parseInt(portRaw, 10) : NaN;
+  const portOk = Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535;
+
+  if (btnCheck) btnCheck.disabled = !domCheck.ok;
+  if (btnTest) btnTest.disabled = !(domCheck.ok && portOk);
+
+  if (hint) {
+    let msg = '';
+    if (!domCheck.empty && !domCheck.ok) msg = domCheck.error;
+    else if (!portOk) msg = '测速端口号须为 1-65535 之间的整数';
+    hint.textContent = msg;
+    hint.style.display = msg ? 'block' : 'none';
+  }
+  return { domCheck, portOk, portNum };
+}
+
+function parseDomainProbeTarget() {
+  const { domCheck, portOk, portNum } = validateDomainDiagnosticInputs();
+  if (!domCheck.ok) {
+    toast(domCheck.error || '请输入有效的纯域名', 'err');
+    return null;
+  }
+  if (!portOk) {
+    toast('请输入有效的端口号 (1-65535)', 'err');
+    return null;
+  }
+  const mode = document.getElementById('chk-domain-mode')?.value || 'https';
+  return { domain: domCheck.domain, mode, port: portNum };
+}
+
+function openDomainSpeedtestPicker() {
+  const tgt = parseDomainProbeTarget();
+  if (!tgt) return;
+  openNodePicker({
+    targetDesc: `测速目标：<b>${esc(tgt.domain)}:${tgt.port}</b>（协议：${esc(tgt.mode.toUpperCase())}），仅可选单节点`,
+    onConfirm: tags => startDomainSpeedtest(tgt.domain, tgt.mode, tgt.port, tags)
+  });
+}
+
+function stopDomainSpeedtest() {
+  if (DOMAIN_SPEEDTEST_TASK) {
+    DOMAIN_SPEEDTEST_TASK.cancel();
+    DOMAIN_SPEEDTEST_TASK = null;
+  }
+  if (DOMAIN_SPEEDTEST_STATE) {
+    DOMAIN_SPEEDTEST_STATE.running = false;
+    renderDomainSpeedtestBox();
+  }
+}
+
+function closeDomainSpeedtest() {
+  if (DOMAIN_SPEEDTEST_TASK) {
+    DOMAIN_SPEEDTEST_TASK.cancel();
+    DOMAIN_SPEEDTEST_TASK = null;
+  }
+  DOMAIN_SPEEDTEST_STATE = null;
+  const box = document.getElementById('chk-domain-speedtest');
+  if (box) {
+    box.style.display = 'none';
+    box.innerHTML = '';
+  }
+}
+
+function closeDomainCheckResult() {
+  const box = document.getElementById('chk-result');
+  if (box) {
+    box.style.display = 'none';
+    box.innerHTML = '';
+  }
+}
+
+function startDomainSpeedtest(domain, mode, port, tags) {
+  if (DOMAIN_SPEEDTEST_TASK) DOMAIN_SPEEDTEST_TASK.cancel();
+  DOMAIN_SPEEDTEST_STATE = {
+    domain,
+    mode,
+    port,
+    running: true,
+    done: 0,
+    total: tags.length,
+    results: []
+  };
+  renderDomainSpeedtestBox();
+  DOMAIN_SPEEDTEST_TASK = runBatchedTargetSpeedtest({
+    apiPath: '/api/test-domain-latency',
+    payloadBase: { domain, mode, port },
+    tags,
+    batchSize: 12,
+    onBatch: (allResults, done, total) => {
+      if (!DOMAIN_SPEEDTEST_STATE) return;
+      DOMAIN_SPEEDTEST_STATE.results = allResults;
+      DOMAIN_SPEEDTEST_STATE.done = done;
+      DOMAIN_SPEEDTEST_STATE.total = total;
+      renderDomainSpeedtestBox();
+    },
+    onDone: (allResults, cancelled) => {
+      DOMAIN_SPEEDTEST_TASK = null;
+      if (!DOMAIN_SPEEDTEST_STATE) return;
+      DOMAIN_SPEEDTEST_STATE.results = allResults;
+      DOMAIN_SPEEDTEST_STATE.running = false;
+      renderDomainSpeedtestBox();
+      if (!cancelled) toast(`域名 ${domain} 测速完成`);
+    },
+    onError: e => {
+      DOMAIN_SPEEDTEST_TASK = null;
+      if (DOMAIN_SPEEDTEST_STATE) {
+        DOMAIN_SPEEDTEST_STATE.running = false;
+        renderDomainSpeedtestBox();
+      }
+      toast(e.message || '测速失败', 'err');
+    }
+  });
+}
+
+function renderDomainSpeedtestBox() {
+  const box = document.getElementById('chk-domain-speedtest');
+  const st = DOMAIN_SPEEDTEST_STATE;
+  if (!box || !st) return;
+  box.style.display = 'block';
+  const sorted = [...st.results].sort((a, b) => {
+    if (a.ok !== b.ok) return a.ok ? -1 : 1;
+    if (a.ok && b.ok) return (a.latency_ms ?? 999999) - (b.latency_ms ?? 999999);
+    return 0;
+  });
+  const best = sorted.find(x => x.ok);
+  const statusBar = st.running
+    ? `<div class="banner info" style="margin-bottom:8px;">
+        <span>⚡ 正在测速 <b>${esc(st.domain)}:${st.port}</b> (${esc(st.mode.toUpperCase())})：${st.done} / ${st.total} ...</span>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <button type="button" class="sm danger" onclick="stopDomainSpeedtest()">停止测速</button>
+          <button type="button" class="sm sec" onclick="closeDomainSpeedtest()" title="关闭测速结果">✕ 关闭</button>
+        </div>
+      </div>`
+    : (best
+      ? `<div class="banner info" style="margin-bottom:8px;">
+          <span>🏆 <b>${esc(st.domain)}:${st.port}</b> (${esc(st.mode.toUpperCase())}) 最佳节点：<b>${esc(best.tag)}</b>（<b>${best.latency_ms} ms</b>）</span>
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+            <button type="button" class="sm pri" onclick="applyDomainSpeedtestNode('${esc(st.domain)}', '${esc(best.tag)}')">🚀 一键设为代理出口</button>
+            <button type="button" class="sm sec" onclick="closeDomainSpeedtest()" title="关闭测速结果">✕ 关闭</button>
+          </div>
+        </div>`
+      : `<div class="banner warn" style="margin-bottom:8px;">
+          <span>⚠️ <b>${esc(st.domain)}:${st.port}</b> 所选节点均测速失败，请尝试切换测速协议/端口或更换节点。</span>
+          <button type="button" class="sm sec" onclick="closeDomainSpeedtest()" title="关闭测速结果">✕ 关闭</button>
+        </div>`);
+
+  const rowsHtml = sorted.length
+    ? `<div class="table-wrap">
+        <table>
+          <thead><tr><th>排名</th><th>节点名称</th><th>延迟</th><th>状态 / 错误</th><th>操作</th></tr></thead>
+          <tbody>
+            ${sorted.map((r, i) => `
+              <tr>
+                <td class="td-num"><span class="badge ${i === 0 && r.ok ? 'ok' : ''}">#${i + 1}</span></td>
+                <td style="font-weight:${i === 0 && r.ok ? '600' : '400'};">${esc(r.tag)}</td>
+                <td>${r.ok ? `<span class="badge ok">${r.latency_ms} ms</span>` : '<span class="badge err">失败</span>'}</td>
+                <td class="muted" style="font-size:12px;">${r.ok ? '连接正常' : esc(r.error || '超时')}</td>
+                <td>${r.ok ? `<button type="button" class="sm sec" onclick="applyDomainSpeedtestNode('${esc(st.domain)}', '${esc(r.tag)}')">设为出口</button>` : '-'}</td>
+              </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>`
+    : '';
+
+  box.innerHTML = statusBar + rowsHtml;
+}
+
+function findMatchingDomainGroup(domain) {
+  const d = (domain || '').trim().toLowerCase();
+  const groups = STATE.groups || [];
+  for (let i = 0; i < groups.length; i++) {
+    const g = groups[i];
+    if (g.enabled === false) continue;
+    const hit = (g.domains || []).some(raw => {
+      const rule = (raw || '').trim().toLowerCase().replace(/^\.+|\.+$/g, '');
+      return rule && (d === rule || d.endsWith('.' + rule));
+    });
+    if (hit) return { index: i, group: g };
+  }
+  return null;
+}
+
+async function persistDomainGroupsImmediate(okMsg) {
+  await api('/api/groups', { method: 'POST', body: JSON.stringify({ groups: STATE.groups || [] }) });
+  DOMAIN_GROUPS_DIRTY = false;
+  closeDomainSpeedtest();
+  renderDomainGroups(STATE);
+  toast(okMsg);
+  await refreshStatus();
+  checkDomain();
+}
+
+async function applyDomainSpeedtestNode(domain, nodeTag) {
+  if (DOMAIN_GROUPS_DIRTY) {
+    return toast('当前有未保存的域名规则修改，请先点击「💾 保存域名规则」后再一键设置', 'warn');
+  }
+  STATE.groups = STATE.groups || [];
+  const matched = findMatchingDomainGroup(domain);
+  if (!matched) {
+    STATE.groups.unshift({
+      name: domain,
+      outbound: nodeTag,
+      domains: [domain],
+      fallback: 'direct',
+      enabled: true
+    });
+    DG_PAGE = 1;
+    try {
+      await persistDomainGroupsImmediate(`已将「${domain}」添加到代理组首位，出口设为「${nodeTag}」`);
+    } catch (e) { toast(e.message, 'err'); }
+    return;
+  }
+
+  const g = matched.group;
+  const eff = resolveEffectiveOutboundInfo(g.outbound);
+  if (eff.effectiveNode === nodeTag) {
+    toast(`「${domain}」当前已在分组「${g.name}」中，且实际出口已是「${nodeTag}」，无需修改`);
+    return;
+  }
+
+  const exactIdx = (g.domains || []).findIndex(raw => (raw || '').trim().toLowerCase() === domain);
+  const hasExact = exactIdx >= 0;
+  const summaryHtml = `
+    <div>目标域名：<b>${esc(domain)}</b></div>
+    <div>已命中分组：<b>${esc(g.name)}</b>（当前配置：${esc(eff.label)}，实际出口：<b>${esc(eff.effectiveNode || '直连 DIRECT')}</b>）</div>
+    <div>测速选定节点：<b>${esc(nodeTag)}</b></div>
+  `;
+  const detailHtml = hasExact
+    ? `• <b>移出原分组并新建置顶</b>：从「${esc(g.name)}」移除 <code>${esc(domain)}</code>，并在最前面新建独立分组指向 <b>${esc(nodeTag)}</b>。<br>• <b>更新原分组出口</b>：直接将「${esc(g.name)}」的出站修改为 <b>${esc(nodeTag)}</b>。`
+    : `• <b>新建置顶独立分组</b>：「${esc(g.name)}」通过父域名规则匹配了 <code>${esc(domain)}</code>，在最前面新建 <code>${esc(domain)}</code> 分组即可优先走 <b>${esc(nodeTag)}</b>（保留原父域名规则）。<br>• <b>更新原分组出口</b>：直接将「${esc(g.name)}」的出站修改为 <b>${esc(nodeTag)}</b>。`;
+
+  openRouteConflictModal({
+    summaryHtml,
+    detailHtml,
+    moveLabel: hasExact ? '移出原分组并新建置顶' : '新建置顶独立分组',
+    updateLabel: `更新「${g.name}」出口`,
+    onMove: async () => {
+      if (hasExact) {
+        g.domains = (g.domains || []).filter(raw => (raw || '').trim().toLowerCase() !== domain);
+      }
+      STATE.groups.unshift({
+        name: domain,
+        outbound: nodeTag,
+        domains: [domain],
+        fallback: 'direct',
+        enabled: true
+      });
+      DG_PAGE = 1;
+      try {
+        await persistDomainGroupsImmediate(
+          hasExact
+            ? `已将「${domain}」从「${g.name}」移出并置顶新建，出口设为「${nodeTag}」`
+            : `已为「${domain}」新建置顶分组，出口设为「${nodeTag}」`
+        );
+      } catch (e) { toast(e.message, 'err'); }
+    },
+    onUpdate: async () => {
+      g.outbound = nodeTag;
+      try {
+        await persistDomainGroupsImmediate(`已将分组「${g.name}」的出口更新为「${nodeTag}」`);
+      } catch (e) { toast(e.message, 'err'); }
+    }
+  });
+}
+
 async function checkDomain() {
   const raw = document.getElementById('chk-domain').value.trim();
   if (!raw) return toast('请输入要诊断的域名或 URL', 'err');
@@ -80,7 +410,8 @@ async function checkDomain() {
     return;
   }
   try {
-    const r = await api('/api/check-domain', {method:'POST', body: JSON.stringify({domain: raw})});
+    const res = await api('/api/check-domain', {method:'POST', body: JSON.stringify({domain: raw})});
+    const r = res.result || res;
     const notices = [];
     if (!STATE.tproxy_enabled) {
       notices.push('⚠️ 当前全局透明代理<b>未开启</b>：以下为规则预演，当前仅手动代理 (:2334) 生效；开启顶部「透明代理」后局域网设备才会自动按此分流。');
@@ -91,10 +422,15 @@ async function checkDomain() {
     box.className = STATE.tproxy_enabled ? 'banner info' : 'banner warn';
     box.style.display = 'block';
     box.innerHTML = `
-      ${notices.length ? `<div style="margin-bottom:6px;line-height:1.5;">${notices.join('<br>')}</div>` : ''}
-      <div><b>${esc(r.domain)}</b> · ${esc(r.dns_behavior)}</div>
-      <div style="margin-top:4px;">${esc(r.summary)}</div>
-      <div class="muted" style="margin-top:4px;font-size:12px;">实际走线：${esc(r.traffic_path)}</div>
+      <div style="width:100%;">
+        ${notices.length ? `<div style="margin-bottom:6px;line-height:1.5;">${notices.join('<br>')}</div>` : ''}
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
+          <div><b>${esc(r.domain)}</b> · ${esc(r.dns_behavior)}</div>
+          <button type="button" class="sm sec" onclick="closeDomainCheckResult()" title="关闭诊断结果">✕</button>
+        </div>
+        <div style="margin-top:4px;">${esc(r.summary)}</div>
+        <div class="muted" style="margin-top:4px;font-size:12px;">实际走线：${esc(r.traffic_path)}</div>
+      </div>
     `;
   } catch (e) {
     box.className = 'banner err';
@@ -348,3 +684,4 @@ bootPage(
   },
   () => !DOMAIN_GROUPS_DIRTY
 );
+validateDomainDiagnosticInputs();

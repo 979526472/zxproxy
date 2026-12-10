@@ -211,6 +211,22 @@ pub struct AppState {
     pub next_conn_id: AtomicU64,
     pub max_active_conns: u64,
     pub urltest_concurrency: usize,
+    pub target_speedtest_cancels: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+}
+
+pub struct TargetSpeedtestGuard<'a> {
+    state: &'a AppState,
+    key: Option<String>,
+}
+
+impl Drop for TargetSpeedtestGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(ref key) = self.key {
+            if let Ok(mut map) = self.state.target_speedtest_cancels.lock() {
+                map.remove(key);
+            }
+        }
+    }
 }
 
 impl AppState {
@@ -289,6 +305,7 @@ impl AppState {
             next_conn_id: AtomicU64::new(1),
             max_active_conns: MAX_ACTIVE_CONNS,
             urltest_concurrency: 8,
+            target_speedtest_cancels: Mutex::new(HashMap::new()),
         }
     }
 
@@ -311,6 +328,45 @@ impl AppState {
     pub fn with_urltest_concurrency(mut self, concurrency: usize) -> Self {
         self.urltest_concurrency = concurrency.max(1);
         self
+    }
+
+    pub fn register_target_speedtest(
+        &self,
+        test_id: Option<&str>,
+    ) -> (Arc<tokio::sync::Notify>, TargetSpeedtestGuard<'_>) {
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let key = test_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if let Some(ref k) = key {
+            if let Ok(mut map) = self.target_speedtest_cancels.lock() {
+                if let Some(prev) = map.insert(k.clone(), Arc::clone(&notify)) {
+                    prev.notify_waiters();
+                }
+            }
+        }
+        (notify, TargetSpeedtestGuard { state: self, key })
+    }
+
+    pub fn cancel_target_speedtest(&self, test_id: &str) -> usize {
+        let tid = test_id.trim();
+        let mut map = match self.target_speedtest_cancels.lock() {
+            Ok(g) => g,
+            Err(_) => return 0,
+        };
+        if tid.is_empty() {
+            let count = map.len();
+            for (_, notify) in map.drain() {
+                notify.notify_waiters();
+            }
+            count
+        } else if let Some(notify) = map.remove(tid) {
+            notify.notify_waiters();
+            1
+        } else {
+            0
+        }
     }
 
     /// Returns `Some(iface)` for gateway forwarding mode, or `None` for generic Linux host `OUTPUT` mode.
@@ -1377,6 +1433,33 @@ fn pick_best_member_from_latencies(
         .or_else(|| members.first().cloned())
 }
 
+pub fn is_valid_domain_name(domain: &str) -> bool {
+    if domain.is_empty() || domain.len() > 253 || domain.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    let labels: Vec<&str> = domain.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    for label in &labels {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return false;
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+    }
+    // TLD must not be all numeric (catches malformed IPv4-like strings such as 1.2.3.4 or 999.999)
+    let tld = labels.last().copied().unwrap_or("");
+    !tld.bytes().all(|b| b.is_ascii_digit())
+}
+
 pub fn normalize_check_domain(raw: &str) -> Option<String> {
     let mut s = raw.trim();
     if s.is_empty() {
@@ -1388,20 +1471,26 @@ pub fn normalize_check_domain(raw: &str) -> Option<String> {
     {
         s = rest;
     }
+    if s.contains("://") || s.contains('@') {
+        return None;
+    }
     if let Some((host, _)) = s.split_once('/') {
         s = host;
     }
     if let Some((host, _)) = s.split_once('?') {
         s = host;
     }
+    if let Some((host, _)) = s.split_once('#') {
+        s = host;
+    }
     if let Some((host, _)) = s.split_once(':') {
         s = host;
     }
     let cleaned = s.trim_matches('.').to_ascii_lowercase();
-    if cleaned.is_empty() || cleaned.contains(char::is_whitespace) {
-        None
-    } else {
+    if is_valid_domain_name(&cleaned) {
         Some(cleaned)
+    } else {
+        None
     }
 }
 
@@ -2345,6 +2434,12 @@ mod tests {
         let r3 = st.check_domain("qq.com").unwrap();
         assert_eq!(r3.action, "unmatched_direct");
         assert_eq!(r3.matched_group, None);
+
+        assert!(normalize_check_domain("https://https://www.baidu.com").is_none());
+        assert!(normalize_check_domain("1.2.3.4").is_none());
+        assert!(normalize_check_domain("abc").is_none());
+        assert!(normalize_check_domain("-bad.com").is_none());
+        assert!(normalize_check_domain("999.999").is_none());
     }
 
     #[test]
