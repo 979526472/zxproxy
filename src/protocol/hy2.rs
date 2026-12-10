@@ -1,4 +1,4 @@
-use super::vless::{order_addrs, shared_tls_config_with_alpn, TargetAddr};
+use super::vless::{order_addrs, shared_h3_tls_config, TargetAddr};
 use crate::config::{IpPreference, ProxyNode};
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, TransportConfig};
@@ -8,17 +8,21 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::sync::Mutex;
 
 const HY2_TCP_REQ_ID: u64 = 0x401;
+const MAX_HY2_POOL_ENTRIES: usize = 8;
+const HY2_POOL_IDLE_TTL: Duration = Duration::from_secs(180);
 
 type PoolKey = (String, u16, String, String, bool, String);
 
 struct Hy2ConnEntry {
     _endpoint: Endpoint,
     conn: Connection,
+    last_used: Instant,
+    active_guard: Arc<()>,
 }
 
 fn conn_pool() -> &'static Mutex<HashMap<PoolKey, Hy2ConnEntry>> {
@@ -278,24 +282,48 @@ async fn resolve_udp_addrs(
     }
 }
 
+fn shared_quic_client_config(insecure: bool) -> io::Result<ClientConfig> {
+    fn build(insecure: bool) -> io::Result<ClientConfig> {
+        let tls_cfg = shared_h3_tls_config(insecure);
+        let quic_tls = QuicClientConfig::try_from(tls_cfg)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("quic tls: {}", e)))?;
+        let mut client_cfg = ClientConfig::new(Arc::new(quic_tls));
+        let mut transport = TransportConfig::default();
+        transport.keep_alive_interval(Some(Duration::from_secs(15)));
+        transport.max_idle_timeout(Some(
+            Duration::from_secs(45)
+                .try_into()
+                .expect("valid idle timeout"),
+        ));
+        client_cfg.transport_config(Arc::new(transport));
+        Ok(client_cfg)
+    }
+
+    if insecure {
+        static CFG_INSECURE: OnceLock<ClientConfig> = OnceLock::new();
+        if let Some(cfg) = CFG_INSECURE.get() {
+            return Ok(cfg.clone());
+        }
+        let cfg = build(true)?;
+        let _ = CFG_INSECURE.set(cfg.clone());
+        Ok(cfg)
+    } else {
+        static CFG_SECURE: OnceLock<ClientConfig> = OnceLock::new();
+        if let Some(cfg) = CFG_SECURE.get() {
+            return Ok(cfg.clone());
+        }
+        let cfg = build(false)?;
+        let _ = CFG_SECURE.set(cfg.clone());
+        Ok(cfg)
+    }
+}
+
 async fn establish_hy2_connection(
     node: &ProxyNode,
     pref: IpPreference,
 ) -> io::Result<Hy2ConnEntry> {
     let remotes = resolve_udp_addrs(&node.server, node.server_port, pref).await?;
-
-    let tls_cfg = shared_tls_config_with_alpn(node.tls_insecure, vec![b"h3".to_vec()]);
-    let quic_tls = QuicClientConfig::try_from(tls_cfg)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("quic tls: {}", e)))?;
-    let mut client_cfg = ClientConfig::new(Arc::new(quic_tls));
-    let mut transport = TransportConfig::default();
-    transport.keep_alive_interval(Some(Duration::from_secs(15)));
-    transport.max_idle_timeout(Some(
-        Duration::from_secs(45)
-            .try_into()
-            .expect("valid idle timeout"),
-    ));
-    client_cfg.transport_config(Arc::new(transport));
+    let client_cfg = shared_quic_client_config(node.tls_insecure)?;
 
     let sni = if node.sni.is_empty() {
         node.server.as_str()
@@ -432,7 +460,58 @@ async fn establish_hy2_connection(
     Ok(Hy2ConnEntry {
         _endpoint: endpoint,
         conn,
+        last_used: Instant::now(),
+        active_guard: Arc::new(()),
     })
+}
+
+fn should_evict_hy2_entry(
+    is_closed: bool,
+    active_refs: usize,
+    last_used: Instant,
+    now: Instant,
+) -> bool {
+    if is_closed {
+        return true;
+    }
+    active_refs <= 1 && now.saturating_duration_since(last_used) >= HY2_POOL_IDLE_TTL
+}
+
+fn select_hy2_eviction_key<'a, K: Clone + 'a>(
+    items: impl Iterator<Item = (&'a K, usize, Instant)> + Clone,
+) -> Option<K> {
+    items
+        .clone()
+        .filter(|(_, refs, _)| *refs <= 1)
+        .min_by_key(|(_, _, ts)| *ts)
+        .map(|(k, _, _)| k.clone())
+        .or_else(|| {
+            items
+                .min_by_key(|(_, _, ts)| *ts)
+                .map(|(k, _, _)| k.clone())
+        })
+}
+
+fn prune_pool_entries(pool: &mut HashMap<PoolKey, Hy2ConnEntry>, now: Instant) {
+    pool.retain(|_, entry| {
+        let is_closed = entry.conn.close_reason().is_some();
+        let refs = Arc::strong_count(&entry.active_guard);
+        if should_evict_hy2_entry(is_closed, refs, entry.last_used, now) {
+            if !is_closed {
+                entry.conn.close(0u32.into(), b"idle");
+            }
+            return false;
+        }
+        true
+    });
+}
+
+/// Close and remove idle or closed Hysteria2 QUIC connections from the pool.
+pub async fn close_idle_connections() {
+    let Ok(mut pool) = conn_pool().try_lock() else {
+        return;
+    };
+    prune_pool_entries(&mut pool, Instant::now());
 }
 
 fn pool_key_for(node: &ProxyNode, pref: IpPreference) -> PoolKey {
@@ -446,24 +525,50 @@ fn pool_key_for(node: &ProxyNode, pref: IpPreference) -> PoolKey {
     )
 }
 
-async fn get_or_connect_hy2(node: &ProxyNode, pref: IpPreference) -> io::Result<Connection> {
+async fn get_or_connect_hy2(
+    node: &ProxyNode,
+    pref: IpPreference,
+) -> io::Result<(Connection, Arc<()>)> {
     let key = pool_key_for(node, pref);
     {
-        let pool = conn_pool().lock().await;
-        if let Some(entry) = pool.get(&key) {
+        let mut pool = conn_pool().lock().await;
+        if let Some(entry) = pool.get_mut(&key) {
             if entry.conn.close_reason().is_none() {
-                return Ok(entry.conn.clone());
+                entry.last_used = Instant::now();
+                return Ok((entry.conn.clone(), Arc::clone(&entry.active_guard)));
             }
+            pool.remove(&key);
         }
     }
     let entry = establish_hy2_connection(node, pref).await?;
     let conn = entry.conn.clone();
+    let guard = Arc::clone(&entry.active_guard);
     let mut pool = conn_pool().lock().await;
+    let now = Instant::now();
+    prune_pool_entries(&mut pool, now);
+    while pool.len() >= MAX_HY2_POOL_ENTRIES && !pool.contains_key(&key) {
+        let evict_key = select_hy2_eviction_key(
+            pool.iter()
+                .map(|(k, e)| (k, Arc::strong_count(&e.active_guard), e.last_used)),
+        );
+        let Some(k) = evict_key else {
+            break;
+        };
+        if let Some(removed) = pool.remove(&k) {
+            if Arc::strong_count(&removed.active_guard) <= 1 {
+                removed.conn.close(0u32.into(), b"evict");
+            }
+        }
+    }
     pool.insert(key, entry);
-    Ok(conn)
+    Ok((conn, guard))
 }
 
-async fn open_hy2_tcp_stream(conn: &Connection, target: &TargetAddr) -> io::Result<Hy2Stream> {
+async fn open_hy2_tcp_stream(
+    conn: &Connection,
+    guard: Arc<()>,
+    target: &TargetAddr,
+) -> io::Result<Hy2Stream> {
     let (mut send, mut recv) = conn
         .open_bi()
         .await
@@ -528,12 +633,17 @@ async fn open_hy2_tcp_stream(conn: &Connection, target: &TargetAddr) -> io::Resu
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "hy2 tcp resp timeout"))??;
 
-    Ok(Hy2Stream { send, recv })
+    Ok(Hy2Stream {
+        send,
+        recv,
+        _guard: guard,
+    })
 }
 
 pub struct Hy2Stream {
     send: SendStream,
     recv: RecvStream,
+    _guard: Arc<()>,
 }
 
 impl Hy2Stream {
@@ -548,15 +658,15 @@ impl Hy2Stream {
         global_pref: IpPreference,
     ) -> io::Result<Self> {
         let pref = node.ip_preference.unwrap_or(global_pref);
-        let conn = get_or_connect_hy2(node, pref).await?;
-        match open_hy2_tcp_stream(&conn, target).await {
+        let (conn, guard) = get_or_connect_hy2(node, pref).await?;
+        match open_hy2_tcp_stream(&conn, Arc::clone(&guard), target).await {
             Ok(s) => Ok(s),
             Err(_) => {
                 // Retry once with a fresh QUIC connection if cached one died
                 let key = pool_key_for(node, pref);
                 conn_pool().lock().await.remove(&key);
-                let fresh = get_or_connect_hy2(node, pref).await?;
-                open_hy2_tcp_stream(&fresh, target).await
+                let (fresh, fresh_guard) = get_or_connect_hy2(node, pref).await?;
+                open_hy2_tcp_stream(&fresh, fresh_guard, target).await
             }
         }
     }
@@ -625,5 +735,41 @@ mod tests {
             assert_eq!(decoded, val);
             assert!(slice.is_empty());
         }
+    }
+
+    #[test]
+    fn test_shared_quic_client_config_cached() {
+        assert!(shared_quic_client_config(false).is_ok());
+        assert!(shared_quic_client_config(true).is_ok());
+    }
+
+    #[test]
+    fn test_hy2_pool_eviction_policy() {
+        let now = Instant::now();
+        let old = now - HY2_POOL_IDLE_TTL - Duration::from_secs(1);
+        let recent = now - Duration::from_secs(10);
+
+        // Closed connections are always evicted regardless of refcount or age
+        assert!(should_evict_hy2_entry(true, 3, recent, now));
+        // Idle unreferenced connections past TTL are evicted
+        assert!(should_evict_hy2_entry(false, 1, old, now));
+        // Active connections (refs > 1) are kept even if last_used is old
+        assert!(!should_evict_hy2_entry(false, 2, old, now));
+        // Recent idle connections are kept
+        assert!(!should_evict_hy2_entry(false, 1, recent, now));
+
+        // Capacity eviction prefers idle oldest over active oldest
+        let entries = [
+            ("active-oldest", 2usize, old),
+            ("idle-newer", 1usize, recent),
+            ("idle-oldest", 1usize, old + Duration::from_secs(5)),
+        ];
+        let picked = select_hy2_eviction_key(entries.iter().map(|(k, r, t)| (k, *r, *t)));
+        assert_eq!(picked, Some("idle-oldest"));
+
+        // If all entries are active, falls back to oldest active
+        let all_active = [("a", 2usize, old), ("b", 3usize, recent)];
+        let picked_active = select_hy2_eviction_key(all_active.iter().map(|(k, r, t)| (k, *r, *t)));
+        assert_eq!(picked_active, Some("a"));
     }
 }

@@ -140,8 +140,17 @@ pub fn shared_tls_config(insecure: bool) -> Arc<ClientConfig> {
     }
 }
 
-pub fn shared_tls_config_with_alpn(insecure: bool, alpn: Vec<Vec<u8>>) -> ClientConfig {
-    build_tls_config(insecure, alpn)
+/// Shared rustls `ClientConfig` for HTTP/3 (`h3` ALPN), cached once per `insecure` mode.
+pub fn shared_h3_tls_config(insecure: bool) -> Arc<ClientConfig> {
+    if insecure {
+        static CFG_H3_INSECURE: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+        Arc::clone(
+            CFG_H3_INSECURE.get_or_init(|| Arc::new(build_tls_config(true, vec![b"h3".to_vec()]))),
+        )
+    } else {
+        static CFG_H3: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+        Arc::clone(CFG_H3.get_or_init(|| Arc::new(build_tls_config(false, vec![b"h3".to_vec()]))))
+    }
 }
 
 /// Encode a VLESS v0 TCP request header (with optional protobuf `Flow` addon for Vision).

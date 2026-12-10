@@ -76,15 +76,20 @@ impl FakeIpPool {
     }
 
     pub fn get_or_alloc(&self, domain: &str) -> Ipv4Addr {
-        let key = domain.trim_end_matches('.').to_ascii_lowercase();
+        let trimmed = domain.trim_end_matches('.');
+        let key: std::borrow::Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(trimmed.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(trimmed)
+        };
         {
             let guard = self.state.read().unwrap();
-            if let Some(&ip) = guard.domain_to_ip.get(key.as_str()) {
+            if let Some(&ip) = guard.domain_to_ip.get(key.as_ref()) {
                 return ip;
             }
         }
         let mut guard = self.state.write().unwrap();
-        if let Some(&ip) = guard.domain_to_ip.get(key.as_str()) {
+        if let Some(&ip) = guard.domain_to_ip.get(key.as_ref()) {
             return ip;
         }
         let idx = guard.next as usize;
@@ -96,7 +101,7 @@ impl FakeIpPool {
         if guard.ip_to_domain.len() <= idx {
             guard.ip_to_domain.resize(idx + 1, None);
         }
-        let arc_key: Arc<str> = Arc::from(key);
+        let arc_key: Arc<str> = Arc::from(key.as_ref());
         if let Some(old_domain) = guard.ip_to_domain[idx].replace(Arc::clone(&arc_key)) {
             guard.domain_to_ip.remove(&old_domain);
         } else {

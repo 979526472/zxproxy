@@ -43,6 +43,46 @@ pub fn apply_outbound_mark<T: AsRawFd>(sock: &T) -> io::Result<()> {
     Ok(())
 }
 
+/// Enable TCP keepalive on a socket (best-effort, Linux only) to detect dead peers.
+pub fn set_tcp_keepalive<T: AsRawFd>(_sock: &T, _idle_secs: u32, _interval_secs: u32, _count: u32) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let fd = _sock.as_raw_fd();
+        let on: libc::c_int = 1;
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_KEEPALIVE,
+            &on as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        let idle = _idle_secs as libc::c_int;
+        let _ = libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPIDLE,
+            &idle as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        let intvl = _interval_secs as libc::c_int;
+        let _ = libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPINTVL,
+            &intvl as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        let cnt = _count as libc::c_int;
+        let _ = libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPCNT,
+            &cnt as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
+
 /// Connect a TCP stream, applying `SO_MARK` before `connect()` when local outbound marking is active.
 pub async fn connect_tcp_marked(addr: SocketAddr) -> io::Result<tokio::net::TcpStream> {
     if get_outbound_mark() == 0 {

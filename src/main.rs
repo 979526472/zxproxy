@@ -273,8 +273,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     sys::trim_heap();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
-        .max_blocking_threads(8)
-        .thread_stack_size(1024 * 1024)
+        .max_blocking_threads(4)
+        .thread_stack_size(512 * 1024)
         .enable_all()
         .build()?;
 

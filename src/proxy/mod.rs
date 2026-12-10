@@ -24,16 +24,22 @@ use tokio::io::{
 use tokio::net::{TcpListener, TcpStream};
 
 /// Zero-lock, zero-allocation stream wrapper that increments atomic byte counters
-/// as chunks flow through (no background timer, ~1 ns per read/write buffer).
+/// and marks an activity flag as chunks flow through (no syscalls on hot path).
 struct CountingStream<'a, S> {
     inner: S,
     up: &'a AtomicU64,
     down: &'a AtomicU64,
+    activity: &'a AtomicBool,
 }
 
 impl<'a, S> CountingStream<'a, S> {
-    fn new(inner: S, up: &'a AtomicU64, down: &'a AtomicU64) -> Self {
-        Self { inner, up, down }
+    fn new(inner: S, up: &'a AtomicU64, down: &'a AtomicU64, activity: &'a AtomicBool) -> Self {
+        Self {
+            inner,
+            up,
+            down,
+            activity,
+        }
     }
 }
 
@@ -49,6 +55,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for CountingStream<'_, S> {
             let n = buf.filled().len().saturating_sub(before);
             if n > 0 {
                 self.up.fetch_add(n as u64, Ordering::Relaxed);
+                self.activity.store(true, Ordering::Relaxed);
             }
         }
         res
@@ -65,6 +72,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<'_, S> {
         if let Poll::Ready(Ok(n)) = &res {
             if *n > 0 {
                 self.down.fetch_add(*n as u64, Ordering::Relaxed);
+                self.activity.store(true, Ordering::Relaxed);
             }
         }
         res
@@ -1610,6 +1618,7 @@ pub async fn run_urltest_scheduler(state: Arc<AppState>) {
         }
         let keep_ovpn = collect_referenced_ovpn_keys(&state);
         crate::protocol::openvpn::close_idle_unreferenced_tunnels(&keep_ovpn).await;
+        crate::protocol::hy2::close_idle_connections().await;
     }
 }
 
@@ -1691,6 +1700,40 @@ async fn connect_direct_with_pref(
     }
 }
 
+const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+async fn relay_with_idle_timeout<A, B>(
+    inbound: &mut A,
+    outbound: &mut B,
+    activity: &AtomicBool,
+    idle_timeout: Duration,
+) where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let check_interval = (idle_timeout / 5).max(Duration::from_millis(20));
+    tokio::select! {
+        _ = copy_bidirectional_with_sizes(inbound, outbound, 4096, 4096) => {}
+        _ = async {
+            let mut idle_elapsed = Duration::ZERO;
+            let mut ticker = tokio::time::interval(check_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                if activity.swap(false, Ordering::Relaxed) {
+                    idle_elapsed = Duration::ZERO;
+                } else {
+                    idle_elapsed += check_interval;
+                    if idle_elapsed >= idle_timeout {
+                        break;
+                    }
+                }
+            }
+        } => {}
+    }
+}
+
 async fn relay_target(
     mut inbound: TcpStream,
     peer: SocketAddr,
@@ -1700,6 +1743,7 @@ async fn relay_target(
 ) {
     state.active_conns.fetch_add(1, Ordering::Relaxed);
     state.total_conns.fetch_add(1, Ordering::Relaxed);
+    crate::sys::set_tcp_keepalive(&inbound, 60, 15, 4);
 
     let target_disp = target.display();
     let global_pref = state.get_ip_preference();
@@ -1716,11 +1760,22 @@ async fn relay_target(
             match connect_direct_with_pref(&target, global_pref).await {
                 Ok(mut outbound) => {
                     let _ = outbound.set_nodelay(true);
+                    crate::sys::set_tcp_keepalive(&outbound, 60, 15, 4);
                     state.update_conn_status(conn_id, "ok".to_string());
-                    let mut counted =
-                        CountingStream::new(&mut inbound, &state.bytes_up, &state.bytes_down);
-                    let _ = copy_bidirectional_with_sizes(&mut counted, &mut outbound, 4096, 4096)
-                        .await;
+                    let activity = AtomicBool::new(true);
+                    let mut counted = CountingStream::new(
+                        &mut inbound,
+                        &state.bytes_up,
+                        &state.bytes_down,
+                        &activity,
+                    );
+                    relay_with_idle_timeout(
+                        &mut counted,
+                        &mut outbound,
+                        &activity,
+                        RELAY_IDLE_TIMEOUT,
+                    )
+                    .await;
                 }
                 Err(e) => {
                     state.failed_conns.fetch_add(1, Ordering::Relaxed);
@@ -1740,10 +1795,20 @@ async fn relay_target(
             match ProxyStream::connect_with_pref(&node, &target, global_pref).await {
                 Ok(mut outbound) => {
                     state.update_conn_status(conn_id, "ok".to_string());
-                    let mut counted =
-                        CountingStream::new(&mut inbound, &state.bytes_up, &state.bytes_down);
-                    let _ = copy_bidirectional_with_sizes(&mut counted, &mut outbound, 4096, 4096)
-                        .await;
+                    let activity = AtomicBool::new(true);
+                    let mut counted = CountingStream::new(
+                        &mut inbound,
+                        &state.bytes_up,
+                        &state.bytes_down,
+                        &activity,
+                    );
+                    relay_with_idle_timeout(
+                        &mut counted,
+                        &mut outbound,
+                        &activity,
+                        RELAY_IDLE_TIMEOUT,
+                    )
+                    .await;
                 }
                 Err(e) => {
                     state.failed_conns.fetch_add(1, Ordering::Relaxed);
@@ -2050,16 +2115,24 @@ async fn handle_mixed_client(
                     );
                     match connect_direct_with_pref(&target, global_pref).await {
                         Ok(mut out) => {
+                            crate::sys::set_tcp_keepalive(&stream, 60, 15, 4);
+                            crate::sys::set_tcp_keepalive(&out, 60, 15, 4);
                             let _ = out.write_all(rebuilt.as_bytes()).await;
                             state.update_conn_status(conn_id, "ok".into());
+                            let activity = AtomicBool::new(true);
                             let mut counted = CountingStream::new(
                                 &mut stream,
                                 &state.bytes_up,
                                 &state.bytes_down,
+                                &activity,
                             );
-                            let _ =
-                                copy_bidirectional_with_sizes(&mut counted, &mut out, 4096, 4096)
-                                    .await;
+                            relay_with_idle_timeout(
+                                &mut counted,
+                                &mut out,
+                                &activity,
+                                RELAY_IDLE_TIMEOUT,
+                            )
+                            .await;
                         }
                         Err(e) => {
                             state.failed_conns.fetch_add(1, Ordering::Relaxed);
@@ -2081,16 +2154,23 @@ async fn handle_mixed_client(
                     );
                     match ProxyStream::connect_with_pref(&node, &target, global_pref).await {
                         Ok(mut out) => {
+                            crate::sys::set_tcp_keepalive(&stream, 60, 15, 4);
                             let _ = out.write_all(rebuilt.as_bytes()).await;
                             state.update_conn_status(conn_id, "ok".into());
+                            let activity = AtomicBool::new(true);
                             let mut counted = CountingStream::new(
                                 &mut stream,
                                 &state.bytes_up,
                                 &state.bytes_down,
+                                &activity,
                             );
-                            let _ =
-                                copy_bidirectional_with_sizes(&mut counted, &mut out, 4096, 4096)
-                                    .await;
+                            relay_with_idle_timeout(
+                                &mut counted,
+                                &mut out,
+                                &activity,
+                                RELAY_IDLE_TIMEOUT,
+                            )
+                            .await;
                         }
                         Err(e) => {
                             state.failed_conns.fetch_add(1, Ordering::Relaxed);
@@ -3564,5 +3644,67 @@ mod tests {
             .resolve_route(&TargetAddr::Domain("dash.cloudflare.com".into(), 443))
             .unwrap();
         assert!(matches!(dec_cf, RouteDecision::Direct(_)));
+    }
+
+    #[tokio::test]
+    async fn test_relay_with_idle_timeout_closes_silent_streams() {
+        let (mut client, server_in) = tokio::io::duplex(256);
+        let (mut server_out, _remote) = tokio::io::duplex(256);
+        let up = AtomicU64::new(0);
+        let down = AtomicU64::new(0);
+        let activity = AtomicBool::new(true);
+        let mut counted = CountingStream::new(server_in, &up, &down, &activity);
+
+        let start = Instant::now();
+        relay_with_idle_timeout(
+            &mut counted,
+            &mut server_out,
+            &activity,
+            Duration::from_millis(120),
+        )
+        .await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(100) && elapsed < Duration::from_secs(2),
+            "expected idle timeout around 120ms, got {:?}",
+            elapsed
+        );
+        drop(client.shutdown().await);
+    }
+
+    #[tokio::test]
+    async fn test_relay_with_idle_timeout_keeps_active_stream_alive() {
+        let (mut client, server_in) = tokio::io::duplex(256);
+        let (mut server_out, mut remote) = tokio::io::duplex(256);
+        let up = AtomicU64::new(0);
+        let down = AtomicU64::new(0);
+        let activity = AtomicBool::new(true);
+
+        let relay_task = tokio::spawn(async move {
+            let mut counted = CountingStream::new(server_in, &up, &down, &activity);
+            relay_with_idle_timeout(
+                &mut counted,
+                &mut server_out,
+                &activity,
+                Duration::from_millis(120),
+            )
+            .await;
+            (up.load(Ordering::Relaxed), down.load(Ordering::Relaxed))
+        });
+
+        // Send periodic traffic for 240ms (> 2x idle_timeout) so it must stay alive
+        for _ in 0..6 {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            client.write_all(b"ping").await.unwrap();
+            let mut buf = [0u8; 4];
+            remote.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"ping");
+        }
+        assert!(!relay_task.is_finished(), "active stream closed early");
+
+        // Closing client ends the relay cleanly
+        drop(client);
+        let (up_bytes, _down_bytes) = relay_task.await.unwrap();
+        assert_eq!(up_bytes, 24);
     }
 }
