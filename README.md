@@ -18,7 +18,7 @@
 - **通用 Linux 即装即用**：单机桌面或服务器无需 `br0`，自动走 `OUTPUT` + `SO_MARK` 本机出口劫持，原生兼容 `nftables`（Debian 13 等）与 `iptables`。
 - **安全与高可用**：零磁盘日志；守护脚本在进程异常退出后 `<0.1s` 清理防火墙规则并自动拉起，绝不断网；重启默认关闭透明代理。
 - **精简端口暴露**：默认专注全局透明代理，`:2334`（HTTP/SOCKS5 混合代理）**默认关闭**，可在 Web 后台顶部按需一键启停。
-- **全协议 & 现代化面板**：支持 **VLESS**（Reality / Vision / WS / TLS）、**Trojan**、**Hysteria2**、**OpenVPN**、**SOCKS5**、**HTTP**；内置 Web 控制台（`:9090`，默认密码 `admin`），支持资源曲线、浏览器本地 5 分钟日志缓存、订阅与延迟测速。
+- **全协议 & 现代化面板**：支持 **VLESS**（Reality / Vision / WS / TLS）、**Trojan**、**Shadowsocks**（`aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305` + `simple-obfs` HTTP）、**Hysteria2**、**OpenVPN**、**SOCKS5**、**HTTP**；内置 Web 控制台（`:9090`，默认密码 `admin`），支持资源曲线、浏览器本地 5 分钟日志缓存、订阅与延迟测速。
 
 ---
 
@@ -30,7 +30,7 @@ flowchart LR
     DNS -->|"直连域名 → 上游真实 IP"| DIRECT["内核直连 / 路由器 NPU 硬件转发 (0% CPU)"]
     DNS -->|"代理域名 → Fake-IP (198.19.240.x)"| TPROXY["zxproxy 透明代理 (:12345)"]
     APP -->|"直连 IP"| DIRECT
-    APP -->|"Fake-IP / 代理 CIDR (TCP)"| TPROXY --> OUT["VLESS / Trojan / Hy2 / OVPN / SOCKS5 / HTTP"]
+    APP -->|"Fake-IP / 代理 CIDR (TCP)"| TPROXY --> OUT["VLESS / Trojan / SS / Hy2 / OVPN / SOCKS5 / HTTP"]
     APP -.->|"手动代理 (后台按需开启 :2334)"| TPROXY
 ```
 

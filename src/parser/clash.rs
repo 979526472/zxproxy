@@ -1,6 +1,6 @@
 use crate::config::{
-    parse_reality_pqv, parse_reality_pubkey, parse_reality_short_id, parse_uuid,
-    parse_vless_encryption_param, parse_ws_early_data, ProxyNode,
+    is_supported_ss_method, parse_reality_pqv, parse_reality_pubkey, parse_reality_short_id,
+    parse_ss_plugin_opts, parse_uuid, parse_vless_encryption_param, parse_ws_early_data, ProxyNode,
 };
 
 fn unquote_yaml(val: &str) -> String {
@@ -76,6 +76,10 @@ struct ClashProxyFields {
     reality_pbk: String,
     reality_sid: String,
     reality_pqv: String,
+    cipher: String,
+    plugin: String,
+    plugin_mode: String,
+    plugin_host: String,
 }
 
 impl ClashProxyFields {
@@ -88,6 +92,7 @@ impl ClashProxyFields {
                 "ws-opts" => "ws-opts",
                 "headers" => "headers",
                 "reality-opts" => "reality-opts",
+                "plugin-opts" => "plugin-opts",
                 _ => section,
             };
             for (sk, sv) in split_flow_kv(inner) {
@@ -112,6 +117,14 @@ impl ClashProxyFields {
             (_, "sni") | (_, "servername") => self.sni = unquote_yaml(v),
             (_, "flow") => self.flow = unquote_yaml(v),
             (_, "encryption") => self.encryption = unquote_yaml(v),
+            (_, "cipher") | (_, "method") => self.cipher = unquote_yaml(v),
+            (_, "plugin") => self.plugin = unquote_yaml(v),
+            ("plugin-opts", "mode") | ("plugin-opts", "obfs") => {
+                self.plugin_mode = unquote_yaml(v);
+            }
+            ("plugin-opts", "host") | ("plugin-opts", "obfs-host") => {
+                self.plugin_host = unquote_yaml(v);
+            }
             (_, "network") => self.network = unquote_yaml(v).to_ascii_lowercase(),
             ("ws-opts", "path") => self.ws_path = unquote_yaml(v),
             ("ws-opts", "max-early-data") => {
@@ -212,6 +225,9 @@ impl ClashProxyFields {
                     reality_short_id,
                     reality_pqv,
                     vless_encryption,
+                    ss_method: String::new(),
+                    ss_plugin: String::new(),
+                    ss_plugin_opts: String::new(),
                     supported: reality_ok && enc_ok,
                     source_sub: None,
                     ip_preference: None,
@@ -261,6 +277,9 @@ impl ClashProxyFields {
                     reality_short_id: [0u8; 8],
                     reality_pqv: Vec::new(),
                     vless_encryption: String::new(),
+                    ss_method: String::new(),
+                    ss_plugin: String::new(),
+                    ss_plugin_opts: String::new(),
                     supported: true,
                     source_sub: None,
                     ip_preference: None,
@@ -289,6 +308,9 @@ impl ClashProxyFields {
                 reality_short_id: [0u8; 8],
                 reality_pqv: Vec::new(),
                 vless_encryption: String::new(),
+                ss_method: String::new(),
+                ss_plugin: String::new(),
+                ss_plugin_opts: String::new(),
                 supported: true,
                 source_sub: None,
                 ip_preference: None,
@@ -316,6 +338,9 @@ impl ClashProxyFields {
                 reality_short_id: [0u8; 8],
                 reality_pqv: Vec::new(),
                 vless_encryption: String::new(),
+                ss_method: String::new(),
+                ss_plugin: String::new(),
+                ss_plugin_opts: String::new(),
                 supported: true,
                 source_sub: None,
                 ip_preference: None,
@@ -343,11 +368,59 @@ impl ClashProxyFields {
                 reality_short_id: [0u8; 8],
                 reality_pqv: Vec::new(),
                 vless_encryption: String::new(),
+                ss_method: String::new(),
+                ss_plugin: String::new(),
+                ss_plugin_opts: String::new(),
                 supported: true,
                 source_sub: None,
                 ip_preference: None,
                 openvpn: None,
             }),
+            "ss" | "shadowsocks" => {
+                let ss_method = self.cipher.trim().to_ascii_lowercase();
+                let ss_plugin = self.plugin.trim().to_string();
+                let mut opts_parts = Vec::new();
+                if !self.plugin_mode.trim().is_empty() {
+                    opts_parts.push(format!("obfs={}", self.plugin_mode.trim()));
+                }
+                if !self.plugin_host.trim().is_empty() {
+                    opts_parts.push(format!("obfs-host={}", self.plugin_host.trim()));
+                }
+                let ss_plugin_opts = opts_parts.join(";");
+                let (plugin_ok, _, _) = parse_ss_plugin_opts(&ss_plugin, &ss_plugin_opts);
+                let supported =
+                    is_supported_ss_method(&ss_method) && plugin_ok && !self.password.is_empty();
+                Some(ProxyNode {
+                    protocol: "shadowsocks".to_string(),
+                    tag,
+                    server: self.server,
+                    server_port: self.port,
+                    uuid: [0u8; 16],
+                    uuid_str: String::new(),
+                    flow: String::new(),
+                    username: String::new(),
+                    password: self.password,
+                    tls_enabled: false,
+                    tls_insecure: false,
+                    sni: String::new(),
+                    ws_enabled: false,
+                    ws_path: String::new(),
+                    ws_host: String::new(),
+                    early_data_len: 0,
+                    is_reality: false,
+                    reality_public_key: [0u8; 32],
+                    reality_short_id: [0u8; 8],
+                    reality_pqv: Vec::new(),
+                    vless_encryption: String::new(),
+                    ss_method,
+                    ss_plugin,
+                    ss_plugin_opts,
+                    supported,
+                    source_sub: None,
+                    ip_preference: None,
+                    openvpn: None,
+                })
+            }
             _ => None,
         }
     }
@@ -393,8 +466,32 @@ pub fn parse_clash_proxy_json(val: &serde_json::Value) -> Option<ProxyNode> {
         flow: json_str(obj, "flow"),
         encryption: json_str(obj, "encryption"),
         network: json_str(obj, "network").to_ascii_lowercase(),
+        cipher: {
+            let c = json_str(obj, "cipher");
+            if c.is_empty() {
+                json_str(obj, "method")
+            } else {
+                c
+            }
+        },
+        plugin: json_str(obj, "plugin"),
         ..Default::default()
     };
+
+    if let Some(po) = obj.get("plugin-opts").and_then(|v| v.as_object()) {
+        let mode = json_str(po, "mode");
+        f.plugin_mode = if mode.is_empty() {
+            json_str(po, "obfs")
+        } else {
+            mode
+        };
+        let host = json_str(po, "host");
+        f.plugin_host = if host.is_empty() {
+            json_str(po, "obfs-host")
+        } else {
+            host
+        };
+    }
 
     if let Some(ws) = obj.get("ws-opts").and_then(|v| v.as_object()) {
         f.ws_path = json_str(ws, "path");

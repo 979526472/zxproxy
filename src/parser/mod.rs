@@ -25,7 +25,7 @@ mod tests {
             {"type":"http","tag":"h1","server":"h.example.com","server_port":443,"username":"u","password":"p","tls":{"enabled":true,"server_name":"h.example.com"}},
             {"type":"socks","tag":"s1","server":"s.example.com","server_port":1080,"username":"u","password":"p"},
             {"type":"hysteria2","tag":"hy1","server":"hy.example.com","server_port":443,"password":"pw","tls":{"enabled":true,"server_name":"hy.example.com","insecure":true}},
-            {"type":"shadowsocks","tag":"ignored","server":"x","server_port":8388}
+            {"type":"vmess","tag":"ignored","server":"x","server_port":8388}
         ]"#;
         let nodes = parse_nodes_import(arr).unwrap();
         assert_eq!(nodes.len(), 4);
@@ -368,5 +368,82 @@ proxies:
         assert!(nodes[0].is_reality);
         assert_eq!(nodes[0].reality_pqv, pqv_bytes);
         assert_eq!(nodes[0].vless_encryption, enc_str);
+    }
+
+    #[test]
+    fn test_parse_ss_uri_sip002_and_legacy() {
+        let userinfo_b64 = STANDARD.encode("aes-128-gcm:demo:pass");
+        let sip002 = format!(
+            "ss://{}@198.51.100.10:8388/?plugin=simple-obfs%3Bobfs%3Dhttp%3Bobfs-host%3Dcdn.example.com#SS-Obfs",
+            userinfo_b64
+        );
+        let legacy_b64 = STANDARD.encode("chacha20-ietf-poly1305:demo-pass@198.51.100.11:8389");
+        let legacy = format!("ss://{}#SS-ChaCha", legacy_b64);
+        let unsupported = format!(
+            "ss://{}@198.51.100.12:8390#SS-Old",
+            STANDARD.encode("rc4-md5:demo-pass")
+        );
+
+        let raw_b64 = STANDARD.encode(format!("{}\n{}\n{}\n", sip002, legacy, unsupported));
+        let nodes = parse_subscription_content(&raw_b64).unwrap();
+        assert_eq!(nodes.len(), 3);
+
+        assert_eq!(nodes[0].protocol, "shadowsocks");
+        assert_eq!(nodes[0].tag, "SS-Obfs");
+        assert_eq!(nodes[0].ss_method, "aes-128-gcm");
+        assert_eq!(nodes[0].password, "demo:pass");
+        assert_eq!(nodes[0].ss_plugin, "simple-obfs");
+        assert_eq!(
+            nodes[0].ss_plugin_opts,
+            "obfs=http;obfs-host=cdn.example.com"
+        );
+        assert_eq!(nodes[0].transport_label(), "SS+Obfs(HTTP)");
+        assert!(nodes[0].supported);
+
+        assert_eq!(nodes[1].ss_method, "chacha20-ietf-poly1305");
+        assert_eq!(nodes[1].transport_label(), "Shadowsocks");
+        assert!(nodes[1].supported);
+
+        assert_eq!(nodes[2].ss_method, "rc4-md5");
+        assert!(!nodes[2].supported);
+    }
+
+    #[test]
+    fn test_parse_ss_clash_yaml_and_singbox_roundtrip() {
+        let yaml = r#"
+proxies:
+  - name: ss-multiline
+    type: ss
+    server: 198.51.100.20
+    port: 36602
+    cipher: aes-128-gcm
+    password: demo-password
+    plugin: obfs
+    plugin-opts:
+      mode: http
+      host: cdn.example.com
+  - { name: ss-flow, type: ss, server: 198.51.100.21, port: 36603, cipher: aes-256-gcm, password: demo-password-2, plugin: obfs, plugin-opts: { mode: http, host: cdn2.example.com } }
+  - { name: ss-chacha, type: ss, server: 198.51.100.22, port: 36604, cipher: chacha20-ietf-poly1305, password: demo-password-3 }
+"#;
+        let nodes = parse_subscription_content(yaml).unwrap();
+        assert_eq!(nodes.len(), 3);
+        assert!(nodes
+            .iter()
+            .all(|n| n.supported && n.protocol == "shadowsocks"));
+        assert_eq!(nodes[0].transport_label(), "SS+Obfs(HTTP)");
+        assert_eq!(nodes[1].ss_method, "aes-256-gcm");
+        assert_eq!(nodes[2].ss_method, "chacha20-ietf-poly1305");
+
+        let sb_json = serde_json::to_string(&nodes[0].to_singbox_json()).unwrap();
+        let reparsed = parse_nodes_import(&sb_json).unwrap();
+        assert_eq!(reparsed.len(), 1);
+        assert_eq!(reparsed[0].protocol, "shadowsocks");
+        assert_eq!(reparsed[0].ss_method, "aes-128-gcm");
+        assert_eq!(reparsed[0].ss_plugin, "obfs");
+        assert_eq!(
+            reparsed[0].ss_plugin_opts,
+            "obfs=http;obfs-host=cdn.example.com"
+        );
+        assert!(reparsed[0].supported);
     }
 }

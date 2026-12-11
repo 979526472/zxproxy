@@ -1,7 +1,9 @@
 use crate::config::{
-    parse_reality_pqv, parse_reality_pubkey, parse_reality_short_id, parse_uuid,
-    parse_vless_encryption_param, parse_ws_early_data, ProxyNode,
+    is_supported_ss_method, parse_reality_pqv, parse_reality_pubkey, parse_reality_short_id,
+    parse_ss_plugin_opts, parse_uuid, parse_vless_encryption_param, parse_ws_early_data, ProxyNode,
 };
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use base64::Engine;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -181,6 +183,9 @@ impl UriSchemeParser for VlessUriParser {
             reality_short_id,
             reality_pqv,
             vless_encryption,
+            ss_method: String::new(),
+            ss_plugin: String::new(),
+            ss_plugin_opts: String::new(),
             supported: reality_ok && enc_ok,
             source_sub: None,
             ip_preference: None,
@@ -232,6 +237,9 @@ impl UriSchemeParser for Hysteria2UriParser {
             reality_short_id: [0u8; 8],
             reality_pqv: Vec::new(),
             vless_encryption: String::new(),
+            ss_method: String::new(),
+            ss_plugin: String::new(),
+            ss_plugin_opts: String::new(),
             supported: true,
             source_sub: None,
             ip_preference: None,
@@ -295,6 +303,9 @@ impl UriSchemeParser for TrojanUriParser {
             reality_short_id: [0u8; 8],
             reality_pqv: Vec::new(),
             vless_encryption: String::new(),
+            ss_method: String::new(),
+            ss_plugin: String::new(),
+            ss_plugin_opts: String::new(),
             supported: true,
             source_sub: None,
             ip_preference: None,
@@ -357,7 +368,104 @@ impl UriSchemeParser for HttpSocksUriParser {
             reality_short_id: [0u8; 8],
             reality_pqv: Vec::new(),
             vless_encryption: String::new(),
+            ss_method: String::new(),
+            ss_plugin: String::new(),
+            ss_plugin_opts: String::new(),
             supported: true,
+            source_sub: None,
+            ip_preference: None,
+            openvpn: None,
+        })
+    }
+}
+
+/// Strategy for `ss://` (SIP002 & legacy base64) share URIs.
+pub struct ShadowsocksUriParser;
+
+fn decode_ss_base64(raw: &str) -> Option<String> {
+    let cleaned: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    let decoded = STANDARD
+        .decode(&cleaned)
+        .or_else(|_| STANDARD_NO_PAD.decode(&cleaned))
+        .or_else(|_| URL_SAFE.decode(&cleaned))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(&cleaned))
+        .ok()?;
+    String::from_utf8(decoded).ok()
+}
+
+fn split_ss_plugin_param(raw: &str) -> (String, String) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (String::new(), String::new());
+    }
+    match trimmed.split_once(';') {
+        Some((plugin, opts)) => (plugin.trim().to_string(), opts.trim().to_string()),
+        None => (trimmed.to_string(), String::new()),
+    }
+}
+
+impl UriSchemeParser for ShadowsocksUriParser {
+    fn schemes(&self) -> &'static [&'static str] {
+        &["ss"]
+    }
+
+    fn parse(&self, _scheme: &str, rest: &str) -> Option<ProxyNode> {
+        let (authority, query, frag) = split_uri_parts(rest);
+        let (method, password, server, server_port) =
+            if let Some((userinfo_raw, hostport)) = authority.split_once('@') {
+                let (m, p) = if let Some((m, p)) = userinfo_raw.split_once(':') {
+                    (m.to_string(), percent_decode(p))
+                } else {
+                    let decoded = decode_ss_base64(userinfo_raw)?;
+                    let (m, p) = decoded.split_once(':')?;
+                    (m.to_string(), p.to_string())
+                };
+                let (srv, port) = parse_hostport(hostport, 8388)?;
+                (m, p, srv, port)
+            } else {
+                let decoded = decode_ss_base64(authority)?;
+                let (userinfo_raw, hostport) = decoded.rsplit_once('@')?;
+                let (m, p) = userinfo_raw.split_once(':')?;
+                let (srv, port) = parse_hostport(hostport, 8388)?;
+                (m.to_string(), p.to_string(), srv, port)
+            };
+
+        let ss_method = method.trim().to_ascii_lowercase();
+        let params = parse_query_params(query);
+        let (ss_plugin, ss_plugin_opts) = params
+            .get("plugin")
+            .map(|v| split_ss_plugin_param(v))
+            .unwrap_or_default();
+        let (plugin_ok, _, _) = parse_ss_plugin_opts(&ss_plugin, &ss_plugin_opts);
+        let supported = is_supported_ss_method(&ss_method) && plugin_ok && !password.is_empty();
+        let tag = format_tag(&frag, &server, server_port);
+
+        Some(ProxyNode {
+            protocol: "shadowsocks".to_string(),
+            tag,
+            server,
+            server_port,
+            uuid: [0u8; 16],
+            uuid_str: String::new(),
+            flow: String::new(),
+            username: String::new(),
+            password,
+            tls_enabled: false,
+            tls_insecure: false,
+            sni: String::new(),
+            ws_enabled: false,
+            ws_path: String::new(),
+            ws_host: String::new(),
+            early_data_len: 0,
+            is_reality: false,
+            reality_public_key: [0u8; 32],
+            reality_short_id: [0u8; 8],
+            reality_pqv: Vec::new(),
+            vless_encryption: String::new(),
+            ss_method,
+            ss_plugin,
+            ss_plugin_opts,
+            supported,
             source_sub: None,
             ip_preference: None,
             openvpn: None,
@@ -377,6 +485,7 @@ impl UriParserRegistry {
                 Box::new(VlessUriParser),
                 Box::new(Hysteria2UriParser),
                 Box::new(TrojanUriParser),
+                Box::new(ShadowsocksUriParser),
                 Box::new(HttpSocksUriParser),
             ],
         }

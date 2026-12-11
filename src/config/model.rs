@@ -159,7 +159,7 @@ pub struct OpenVpnConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProxyNode {
-    /// "vless" | "http" | "socks" | "hysteria2" | "trojan" | "openvpn"
+    /// "vless" | "http" | "socks" | "hysteria2" | "trojan" | "shadowsocks" | "openvpn"
     #[serde(default = "default_protocol")]
     pub protocol: String,
     pub tag: String,
@@ -201,6 +201,15 @@ pub struct ProxyNode {
     /// Optional VLESS Encryption config string (e.g. `mlkem768x25519plus.native.0rtt.<key>`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub vless_encryption: String,
+    /// Shadowsocks AEAD cipher method (e.g. `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ss_method: String,
+    /// Optional Shadowsocks SIP003 plugin name (e.g. `simple-obfs`, `obfs-local`, `obfs`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ss_plugin: String,
+    /// Optional Shadowsocks SIP003 plugin options (e.g. `obfs=http;obfs-host=example.com`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ss_plugin_opts: String,
     #[serde(default = "default_supported")]
     pub supported: bool,
     #[serde(default)]
@@ -225,6 +234,16 @@ impl ProxyNode {
             }
             "socks" => "SOCKS5".to_string(),
             "hysteria2" => "Hysteria2".to_string(),
+            "shadowsocks" => {
+                let (_, obfs_mode, _) = parse_ss_plugin_opts(&self.ss_plugin, &self.ss_plugin_opts);
+                if obfs_mode == "http" {
+                    "SS+Obfs(HTTP)".to_string()
+                } else if !self.ss_plugin.is_empty() {
+                    format!("SS+{}", self.ss_plugin)
+                } else {
+                    "Shadowsocks".to_string()
+                }
+            }
             "openvpn" => {
                 let proto = self
                     .openvpn
@@ -378,6 +397,20 @@ impl ProxyNode {
                     tls.insert("insecure".into(), serde_json::json!(true));
                 }
                 obj.insert("tls".into(), serde_json::Value::Object(tls));
+            }
+            "shadowsocks" => {
+                if !self.ss_method.is_empty() {
+                    obj.insert("method".into(), serde_json::json!(self.ss_method));
+                }
+                if !self.password.is_empty() {
+                    obj.insert("password".into(), serde_json::json!(self.password));
+                }
+                if !self.ss_plugin.is_empty() {
+                    obj.insert("plugin".into(), serde_json::json!(self.ss_plugin));
+                }
+                if !self.ss_plugin_opts.is_empty() {
+                    obj.insert("plugin_opts".into(), serde_json::json!(self.ss_plugin_opts));
+                }
             }
             "trojan" => {
                 obj.insert("password".into(), serde_json::json!(self.password));
@@ -739,6 +772,12 @@ pub struct SbOutbound {
     #[serde(default)]
     pub password: String,
     #[serde(default)]
+    pub method: String,
+    #[serde(default)]
+    pub plugin: String,
+    #[serde(default)]
+    pub plugin_opts: String,
+    #[serde(default)]
     pub tls: Option<SbTls>,
     #[serde(default)]
     pub transport: Option<SbTransport>,
@@ -876,6 +915,47 @@ pub fn parse_reality_short_id(s: &str) -> [u8; 8] {
     out
 }
 
+pub fn is_supported_ss_method(method: &str) -> bool {
+    matches!(
+        method.trim().to_ascii_lowercase().as_str(),
+        "aes-128-gcm" | "aes-256-gcm" | "chacha20-ietf-poly1305" | "chacha20-poly1305"
+    )
+}
+
+/// Parse SIP003 plugin name and semicolon-separated plugin options (`obfs=http;obfs-host=...`).
+/// Returns `(is_supported, normalized_obfs_mode, obfs_host)`.
+pub fn parse_ss_plugin_opts(plugin: &str, opts: &str) -> (bool, String, String) {
+    let p = plugin.trim().to_ascii_lowercase();
+    if p.is_empty() {
+        return (true, String::new(), String::new());
+    }
+    if !matches!(p.as_str(), "simple-obfs" | "obfs-local" | "obfs") {
+        return (false, String::new(), String::new());
+    }
+    let mut mode = String::new();
+    let mut host = String::new();
+    // Unescape `\;` if present, then split on `;`.
+    let normalized_opts = opts.replace("\\;", ";");
+    for part in normalized_opts.split(';') {
+        let seg = part.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = seg.split_once('=') {
+            match k.trim().to_ascii_lowercase().as_str() {
+                "obfs" | "mode" => mode = v.trim().to_ascii_lowercase(),
+                "obfs-host" | "host" => host = v.trim().to_string(),
+                _ => {}
+            }
+        }
+    }
+    if mode.is_empty() {
+        mode = "http".to_string();
+    }
+    let ok = mode == "http";
+    (ok, mode, host)
+}
+
 pub fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
     if ob.server.is_empty() || ob.server_port == 0 {
         return None;
@@ -963,6 +1043,9 @@ pub fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
                 reality_short_id,
                 reality_pqv,
                 vless_encryption,
+                ss_method: String::new(),
+                ss_plugin: String::new(),
+                ss_plugin_opts: String::new(),
                 supported: reality_ok && enc_ok,
                 source_sub: None,
                 ip_preference,
@@ -991,6 +1074,9 @@ pub fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
             reality_short_id: [0u8; 8],
             reality_pqv: Vec::new(),
             vless_encryption: String::new(),
+            ss_method: String::new(),
+            ss_plugin: String::new(),
+            ss_plugin_opts: String::new(),
             supported: true,
             source_sub: None,
             ip_preference,
@@ -1018,6 +1104,9 @@ pub fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
             reality_short_id: [0u8; 8],
             reality_pqv: Vec::new(),
             vless_encryption: String::new(),
+            ss_method: String::new(),
+            ss_plugin: String::new(),
+            ss_plugin_opts: String::new(),
             supported: true,
             source_sub: None,
             ip_preference,
@@ -1059,6 +1148,9 @@ pub fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
                 reality_short_id: [0u8; 8],
                 reality_pqv: Vec::new(),
                 vless_encryption: String::new(),
+                ss_method: String::new(),
+                ss_plugin: String::new(),
+                ss_plugin_opts: String::new(),
                 supported: true,
                 source_sub: None,
                 ip_preference,
@@ -1087,11 +1179,51 @@ pub fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
             reality_short_id: [0u8; 8],
             reality_pqv: Vec::new(),
             vless_encryption: String::new(),
+            ss_method: String::new(),
+            ss_plugin: String::new(),
+            ss_plugin_opts: String::new(),
             supported: true,
             source_sub: None,
             ip_preference,
             openvpn: None,
         }),
+        "shadowsocks" | "ss" => {
+            let method = ob.method.trim().to_ascii_lowercase();
+            let plugin = ob.plugin.trim().to_string();
+            let plugin_opts = ob.plugin_opts.trim().to_string();
+            let (plugin_ok, _, _) = parse_ss_plugin_opts(&plugin, &plugin_opts);
+            let supported = is_supported_ss_method(&method) && plugin_ok && !ob.password.is_empty();
+            Some(ProxyNode {
+                protocol: "shadowsocks".to_string(),
+                tag,
+                server: ob.server,
+                server_port: ob.server_port,
+                uuid: [0u8; 16],
+                uuid_str: String::new(),
+                flow: String::new(),
+                username: String::new(),
+                password: ob.password,
+                tls_enabled: false,
+                tls_insecure: false,
+                sni: String::new(),
+                ws_enabled: false,
+                ws_path: String::new(),
+                ws_host: String::new(),
+                early_data_len: 0,
+                is_reality: false,
+                reality_public_key: [0u8; 32],
+                reality_short_id: [0u8; 8],
+                reality_pqv: Vec::new(),
+                vless_encryption: String::new(),
+                ss_method: method,
+                ss_plugin: plugin,
+                ss_plugin_opts: plugin_opts,
+                supported,
+                source_sub: None,
+                ip_preference,
+                openvpn: None,
+            })
+        }
         "openvpn" => {
             let mut ovpn = ob.openvpn?;
             ovpn.proto = if ovpn.proto.trim().eq_ignore_ascii_case("tcp") {
@@ -1122,6 +1254,9 @@ pub fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
                 reality_short_id: [0u8; 8],
                 reality_pqv: Vec::new(),
                 vless_encryption: String::new(),
+                ss_method: String::new(),
+                ss_plugin: String::new(),
+                ss_plugin_opts: String::new(),
                 supported,
                 source_sub: None,
                 ip_preference,
@@ -1159,6 +1294,9 @@ mod tests {
             reality_short_id: [0xab, 0xcd, 0, 0, 0, 0, 0, 0],
             reality_pqv: Vec::new(),
             vless_encryption: String::new(),
+            ss_method: String::new(),
+            ss_plugin: String::new(),
+            ss_plugin_opts: String::new(),
             supported: true,
             source_sub: Some("sub_1".into()),
             ip_preference: Some(IpPreference::Auto),

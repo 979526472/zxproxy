@@ -1,5 +1,6 @@
 use super::hy2::Hy2Stream;
 use super::openvpn::OpenVpnStream;
+use super::ss::ShadowsocksStream;
 use super::trojan::TrojanStream;
 use super::vless::{dial_tcp_with_pref, shared_tls_config, TargetAddr, VlessStream};
 use crate::config::{IpPreference, ProxyNode};
@@ -80,6 +81,7 @@ pub enum ProxyStream {
     Socks(TcpStream),
     Hysteria2(Hy2Stream),
     Trojan(Box<TrojanStream>),
+    Shadowsocks(Box<ShadowsocksStream>),
     OpenVpn(OpenVpnStream),
 }
 
@@ -96,6 +98,7 @@ impl AsyncRead for ProxyStream {
             ProxyStream::Socks(s) => Pin::new(s).poll_read(cx, buf),
             ProxyStream::Hysteria2(s) => Pin::new(s).poll_read(cx, buf),
             ProxyStream::Trojan(s) => Pin::new(&mut **s).poll_read(cx, buf),
+            ProxyStream::Shadowsocks(s) => Pin::new(&mut **s).poll_read(cx, buf),
             ProxyStream::OpenVpn(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
@@ -114,6 +117,7 @@ impl AsyncWrite for ProxyStream {
             ProxyStream::Socks(s) => Pin::new(s).poll_write(cx, buf),
             ProxyStream::Hysteria2(s) => Pin::new(s).poll_write(cx, buf),
             ProxyStream::Trojan(s) => Pin::new(&mut **s).poll_write(cx, buf),
+            ProxyStream::Shadowsocks(s) => Pin::new(&mut **s).poll_write(cx, buf),
             ProxyStream::OpenVpn(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
@@ -126,6 +130,7 @@ impl AsyncWrite for ProxyStream {
             ProxyStream::Socks(s) => Pin::new(s).poll_flush(cx),
             ProxyStream::Hysteria2(s) => Pin::new(s).poll_flush(cx),
             ProxyStream::Trojan(s) => Pin::new(&mut **s).poll_flush(cx),
+            ProxyStream::Shadowsocks(s) => Pin::new(&mut **s).poll_flush(cx),
             ProxyStream::OpenVpn(s) => Pin::new(s).poll_flush(cx),
         }
     }
@@ -138,6 +143,7 @@ impl AsyncWrite for ProxyStream {
             ProxyStream::Socks(s) => Pin::new(s).poll_shutdown(cx),
             ProxyStream::Hysteria2(s) => Pin::new(s).poll_shutdown(cx),
             ProxyStream::Trojan(s) => Pin::new(&mut **s).poll_shutdown(cx),
+            ProxyStream::Shadowsocks(s) => Pin::new(&mut **s).poll_shutdown(cx),
             ProxyStream::OpenVpn(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
@@ -384,6 +390,9 @@ impl ProxyStream {
             "trojan" => TrojanStream::connect_with_pref(node, target, global_pref)
                 .await
                 .map(|s| ProxyStream::Trojan(Box::new(s))),
+            "shadowsocks" => ShadowsocksStream::connect_with_pref(node, target, global_pref)
+                .await
+                .map(|s| ProxyStream::Shadowsocks(Box::new(s))),
             "openvpn" => OpenVpnStream::connect_with_pref(node, target, global_pref)
                 .await
                 .map(ProxyStream::OpenVpn),
@@ -644,6 +653,9 @@ mod tests {
             reality_short_id: [0u8; 8],
             reality_pqv: Vec::new(),
             vless_encryption: String::new(),
+            ss_method: String::new(),
+            ss_plugin: String::new(),
+            ss_plugin_opts: String::new(),
             supported: true,
             source_sub: None,
             ip_preference: None,
