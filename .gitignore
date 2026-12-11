@@ -1,4 +1,5 @@
 target
+dist
 sing-box-config.json
 import.json
 state.json
