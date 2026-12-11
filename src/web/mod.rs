@@ -1,9 +1,7 @@
 mod templates;
 
 use crate::config::{DomainGroup, IpGroup, IpPreference, OutboundGroup, ProxyNode, Subscription};
-use crate::parser::{
-    fetch_subscription, fetch_subscription_text, parse_nodes_import, parse_subscription_content,
-};
+use crate::parser::{fetch_and_parse_subscription, parse_nodes_import, parse_subscription_content};
 use crate::protocol::{
     normalize_speedtest_target, test_node_latency_with_target_and_pref, test_node_target_latency,
     TargetAddr, TargetProbeMode,
@@ -1208,38 +1206,21 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                         "coexist" => "coexist",
                         _ => "check",
                     };
-                    match fetch_subscription_text(&req.url).await {
-                        Ok(raw) => match parse_subscription_content(&raw) {
-                            Ok(parsed) => {
-                                let summary = state.import_nodes(parsed, mode);
-                                if mode == "overwrite" || mode == "skip" || mode == "coexist" {
-                                    state.persist_state();
-                                }
-                                let j = serde_json::json!({
-                                    "ok": true,
-                                    "mode": mode,
-                                    "summary": summary
-                                })
-                                .to_string();
-                                write_response(
-                                    &mut stream,
-                                    "200 OK",
-                                    "application/json",
-                                    j.as_bytes(),
-                                )
-                                .await
+                    match fetch_and_parse_subscription(&req.url).await {
+                        Ok(parsed) => {
+                            let summary = state.import_nodes(parsed.nodes, mode);
+                            if mode == "overwrite" || mode == "skip" || mode == "coexist" {
+                                state.persist_state();
                             }
-                            Err(msg) => {
-                                let j = serde_json::json!({"ok": false, "error": msg}).to_string();
-                                write_response(
-                                    &mut stream,
-                                    "400 Bad Request",
-                                    "application/json",
-                                    j.as_bytes(),
-                                )
+                            let j = serde_json::json!({
+                                "ok": true,
+                                "mode": mode,
+                                "summary": summary
+                            })
+                            .to_string();
+                            write_response(&mut stream, "200 OK", "application/json", j.as_bytes())
                                 .await
-                            }
-                        },
+                        }
                         Err(msg) => {
                             let j = serde_json::json!({"ok": false, "error": msg}).to_string();
                             write_response(
@@ -1333,8 +1314,8 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                 };
                 match sub_url {
                     Some(url) => {
-                        let (fetched, userinfo) = match fetch_subscription(&url).await {
-                            Ok(res) => (parse_subscription_content(&res.text), res.userinfo),
+                        let (fetched, userinfo) = match fetch_and_parse_subscription(&url).await {
+                            Ok(res) => (Ok(res.nodes), res.userinfo),
                             Err(e) => (Err(e), None),
                         };
                         match state.apply_subscription_result(&req.id, fetched, userinfo) {
@@ -2742,5 +2723,117 @@ mod tests {
                 .contains_key("cancel-me-1"),
             "guard should remove test_id after completion"
         );
+    }
+
+    #[tokio::test]
+    async fn test_api_subscription_save_update_and_import_sub_fallback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // Two flows (import-sub + subscriptions/update), each tries sing-box then v2rayN (4 requests).
+            for _ in 0..4 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let is_singbox = req.contains("User-Agent: sing-box/1.10.0");
+
+                let (body, extra_hdr) = if is_singbox {
+                    ("port: 7890\nproxies:\n".to_string(), String::new())
+                } else {
+                    (
+                        concat!(
+                            "vless://00000000-0000-4000-8000-000000000004@198.51.100.30:443",
+                            "?security=tls&type=ws&host=api-sub.example.com&sni=api-sub.example.com",
+                            "&path=%2F%3Fed%3D2560#Sub-Node-1\n"
+                        )
+                        .to_string(),
+                        "Subscription-Userinfo: upload=100; download=200; total=5000; expire=1900000000\r\n"
+                            .to_string(),
+                    )
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    extra_hdr,
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                sock.shutdown().await.unwrap();
+            }
+        });
+
+        let state = make_test_state();
+        let sid = state.create_session();
+        let sub_url = format!("http://{}/sub?token=demo&custom=1", addr);
+
+        // 1. Test one-shot import-sub (does not save subscription)
+        let import_body = serde_json::json!({
+            "url": sub_url,
+            "mode": "overwrite"
+        })
+        .to_string();
+        let import_req = format!(
+            "POST /api/nodes/import-sub HTTP/1.1\r\nHost: localhost\r\nCookie: {}={}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            SESSION_COOKIE_NAME,
+            sid,
+            import_body.len(),
+            import_body
+        );
+        let import_resp = send_raw_http(Arc::clone(&state), &import_req).await;
+        assert!(
+            import_resp.starts_with("HTTP/1.1 200 OK"),
+            "{}",
+            import_resp
+        );
+        assert!(import_resp.contains("\"added\":1"), "{}", import_resp);
+        assert!(state.get_subscriptions().is_empty());
+
+        // 2. Test saving subscription + updating subscription
+        let save_body = serde_json::json!({
+            "subscription": {
+                "id": "",
+                "name": "Demo Sub",
+                "url": sub_url,
+                "dup_strategy": "overwrite",
+                "schedule_mode": "off",
+                "interval_secs": 86400,
+                "daily_time": "04:00"
+            }
+        })
+        .to_string();
+        let save_req = format!(
+            "POST /api/subscriptions/save HTTP/1.1\r\nHost: localhost\r\nCookie: {}={}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            SESSION_COOKIE_NAME,
+            sid,
+            save_body.len(),
+            save_body
+        );
+        let save_resp = send_raw_http(Arc::clone(&state), &save_req).await;
+        assert!(save_resp.starts_with("HTTP/1.1 200 OK"), "{}", save_resp);
+        let sub_id = state.get_subscriptions()[0].id.clone();
+
+        let upd_body = serde_json::json!({ "id": sub_id }).to_string();
+        let upd_req = format!(
+            "POST /api/subscriptions/update HTTP/1.1\r\nHost: localhost\r\nCookie: {}={}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            SESSION_COOKIE_NAME,
+            sid,
+            upd_body.len(),
+            upd_body
+        );
+        let upd_resp = send_raw_http(Arc::clone(&state), &upd_req).await;
+        assert!(upd_resp.starts_with("HTTP/1.1 200 OK"), "{}", upd_resp);
+        assert!(upd_resp.contains("\"overwritten\":1"), "{}", upd_resp);
+        let saved_sub = &state.get_subscriptions()[0];
+        assert_eq!(saved_sub.last_status, "ok");
+        assert_eq!(saved_sub.node_count, 1);
+        assert!(saved_sub.userinfo.is_some());
+
+        server.await.unwrap();
     }
 }

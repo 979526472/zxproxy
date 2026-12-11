@@ -1768,13 +1768,11 @@ pub async fn run_subscription_scheduler(state: Arc<AppState>) {
                 .collect()
         };
         for sub in due_subs {
-            let (fetched, userinfo) = match crate::parser::fetch_subscription(&sub.url).await {
-                Ok(res) => (
-                    crate::parser::parse_subscription_content(&res.text),
-                    res.userinfo,
-                ),
-                Err(e) => (Err(e), None),
-            };
+            let (fetched, userinfo) =
+                match crate::parser::fetch_and_parse_subscription(&sub.url).await {
+                    Ok(res) => (Ok(res.nodes), res.userinfo),
+                    Err(e) => (Err(e), None),
+                };
             match state.apply_subscription_result(&sub.id, fetched, userinfo) {
                 Ok(sum) => eprintln!(
                     "[sub] auto-updated [{}]: added={}, overwritten={}, skipped={}",
