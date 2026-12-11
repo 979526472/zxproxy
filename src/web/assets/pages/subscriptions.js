@@ -2,6 +2,14 @@ let SUB_VIEW_MODE = getViewMode('zxproxy_sub_view');
 let SUB_PAGE = 1;
 let SUB_PAGE_SIZE = getPageSize('zxproxy_sub_page_size', 20);
 
+function maskSubUrl(u) {
+  const s = String(u || '');
+  return s.replace(/([?&](?:token|key|access_token|auth)=)([^&#]+)/gi, (m, p1, p2) => {
+    if (p2.length <= 4) return p1 + '****';
+    return p1 + p2.slice(0, 2) + '****' + p2.slice(-2);
+  });
+}
+
 function setSubViewMode(mode) {
   SUB_VIEW_MODE = saveViewMode('zxproxy_sub_view', mode);
   renderSubscriptions(STATE);
@@ -115,7 +123,7 @@ function renderSubscriptions(s) {
             <tr>
               <td class="td-ellipsis" title="${esc(sub.name)}" style="max-width:160px;font-weight:600;">${esc(sub.name)}</td>
               <td>${stBadge}${renderSubTraffic(sub, true)}</td>
-              <td class="td-ellipsis mono muted" title="${esc(sub.url)}" style="max-width:240px;font-size:12px;">${esc(sub.url)}</td>
+              <td class="td-ellipsis mono muted" title="${esc(maskSubUrl(sub.url))}" style="max-width:240px;font-size:12px;">${esc(maskSubUrl(sub.url))}</td>
               <td style="font-size:12px;">${dupLabel(sub.dup_strategy)} · ${subSchedLabel(sub)}</td>
               <td class="td-num muted" style="font-size:12px;">
                 ${fmtUnix(sub.last_updated_unix)}
@@ -149,7 +157,7 @@ function renderSubscriptions(s) {
         </div>
         <div class="item-badges">${stBadge}</div>
       </div>
-      <div class="item-url" title="${esc(sub.url)}">${esc(sub.url)}</div>
+      <div class="item-url" title="${esc(maskSubUrl(sub.url))}">${esc(maskSubUrl(sub.url))}</div>
       ${renderSubTraffic(sub, false)}
       <div class="item-meta">
         重名策略: <b>${dupLabel(sub.dup_strategy)}</b> · 自动更新: <b>${subSchedLabel(sub)}</b><br>
