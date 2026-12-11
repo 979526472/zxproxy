@@ -2,14 +2,30 @@
 
 ## 工作背景
 
-ZXProxy 是面向中兴 BE7200 Pro+（SR7410）路由器的 Rust 代理插件，提供四个网络入口：
+ZXProxy 是面向通用 Linux（普通主机、企业级高并发网关）及家庭路由器（如算力受限的中兴 BE7200 Pro+ / SR7410 等 ARM64 嵌入式设备）的 Rust 高性能透明代理与分流网关，提供四个网络入口：
 
-- 端口 `2334`：TCP/SOCKS5/HTTP 混合代理；
+- 端口 `2334`：TCP/SOCKS5/HTTP 混合代理（默认关闭，可在控制台按需启停）；
 - 端口 `12345`：透明 TCP 代理；
 - 端口 `15353`：DNS 服务；
-- 端口 `9090`：仅允许局域网 IPv4 访问的管理界面。
+- 端口 `9090`：仅允许局域网 IPv4 访问的 Web 管理控制台。
 
-程序部署在路由器的 `/Plugin/zxproxy/`，通常由 `scripts/zxproxy.sh` 启动和守护。项目不使用外部 Web 框架，而是通过 Tokio listener 和仓库内的简易 HTTP 解析器提供管理界面，并使用 Askama 渲染模板。
+在路由器上通常部署于 `/Plugin/zxproxy/` 并由 `scripts/zxproxy.sh` 守护；在通用 Linux / 企业网关上通过 `OUTPUT` + `SO_MARK` 或 `PREROUTING` 自动适配 `nftables` 与 `iptables`。项目不引入外部重型 Web 框架，而是通过 Tokio listener、内置轻量 HTTP 解析器与 Askama 编译期模板提供管理界面。
+
+## 核心工程原则（必须严格遵守）
+
+1. **轻量高效**：
+   - 兼顾低算力家庭路由器（小内存、无或弱硬件加速）与企业级高并发网关场景。
+   - 优先复用现有 crate（如 `ring`、`md-5`、`tokio`、`rustls`），严禁无必要地引入重型第三方依赖。
+   - 热路径避免冗余内存分配与阻塞操作；大响应/大载荷分片处理，及时释放临时缓冲。
+2. **机制安全稳健**：
+   - 严禁磁盘持久化连接日志或明文敏感凭据；状态写入必须使用原子替换（`save_state_atomic`）。
+   - 所有网络读写、协议头扫描、订阅拉取、重定向均须设置严格的长度上限与超时控制，防止 OOM、无限重试或连接泄漏。
+   - 透明代理与防火墙规则（`iptables` / `ip6tables` / `nftables`）必须保证启停干净、异常退出可恢复，绝不破坏直连硬件转发或导致断网。
+3. **单元测试覆盖全面（脱敏）**：
+   - 新增或修改核心协议、解析器、路由、API 逻辑时，必须补充覆盖正常路径、边界条件与异常分支的单元测试（离线确定性测试或基于本地 `127.0.0.1` 模拟服务）。
+   - **严禁**在源码或单元测试中包含任何真实节点地址、真实订阅 Token、真实密码或敏感信息，统一使用 RFC 5737 测试网段（如 `198.51.100.x`）、`example.com` 与合成占位凭据。
+4. **严格代码规范**：
+   - 提交或交付前必须全部通过：`cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings` 与 `cargo test --locked`。
 
 ## 构建与验证
 
@@ -49,8 +65,8 @@ cargo build --release --locked --target aarch64-unknown-linux-musl
 主要模块：
 
 - `src/config/`：持久化模型、配置规范化、sing-box JSON 加载、密码哈希和原子状态写入；
-- `src/parser/`：URI、sing-box JSON、Clash JSON/YAML 和订阅导入解析；
-- `src/protocol/`：VLESS、Trojan、Hysteria2、HTTP、SOCKS5、Reality及共享拨号/延迟测试代码；
+- `src/parser/`：URI、sing-box JSON、Clash JSON/YAML、Base64 与多 UA 自适应回退订阅拉取解析；
+- `src/protocol/`：VLESS（含 Reality / VLESS Encryption）、Trojan、Shadowsocks（AEAD + `simple-obfs` HTTP）、Hysteria2、OpenVPN、HTTP、SOCKS5 及共享拨号/延迟测试代码；
 - `src/routing/`：Fake-IP 分配、有序域名后缀路由、CIDR 路由和 DNS 响应构造；
 - `src/proxy/`：混合代理和透明代理流处理、路由解析、节点选择、调度器和共享运行状态；
 - `src/sys.rs`：Linux CPU affinity/RLIMIT、局域网检查、`SO_ORIGINAL_DST` 和 iptables/ip6tables 生命周期；
@@ -77,7 +93,7 @@ cargo build --release --locked --target aarch64-unknown-linux-musl
 - 静态资源会编译进二进制；新增资源或页面时需要同时更新模板和资源查找表。
 - 最近连接记录仅保存在内存中，并限制为固定长度的双端队列，不要引入持久化日志或磁盘连接记录。
 
-## 路由器安全约定
+## 路由器与网关安全约定
 
 - 透明代理启动时必须保持干净状态：`main` 会在监听前禁用已有透明代理规则；重启和开机时默认关闭透明代理。
 - 增加或修改 iptables 链时，确保 `sys::disable_tproxy` 与 `scripts/zxproxy.sh` 的清理逻辑保持一致；进程异常退出或 watchdog 退出时必须恢复原厂 DNS/FFE/直连状态。
