@@ -1,0 +1,4 @@
+{
+  "dns": { "servers": [ { "type": "udp", "tag": "dnspod-dns", "server": "119.29.29.29" } ] },
+  "outbounds": []
+}
